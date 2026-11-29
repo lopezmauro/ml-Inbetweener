@@ -3,7 +3,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 import numpy as np
 import torch
 
@@ -13,45 +13,24 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.bvh_io import forward_kinematics, mat_to_rot6d, read_bvh, rot6d_to_mat, write_bvh
 from core.foot_ik import apply_foot_lock_ik
-from core.model import (
-    JOINT_FEAT_DIM,
-    KeyframeInbetweener,
-    build_joint_metadata,
-    compute_skeleton_graph_distances,
-    pack_flat_to_joint_tokens,
-    unpack_joint_tokens_to_flat,
-)
+from core.model import KeyframeInbetweener
 from scripts.preprocess_100style import canonicalize_window, compute_foot_contacts
 
 
-def build_valid_channel_mask(
-    num_joints: int, foot_indices: List[int], device: torch.device
-) -> torch.Tensor:
-    """Marks active slots in (1, 1, J, 10): rot6d on all joints, root XYZ on joint 0, contact on feet."""
-    valid_mask = torch.zeros((1, 1, num_joints, JOINT_FEAT_DIM), dtype=torch.float32, device=device)
-    valid_mask[:, :, :, 0:6] = 1.0
-    valid_mask[:, :, 0, 6:9] = 1.0
-    for foot_idx in foot_indices:
-        if 0 <= foot_idx < num_joints:
-            valid_mask[:, :, foot_idx, 9] = 1.0
-    return valid_mask
-
-
 def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:
-    """Instantiates and loads a Skeletal-Temporal KeyframeInbetweener from a saved checkpoint."""
-    if checkpoint.get("arch") != "skeletal_temporal":
+    """Instantiates and loads a Flat Temporal v2 KeyframeInbetweener from a saved checkpoint."""
+    if checkpoint.get("arch") != "flat_temporal_v2":
         raise RuntimeError(
-            "This checkpoint was trained with the legacy flat architecture. "
-            "Please retrain with scripts/train.py to create a Skeletal-Temporal checkpoint."
+            f"Incompatible checkpoint arch='{checkpoint.get('arch', 'legacy')}'. "
+            "Please retrain with scripts/train.py to create a flat_temporal_v2 checkpoint."
         )
     model = KeyframeInbetweener(
+        feat_dim=int(checkpoint["feat_dim"]),
         num_styles=int(checkpoint["num_styles"]),
-        joint_feat_dim=int(checkpoint.get("joint_feat_dim", JOINT_FEAT_DIM)),
-        d_model=int(checkpoint.get("d_model", 192)),
-        n_layers=int(checkpoint.get("n_layers", 5)),
+        d_model=int(checkpoint.get("d_model", 384)),
+        n_layers=int(checkpoint.get("n_layers", 6)),
         n_heads=int(checkpoint.get("n_heads", 6)),
-        mlp_ratio=float(checkpoint.get("mlp_ratio", 3.0)),
-        max_graph_dist=int(checkpoint.get("max_graph_dist", 8)),
+        mlp_ratio=float(checkpoint.get("mlp_ratio", 4.0)),
         max_time_dist=int(checkpoint.get("max_time_dist", 16)),
     ).to(device)
     model.load_state_dict(checkpoint["model"])
@@ -100,7 +79,6 @@ def load_canonical_pose_from_bvh(
         left_hips[0] if left_hips else None,
         right_hips[0] if right_hips else None,
     )
-    # Keep true hip height (Y) while placing the pose at (target_x, target_z).
     canon_root[0, 0] = target_x
     canon_root[0, 2] = target_z
     rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_rots)).numpy().reshape(1, -1)
@@ -159,24 +137,21 @@ def estimate_transition_frames(
 @torch.no_grad()
 def sample_inbetween_clip(
     inbetweener: KeyframeInbetweener,
-    target_joints_norm: torch.Tensor,   # (1, N, J, 10)
-    joint_weights: torch.Tensor,        # (1, N, J, 10) continuous weights in [0, 1]
-    joint_metadata: torch.Tensor,       # (J, 8)
-    graph_dist_matrix: torch.Tensor,    # (J, J)
-    valid_channel_mask: torch.Tensor,   # (1, 1, J, 10)
+    target_poses_norm: torch.Tensor,    # (1, N, D)
+    weight_mask: torch.Tensor,          # (1, N, D) continuous weights in [0, 1]
     style_id: int,
     cfg_scale: float = 1.75,
     steps: int = 20,
     seed: int = 42,
 ) -> torch.Tensor:
-    """Integrates the Flow Matching ODE using native continuous per-joint weights (no SDEdit hacks)."""
-    device = target_joints_norm.device
+    """Integrates the Flow Matching ODE with native continuous per-channel weights (no SDEdit hacks)."""
+    device = target_poses_norm.device
     rng = torch.Generator(device=device).manual_seed(seed)
 
     # Pin only hard-locked channels (w == 1); let soft-guided (0 < w < 1) and free channels flow from noise.
-    hard_mask = (joint_weights >= 0.999).float() * valid_channel_mask
-    noise = torch.randn(target_joints_norm.shape, generator=rng, device=device) * valid_channel_mask
-    current_joints = hard_mask * target_joints_norm + (1.0 - hard_mask) * noise
+    hard_mask = (weight_mask >= 0.999).float()
+    noise = torch.randn(target_poses_norm.shape, generator=rng, device=device)
+    current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * noise
 
     styled_id = torch.tensor([style_id], dtype=torch.long, device=device)
     uncond_style_id = torch.tensor([inbetweener.null_style_id], dtype=torch.long, device=device)
@@ -192,41 +167,37 @@ def sample_inbetween_clip(
         progress_tensor = torch.tensor([progress_scalar], dtype=torch.float32, device=device)
 
         if use_cfg:
-            batched_joints = torch.cat([current_joints, current_joints], dim=0)
-            batched_targets = torch.cat([target_joints_norm, target_joints_norm], dim=0)
-            batched_weights = torch.cat([joint_weights, joint_weights], dim=0)
+            batched_clip = torch.cat([current_clip, current_clip], dim=0)
+            batched_targets = torch.cat([target_poses_norm, target_poses_norm], dim=0)
+            batched_weights = torch.cat([weight_mask, weight_mask], dim=0)
             batched_progress = torch.cat([progress_tensor, progress_tensor], dim=0)
             batched_style = torch.cat([styled_id, uncond_style_id], dim=0)
 
             batched_pred = inbetweener(
-                noisy_joints=batched_joints,
-                target_joints=batched_targets,
-                joint_weights=batched_weights,
+                noisy_clip=batched_clip,
+                target_poses=batched_targets,
+                weight_mask=batched_weights,
                 denoise_progress=batched_progress,
                 style_id=batched_style,
-                joint_metadata=joint_metadata,
-                graph_dist_matrix=graph_dist_matrix,
             )
             pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
             pred_clean = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
         else:
             pred_clean = inbetweener(
-                noisy_joints=current_joints,
-                target_joints=target_joints_norm,
-                joint_weights=joint_weights,
+                noisy_clip=current_clip,
+                target_poses=target_poses_norm,
+                weight_mask=weight_mask,
                 denoise_progress=progress_tensor,
                 style_id=styled_id,
-                joint_metadata=joint_metadata,
-                graph_dist_matrix=graph_dist_matrix,
             )
 
         # Hard-clamp only w == 1 channels so soft weights blend naturally across neighboring frames.
-        pred_clean = (hard_mask * target_joints_norm + (1.0 - hard_mask) * pred_clean) * valid_channel_mask
-        flow_velocity = (pred_clean - current_joints) / max(1.0 - progress_scalar, 1e-5)
-        current_joints = (current_joints + step_size * flow_velocity) * valid_channel_mask
-        current_joints = hard_mask * target_joints_norm + (1.0 - hard_mask) * current_joints
+        pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean
+        flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
+        current_clip = current_clip + step_size * flow_velocity
+        current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * current_clip
 
-    return current_joints
+    return current_clip
 
 
 def export_tensor_to_bvh(
@@ -298,15 +269,7 @@ def main():
     checkpoint = torch.load(args.ckpt, map_location=device, weights_only=False)
     inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
 
-    parents: List[int] = dataset_pkg["parents"]
-    offsets_m = dataset_pkg["offsets_m"].to(device)
-    foot_indices: List[int] = dataset_pkg["foot_indices"]
-    num_joints = len(parents)
-    graph_dist_matrix = compute_skeleton_graph_distances(parents, max_dist=inbetweener.max_graph_dist).to(device)
-    joint_metadata = build_joint_metadata(parents, offsets_m, foot_indices).to(device)
-    valid_channel_mask = build_valid_channel_mask(num_joints, foot_indices, device)
-
-    # Prefer the checkpoint's clamped mean/std so training and inference always share exact scaling.
+    num_joints = len(dataset_pkg["parents"])
     mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
     std = checkpoint.get("std", dataset_pkg["std"]).to(device)
     val_motions = dataset_pkg["motions"][dataset_pkg["is_val"]]
@@ -368,10 +331,9 @@ def main():
         keyframe_poses[0, 0] = pose_a
         keyframe_poses[0, -1] = pose_b
 
-    # Build per-joint continuous weights tensor (1, N, J, 10).
-    joint_weights = torch.zeros((1, num_frames, num_joints, JOINT_FEAT_DIM), device=device)
-    joint_weights[:, 0, :, :] = 1.0
-    joint_weights[:, -1, :, :] = 1.0
+    weight_mask = torch.zeros((1, num_frames, feat_dim), device=device)
+    weight_mask[:, 0, :] = 1.0
+    weight_mask[:, -1, :] = 1.0
     locked_frame_list = [0, num_frames - 1]
     mid_idx: Optional[int] = None
 
@@ -380,33 +342,26 @@ def main():
         keyframe_poses[0, mid_idx] = pose_mid
         mid_w = float(np.clip(args.mid_weight, 0.0, 1.0))
         if args.mid_root_only:
-            joint_weights[:, mid_idx, 0, 6:9] = mid_w
+            weight_mask[:, mid_idx, :3] = mid_w
         else:
-            joint_weights[:, mid_idx, :, 0:6] = mid_w
-            joint_weights[:, mid_idx, 0, 6:9] = mid_w
-            joint_weights[:, mid_idx, :, 9] = 1.0 if mid_w >= 0.999 else 0.0
+            rot6d_end = 3 + 6 * num_joints
+            weight_mask[:, mid_idx, :rot6d_end] = mid_w
+            weight_mask[:, mid_idx, rot6d_end:] = 1.0 if mid_w >= 0.999 else 0.0
         if mid_w >= 0.999 and not args.mid_root_only:
             locked_frame_list.append(mid_idx)
         print(f"[Mid Pose] Weight={mid_w:.2f} ({'root XYZ only' if args.mid_root_only else 'full pose'}) at frame {mid_idx} / {num_frames - 1}")
 
-    joint_weights = joint_weights * valid_channel_mask
-    keyframe_poses_norm = (keyframe_poses - mean) / std
-    target_joints_norm = pack_flat_to_joint_tokens(keyframe_poses_norm, num_joints, foot_indices)
-
-    pred_joints_norm = sample_inbetween_clip(
+    target_poses_norm = (keyframe_poses - mean) / std
+    pred_clip_norm = sample_inbetween_clip(
         inbetweener=inbetweener,
-        target_joints_norm=target_joints_norm,
-        joint_weights=joint_weights,
-        joint_metadata=joint_metadata,
-        graph_dist_matrix=graph_dist_matrix,
-        valid_channel_mask=valid_channel_mask,
+        target_poses_norm=target_poses_norm,
+        weight_mask=weight_mask,
         style_id=style_id,
         cfg_scale=args.cfg,
         steps=args.steps,
         seed=args.seed,
     )
-    pred_flat_norm = unpack_joint_tokens_to_flat(pred_joints_norm, foot_indices)
-    pred_clip = (pred_flat_norm * std + mean)[0]
+    pred_clip = (pred_clip_norm * std + mean)[0]
 
     pred_path = args.out_dir / f"pred_{args.mode}.bvh"
     export_tensor_to_bvh(

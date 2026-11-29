@@ -12,27 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.bvh_io import forward_kinematics, mat_to_rot6d, rot6d_to_mat
-from core.model import (
-    JOINT_FEAT_DIM,
-    KeyframeInbetweener,
-    build_joint_metadata,
-    compute_skeleton_graph_distances,
-    pack_flat_to_joint_tokens,
-    unpack_joint_tokens_to_flat,
-)
-
-
-def build_valid_channel_mask(
-    num_joints: int, foot_indices: List[int], device: torch.device
-) -> torch.Tensor:
-    """Marks active slots in (1, 1, J, 10): rot6d on all joints, root XYZ on joint 0, contact on feet."""
-    valid_mask = torch.zeros((1, 1, num_joints, JOINT_FEAT_DIM), dtype=torch.float32, device=device)
-    valid_mask[:, :, :, 0:6] = 1.0
-    valid_mask[:, :, 0, 6:9] = 1.0
-    for foot_idx in foot_indices:
-        if 0 <= foot_idx < num_joints:
-            valid_mask[:, :, foot_idx, 9] = 1.0
-    return valid_mask
+from core.model import KeyframeInbetweener
 
 
 def build_body_group_masks(
@@ -91,7 +71,6 @@ def axis_angle_to_rot_matrix(axis: torch.Tensor, angle_rad: torch.Tensor) -> tor
     unit_axis = F.normalize(axis, dim=-1, eps=1e-6)
     ux, uy, uz = unit_axis.unbind(-1)
     zeros = torch.zeros_like(ux)
-    # Build skew-symmetric cross-product matrix K for batched rotation.
     skew = torch.stack(
         [
             torch.stack([zeros, -uz, uy], dim=-1),
@@ -124,7 +103,7 @@ def compute_aug_curriculum(
 
 def augment_clips_with_smooth_pose_edits(
     raw_clips: torch.Tensor,              # (B, N, D_flat) unnormalized clips
-    joint_weights: torch.Tensor,          # (B, N, J, 10) continuous constraint weights
+    weight_mask: torch.Tensor,            # (B, N, D_flat) continuous constraint weights
     num_joints: int,
     anchor_frames: torch.Tensor,          # (B,) constrained keyframe index to center edits on
     upper_indices: List[int],
@@ -134,7 +113,7 @@ def augment_clips_with_smooth_pose_edits(
     angle_scale: float = 1.0,
 ) -> torch.Tensor:
     """Applies smooth Gaussian-windowed upper-body offsets strictly to joints constrained at
-    anchor_frames so unlocked arms always retain natural mocap counter-swing logic."""
+    anchor_frames so unlocked arms always keep natural mocap counter-swing logic."""
     if not upper_indices or aug_prob <= 0.0 or angle_scale <= 0.0:
         return raw_clips
 
@@ -173,7 +152,7 @@ def augment_clips_with_smooth_pose_edits(
 
     # Gate strictly to joints actually weighted (w > 0.05) at anchor_frame so w == 0 arms stay natural.
     batch_arange = torch.arange(batch_size, device=device)
-    anchor_rot_w = joint_weights[batch_arange, anchor_frames, :, 0:6].amax(dim=-1)
+    anchor_rot_w = weight_mask[batch_arange, anchor_frames, 3:rot6d_end].reshape(batch_size, num_joints, 6).amax(dim=-1)
     selected_upper = selected_upper & (anchor_rot_w[:, upper_idx_t] > 0.05)
 
     # Sample random 3D axis and angle per selected joint, scaled by the smooth temporal envelope.
@@ -182,7 +161,7 @@ def augment_clips_with_smooth_pose_edits(
     base_angles = base_angles * selected_upper.float()
     timed_angles = (base_angles.unsqueeze(1) * envelope.unsqueeze(-1)).unsqueeze(-1)  # (B, N, U, 1)
 
-    delta_mats = axis_angle_to_rot_matrix(rand_axes, timed_angles)  # (B, N, U, 3, 3)
+    delta_mats = axis_angle_to_rot_matrix(rand_axes, timed_angles)
     orig_upper_mats = rot6d_to_mat(local_rot6d[:, :, upper_idx_t, :])
     aug_upper_mats = torch.matmul(delta_mats, orig_upper_mats)
     local_rot6d[:, :, upper_idx_t, :] = mat_to_rot6d(aug_upper_mats)
@@ -206,17 +185,16 @@ def sample_training_masks_and_weights(
     batch_size: int,
     max_frames: int,
     num_joints: int,
-    foot_indices: List[int],
+    feat_dim: int,
     group_masks: torch.Tensor,            # (6, J) bool
-    valid_channel_mask: torch.Tensor,     # (1, 1, J, 10)
     min_frames: int,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Samples variable clip lengths and continuous per-joint weights (B, N, J, 10) in [0, 1]:
-      - 20%: Start + End full-body hard locks only
+    Vectorized variable clip length + flat continuous weight mask (B, N, D_flat) generator:
+      - 25%: Start + End full-body hard locks only
       - 25%: Start + End + 1..3 interior full-body keyframes (hard or soft continuous weight)
-      - 40%: Start + End + 1..3 interior partial-body (per-group or per-bone) mixed weights
+      - 35%: Start + End + 1..3 interior partial-body (per-group or per-bone) mixed weights
       - 15%: Start + End + 2..4 interior root-position-only (XYZ) sparse handles
     """
     low_len = min(max(min_frames, 12), max_frames)
@@ -246,8 +224,8 @@ def sample_training_masks_and_weights(
     end_mask = (frame_grid >= (clip_lengths - num_end_locked).unsqueeze(1)) & (~frame_pad_mask)
     boundary_mask = start_mask | end_mask
 
-    joint_weights = torch.zeros((batch_size, max_frames, num_joints, JOINT_FEAT_DIM), device=device)
-    joint_weights[boundary_mask] = 1.0
+    weight_mask = torch.zeros((batch_size, max_frames, feat_dim), device=device)
+    weight_mask[boundary_mask] = 1.0
 
     # Sample up to 4 candidate interior frames per clip in one vectorized GPU pass (zero CPU syncs).
     max_slots = 4
@@ -258,23 +236,27 @@ def sample_training_masks_and_weights(
         + (torch.rand((batch_size, max_slots), device=device) * interior_span.unsqueeze(1)).long()
     ).clamp(max=max_frames - 1)
 
-    is_full_mid = (mode_roll >= 0.20) & (mode_roll < 0.45)
-    is_partial_mid = (mode_roll >= 0.45) & (mode_roll < 0.85)
+    is_full_mid = (mode_roll >= 0.25) & (mode_roll < 0.50)
+    is_partial_mid = (mode_roll >= 0.50) & (mode_roll < 0.85)
     is_root_mid = mode_roll >= 0.85
 
     num_kfs = torch.zeros(batch_size, dtype=torch.long, device=device)
     num_kfs = torch.where(is_full_mid | is_partial_mid, torch.randint(1, 4, (batch_size,), device=device), num_kfs)
     num_kfs = torch.where(is_root_mid, torch.randint(2, 5, (batch_size,), device=device), num_kfs)
-    slot_active = torch.arange(max_slots, device=device).unsqueeze(0) < num_kfs.unsqueeze(1)  # (B, 4)
+    slot_active = torch.arange(max_slots, device=device).unsqueeze(0) < num_kfs.unsqueeze(1)
 
-    # 1. Full-body interior candidate weights (55% hard lock, 45% uniform soft weight).
+    # 1. Full-body interior keyframes (55% hard lock, 45% uniform soft weight).
     full_hard = torch.rand((batch_size, max_slots), device=device) < 0.55
-    full_w = torch.where(full_hard, torch.ones_like(cand_frames, dtype=torch.float32), torch.empty((batch_size, max_slots), device=device).uniform_(0.25, 0.92))
+    full_w = torch.where(
+        full_hard,
+        torch.ones_like(cand_frames, dtype=torch.float32),
+        torch.empty((batch_size, max_slots), device=device).uniform_(0.25, 0.92),
+    )
     full_rot_w = full_w.unsqueeze(-1).expand(batch_size, max_slots, num_joints)
     full_root_w = full_w
     full_contact_w = full_hard.float()
 
-    # 2. Partial-body interior candidate weights (75% per UI body group, 25% per individual bone).
+    # 2. Partial-body interior keyframes (75% per UI body group, 25% per individual bone).
     per_bone_w = _sample_continuous_weights((batch_size, max_slots, num_joints), device, free_prob=0.40, hard_prob=0.30)
     per_group_w = _sample_continuous_weights((batch_size, max_slots, 6), device, free_prob=0.35, hard_prob=0.30)
     group_bone_w = (per_group_w.unsqueeze(-1) * group_masks.float()[None, None, :, :]).max(dim=2).values
@@ -282,17 +264,20 @@ def sample_training_masks_and_weights(
     part_rot_w = torch.where(use_per_bone, per_bone_w, group_bone_w)
     part_root_w = _sample_continuous_weights((batch_size, max_slots), device, free_prob=0.30, hard_prob=0.35)
 
-    # Ensure every partial keyframe activates at least one body group or root handle.
+    # Guarantee at least one active body group or root handle on every partial keyframe.
     empty_kf = (part_rot_w.amax(dim=-1) < 0.05) & (part_root_w < 0.05)
     fallback_group = group_masks[torch.randint(0, 6, (batch_size, max_slots), device=device)]
     part_rot_w = torch.where(empty_kf.unsqueeze(-1) & fallback_group, torch.ones_like(part_rot_w), part_rot_w)
     part_contact_w = ((part_root_w >= 0.999) & (part_rot_w.amin(dim=-1) >= 0.999)).float()
 
-    # 3. Root-only sparse trajectory handles.
+    # 3. Sparse root-XYZ trajectory handles.
     root_hard = torch.rand((batch_size, max_slots), device=device) < 0.60
-    root_only_w = torch.where(root_hard, torch.ones_like(cand_frames, dtype=torch.float32), torch.empty((batch_size, max_slots), device=device).uniform_(0.30, 0.90))
+    root_only_w = torch.where(
+        root_hard,
+        torch.ones_like(cand_frames, dtype=torch.float32),
+        torch.empty((batch_size, max_slots), device=device).uniform_(0.30, 0.90),
+    )
 
-    # Select each clip's active mode and pack into candidate (B, 4, J, 10) weights.
     rot_w = torch.zeros((batch_size, max_slots, num_joints), device=device)
     rot_w = torch.where(is_full_mid[:, None, None], full_rot_w, rot_w)
     rot_w = torch.where(is_partial_mid[:, None, None], part_rot_w, rot_w)
@@ -306,21 +291,24 @@ def sample_training_masks_and_weights(
     contact_w = torch.where(is_full_mid[:, None], full_contact_w, contact_w)
     contact_w = torch.where(is_partial_mid[:, None], part_contact_w, contact_w)
 
-    cand_weights = torch.zeros((batch_size, max_slots, num_joints, JOINT_FEAT_DIM), device=device)
-    cand_weights[:, :, :, 0:6] = rot_w.unsqueeze(-1)
-    cand_weights[:, :, 0, 6:9] = root_w.unsqueeze(-1)
-    cand_weights[:, :, :, 9] = contact_w.unsqueeze(-1)
-    cand_weights = cand_weights * slot_active[:, :, None, None].float()
+    # Pack candidate weights into flat (B, 4, D_flat) layout: [root(3), rot6d(6J), contacts(C)].
+    rot6d_end = 3 + 6 * num_joints
+    cand_weights = torch.zeros((batch_size, max_slots, feat_dim), device=device)
+    cand_weights[:, :, 0:3] = root_w.unsqueeze(-1)
+    cand_weights[:, :, 3:rot6d_end] = rot_w.unsqueeze(-1).expand(batch_size, max_slots, num_joints, 6).reshape(
+        batch_size, max_slots, 6 * num_joints
+    )
+    cand_weights[:, :, rot6d_end:] = contact_w.unsqueeze(-1)
+    cand_weights = cand_weights * slot_active.unsqueeze(-1).float()
 
-    # Scatter all 4 candidate slots into the timeline with zero CPU syncs.
     batch_arange = torch.arange(batch_size, device=device)
     for slot_idx in range(max_slots):
         frame_idx = cand_frames[:, slot_idx]
-        joint_weights[batch_arange, frame_idx] = torch.maximum(
-            joint_weights[batch_arange, frame_idx], cand_weights[:, slot_idx]
+        weight_mask[batch_arange, frame_idx] = torch.maximum(
+            weight_mask[batch_arange, frame_idx], cand_weights[:, slot_idx]
         )
 
-    # Pick one representative keyframe per clip so pose augmentation can align directly with it.
+    # Pick one constrained keyframe per clip so curriculum pose edits align directly with it.
     boundary_anchor = torch.where(
         torch.rand(batch_size, device=device) < 0.5,
         torch.zeros(batch_size, dtype=torch.long, device=device),
@@ -329,12 +317,11 @@ def sample_training_masks_and_weights(
     use_mid_anchor = (is_full_mid | is_partial_mid) & (torch.rand(batch_size, device=device) < 0.65)
     anchor_frames = torch.where(use_mid_anchor, cand_frames[:, 0], boundary_anchor)
 
-    joint_weights = joint_weights * valid_channel_mask
-    joint_weights = joint_weights.masked_fill(frame_pad_mask[:, :, None, None], 0.0)
-    return joint_weights, frame_pad_mask, clip_lengths, anchor_frames
+    weight_mask = weight_mask.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
+    return weight_mask, frame_pad_mask, clip_lengths, anchor_frames
 
 
-def unpack_flat_features(features: torch.Tensor, num_joints: int):
+def unpack_features(features: torch.Tensor, num_joints: int):
     root_pos = features[..., :3]
     rot6d = features[..., 3 : 3 + 6 * num_joints].reshape(*features.shape[:-1], num_joints, 6)
     contacts = features[..., 3 + 6 * num_joints :]
@@ -342,13 +329,13 @@ def unpack_flat_features(features: torch.Tensor, num_joints: int):
 
 
 def compute_losses(
-    pred_joints_norm: torch.Tensor,       # (B, N, J, 10)
-    gt_joints_norm: torch.Tensor,         # (B, N, J, 10)
-    joint_weights: torch.Tensor,          # (B, N, J, 10) continuous in [0, 1]
+    pred_norm: torch.Tensor,              # (B, N, D)
+    gt_norm: torch.Tensor,                # (B, N, D)
+    weight_mask: torch.Tensor,            # (B, N, D) continuous in [0, 1]
     denoise_progress: torch.Tensor,       # (B,) flow progress in [0, 1]
     frame_pad_mask: torch.Tensor,         # (B, N)
-    mean: torch.Tensor,                   # (D_flat,)
-    std: torch.Tensor,                    # (D_flat,)
+    mean: torch.Tensor,
+    std: torch.Tensor,
     parents: List[int],
     offsets_m: torch.Tensor,
     foot_indices: List[int],
@@ -359,34 +346,32 @@ def compute_losses(
     valid_triples = valid_pairs[:, 1:] * valid_pairs[:, :-1]
     num_valid = valid_frames.sum().clamp(min=1.0)
     num_joints = len(parents)
+    feat_dim = pred_norm.shape[-1]
+    rot6d_end = 3 + 6 * num_joints
 
-    # Scale smoothing/foot penalties down at noisy t -> 0 so Flow Matching commits to crisp steps.
-    kin_time_scale = 0.20 + 0.80 * denoise_progress.float().pow(2)  # (B,)
-
-    pred_flat_norm = unpack_joint_tokens_to_flat(pred_joints_norm.float(), foot_indices)
-    gt_flat_norm = unpack_joint_tokens_to_flat(gt_joints_norm.float(), foot_indices)
-    hard_mask_flat = unpack_joint_tokens_to_flat((joint_weights >= 0.999).float(), foot_indices)
-    feat_dim = pred_flat_norm.shape[-1]
+    # Scale smoothing/foot penalties gently down at noisy t -> 0 so Flow Matching commits to crisp steps.
+    kin_time_scale = 0.30 + 0.70 * denoise_progress.float().pow(2)
 
     # 1. Masked normalized feature reconstruction MSE across all active frames.
-    loss_rec = ((pred_flat_norm - gt_flat_norm).pow(2) * valid_frames.unsqueeze(-1)).sum() / (
+    loss_rec = ((pred_norm.float() - gt_norm.float()).pow(2) * valid_frames.unsqueeze(-1)).sum() / (
         num_valid * feat_dim
     )
 
-    # Clamp only hard-locked channels (w == 1) before FK/velocity losses so boundary pops are penalized.
-    pred_clamped_norm = hard_mask_flat * gt_flat_norm + (1.0 - hard_mask_flat) * pred_flat_norm
+    # Clamp only hard-locked channels (w == 1) before FK/velocity losses so boundary snaps are penalized.
+    hard_mask = (weight_mask >= 0.999).float()
+    pred_clamped_norm = hard_mask * gt_norm.float() + (1.0 - hard_mask) * pred_norm.float()
     pred_unnorm = pred_clamped_norm * std + mean
-    gt_unnorm = gt_flat_norm * std + mean
+    gt_unnorm = gt_norm.float() * std + mean
 
-    pred_root_pos, pred_rot6d, _ = unpack_flat_features(pred_unnorm, num_joints)
-    gt_root_pos, gt_rot6d, gt_contacts = unpack_flat_features(gt_unnorm, num_joints)
+    pred_root_pos, pred_rot6d, _ = unpack_features(pred_unnorm, num_joints)
+    gt_root_pos, gt_rot6d, gt_contacts = unpack_features(gt_unnorm, num_joints)
 
     pred_world_pos, _ = forward_kinematics(pred_root_pos, rot6d_to_mat(pred_rot6d), parents, offsets_m)
     with torch.no_grad():
         gt_world_pos, _ = forward_kinematics(gt_root_pos, rot6d_to_mat(gt_rot6d), parents, offsets_m)
 
-    # Boost velocity/acceleration penalties within +-4 frames of ANY hard or soft keyframe.
-    any_constrained = (joint_weights.amax(dim=(-2, -1)) > 0.05).float()
+    # Boost velocity/acceleration penalties within +-4 frames of any constrained keyframe.
+    any_constrained = (weight_mask.amax(dim=-1) > 0.05).float()
     near_constrained = F.max_pool1d(any_constrained.unsqueeze(1), kernel_size=9, stride=1, padding=4).squeeze(1)
     pair_near = torch.maximum(near_constrained[:, 1:], near_constrained[:, :-1])
     vel_weights = (1.0 + 4.0 * pair_near) * valid_pairs
@@ -428,29 +413,28 @@ def compute_losses(
         planted.sum().clamp(min=1.0)
     )
 
-    # 7. Explicit boundary-snap losses strictly on transitions touching a hard-locked frame (undiluted).
-    hard_rot = joint_weights[..., 0:6].amax(dim=-1) >= 0.999  # (B, N, J)
+    # 7. Explicit boundary-snap losses strictly on seam transitions touching hard-locked frames.
+    hard_rot = (weight_mask[:, :, 3:rot6d_end].reshape(weight_mask.shape[0], weight_mask.shape[1], num_joints, 6).amax(dim=-1)) >= 0.999
     rot_boundary_pair = (hard_rot[:, 1:] ^ hard_rot[:, :-1]).float() * valid_pairs.unsqueeze(-1)
     loss_snap_rot = (
         (pred_rot_vel - gt_rot_vel).pow(2) * rot_boundary_pair.unsqueeze(-1)
     ).sum() / (rot_boundary_pair.sum().clamp(min=1.0) * 6.0)
 
-    any_hard_frame = joint_weights.amax(dim=(-2, -1)) >= 0.999  # (B, N)
+    any_hard_frame = weight_mask.amax(dim=-1) >= 0.999
     pos_boundary_pair = (any_hard_frame[:, 1:] ^ any_hard_frame[:, :-1]).float() * valid_pairs
     loss_snap_vel = (
         (pred_vel_mps - gt_vel_mps).pow(2) * pos_boundary_pair[:, :, None, None]
     ).sum() / (pos_boundary_pair.sum().clamp(min=1.0) * num_joints * 3.0)
 
-    # Prioritize sharp pose reconstruction (rec + fk) while keeping boundaries snap-free and feet planted.
     total_loss = (
-        4.0 * loss_rec
+        2.0 * loss_rec
         + 2.0 * loss_fk
-        + 0.75 * loss_vel
-        + 0.35 * loss_acc
-        + 0.35 * loss_rot_vel
-        + 0.75 * loss_foot
-        + 0.5 * loss_snap_vel
-        + 0.5 * loss_snap_rot
+        + 1.0 * loss_vel
+        + 0.5 * loss_acc
+        + 0.5 * loss_rot_vel
+        + 1.5 * loss_foot
+        + 1.0 * loss_snap_vel
+        + 1.0 * loss_snap_rot
     )
     return total_loss, {
         "rec": loss_rec.item(),
@@ -467,16 +451,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_pt", type=Path, default=Path("data/multistyle_poc.pt"))
     parser.add_argument("--out_dir", type=Path, default=Path("checkpoints/multistyle_poc"))
-    parser.add_argument("--epochs", type=int, default=250)
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--d_model", type=int, default=192)
-    parser.add_argument("--n_layers", type=int, default=5)
+    parser.add_argument("--d_model", type=int, default=384)
+    parser.add_argument("--n_layers", type=int, default=6)
     parser.add_argument("--n_heads", type=int, default=6)
-    parser.add_argument("--mlp_ratio", type=float, default=3.0)
+    parser.add_argument("--mlp_ratio", type=float, default=4.0)
     parser.add_argument("--cfg_drop", type=float, default=0.15)
-    parser.add_argument("--aug_prob", type=float, default=0.35, help="Target probability of scheduled upper-body pose augmentation")
-    parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale at w -> 0")
+    parser.add_argument("--aug_prob", type=float, default=0.35, help="Target probability of scheduled keyframe-gated pose edits")
+    parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
     parser.add_argument("--min_frames", type=int, default=30, help="Minimum active clip length for variable-length training")
     parser.add_argument("--val_every", type=int, default=10)
     args = parser.parse_args()
@@ -484,7 +468,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     gpu_name = torch.cuda.get_device_name(0) if use_amp else "CPU"
-    print(f"[Device] {gpu_name} | arch=skeletal_temporal | amp={'bfloat16' if use_amp else 'off'}")
+    print(f"[Device] {gpu_name} | arch=flat_temporal_v2 | amp={'bfloat16' if use_amp else 'off'}")
 
     dataset_pkg = torch.load(args.data_pt, weights_only=False)
     motions, style_ids, is_val = dataset_pkg["motions"], dataset_pkg["style_ids"], dataset_pkg["is_val"]
@@ -494,7 +478,7 @@ def main():
     fps = float(dataset_pkg.get("fps", 30.0))
     num_joints = len(parents)
 
-    # Floor only ultra-rigid spine/collar stds (0.05) so leg/shoulder swing keeps full 1.0 variance.
+    # Floor only ultra-rigid spine/collar stds (0.05) so legs & shoulders keep full 1.0 variance.
     mean_cpu = dataset_pkg["mean"].clone()
     std_cpu = dataset_pkg["std"].clone()
     std_cpu[:3] = std_cpu[:3].clamp(min=0.05)
@@ -504,7 +488,6 @@ def main():
     std = std_cpu.to(device)
     offsets_m = dataset_pkg["offsets_m"].to(device)
 
-    # Keep raw unnormalized train clips so smooth 3D pose augmentation runs cleanly in SO(3) space.
     train_motions_raw = motions[~is_val]
     train_style_ids = style_ids[~is_val]
     val_motions_norm = (motions[is_val] - mean_cpu) / std_cpu
@@ -518,27 +501,23 @@ def main():
         val_style_ids = val_style_ids.to(device)
         print(f"[FastPath] Preloaded {len(train_motions_raw)} train / {len(val_motions_norm)} val clips on GPU.")
 
-    # Precompute static skeleton graph distances, per-joint metadata, and UI body groups once.
-    graph_dist_matrix = compute_skeleton_graph_distances(parents, max_dist=8).to(device)
-    joint_metadata = build_joint_metadata(parents, offsets_m, foot_indices).to(device)
-    valid_channel_mask = build_valid_channel_mask(num_joints, foot_indices, device)
     group_masks, upper_indices, upper_max_rad, shoulder_indices = build_body_group_masks(joint_names, device)
-
     num_styles = len(dataset_pkg["style_to_id"])
     max_frames = motions.shape[1]
     feat_dim = motions.shape[-1]
     effective_cfg_drop = 0.0 if num_styles <= 1 else args.cfg_drop
 
     inbetweener = KeyframeInbetweener(
+        feat_dim=feat_dim,
         num_styles=num_styles,
         d_model=args.d_model,
         n_layers=args.n_layers,
         n_heads=args.n_heads,
         mlp_ratio=args.mlp_ratio,
-        max_graph_dist=8,
+        max_time_dist=16,
     ).to(device)
     num_params_m = sum(p.numel() for p in inbetweener.parameters()) / 1e6
-    print(f"[Model] Skeletal-Temporal d_model={args.d_model}, layers={args.n_layers}, heads={args.n_heads} ({num_params_m:.2f}M params)")
+    print(f"[Model] Flat Temporal d_model={args.d_model}, layers={args.n_layers}, heads={args.n_heads} ({num_params_m:.2f}M params)")
 
     optimizer = torch.optim.AdamW(inbetweener.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -563,14 +542,13 @@ def main():
             style_id = train_style_ids[batch_ids].to(device, non_blocking=True)
             batch_size = clean_raw.shape[0]
 
-            # 1. Sample variable clip lengths and continuous per-joint constraint weights.
-            joint_weights, frame_pad_mask, clip_lengths, anchor_frames = sample_training_masks_and_weights(
+            # 1. Sample variable clip lengths and continuous per-channel constraint weights.
+            weight_mask, frame_pad_mask, clip_lengths, anchor_frames = sample_training_masks_and_weights(
                 batch_size=batch_size,
                 max_frames=max_frames,
                 num_joints=num_joints,
-                foot_indices=foot_indices,
+                feat_dim=feat_dim,
                 group_masks=group_masks,
-                valid_channel_mask=valid_channel_mask,
                 min_frames=args.min_frames,
                 device=device,
             )
@@ -578,7 +556,7 @@ def main():
             # 2. Apply scheduled keyframe-gated upper-body pose edits before normalizing.
             clean_raw = augment_clips_with_smooth_pose_edits(
                 raw_clips=clean_raw,
-                joint_weights=joint_weights,
+                weight_mask=weight_mask,
                 num_joints=num_joints,
                 anchor_frames=anchor_frames,
                 upper_indices=upper_indices,
@@ -587,27 +565,26 @@ def main():
                 aug_prob=cur_aug_prob,
                 angle_scale=cur_angle_scale,
             )
-            clean_flat_norm = (clean_raw - mean) / std
-            clean_joints = pack_flat_to_joint_tokens(clean_flat_norm, num_joints, foot_indices)
+            clean_clip = (clean_raw - mean) / std
 
-            # 3. Build Flow Matching state: only hard locks (w == 1) are pinned exact; soft/free channels flow.
-            hard_mask = (joint_weights >= 0.999).float()
-            soft_mask = (joint_weights > 1e-4).float() * (1.0 - hard_mask)
+            # 3. Flow Matching state: only hard locks (w == 1) stay pinned; soft/free channels flow.
+            hard_mask = (weight_mask >= 0.999).float()
+            soft_mask = (weight_mask > 1e-4).float() * (1.0 - hard_mask)
 
             denoise_progress = torch.rand(batch_size, device=device)
-            flow_noise = torch.randn_like(clean_joints) * valid_channel_mask
-            interp_joints = (
-                (1.0 - denoise_progress[:, None, None, None]) * flow_noise
-                + denoise_progress[:, None, None, None] * clean_joints
+            flow_noise = torch.randn_like(clean_clip)
+            interp_clip = (
+                (1.0 - denoise_progress[:, None, None]) * flow_noise
+                + denoise_progress[:, None, None] * clean_clip
             )
-            noisy_joints = hard_mask * clean_joints + (1.0 - hard_mask) * interp_joints
-            noisy_joints = noisy_joints.masked_fill(frame_pad_mask[:, :, None, None], 0.0)
+            noisy_clip = hard_mask * clean_clip + (1.0 - hard_mask) * interp_clip
+            noisy_clip = noisy_clip.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
 
             # 4. Perturb soft-weighted target hints proportionally to (1 - w) so soft sliders blend smoothly.
-            guide_noise_std = (1.0 - joint_weights) * args.soft_noise_scale
-            noisy_guide = clean_joints + guide_noise_std * torch.randn_like(clean_joints) * valid_channel_mask
-            target_joints = hard_mask * clean_joints + soft_mask * noisy_guide
-            target_joints = target_joints.masked_fill(frame_pad_mask[:, :, None, None], 0.0)
+            guide_noise_std = (1.0 - weight_mask) * args.soft_noise_scale
+            noisy_guide = clean_clip + guide_noise_std * torch.randn_like(clean_clip)
+            target_poses = hard_mask * clean_clip + soft_mask * noisy_guide
+            target_poses = target_poses.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
 
             drop_style_mask = torch.rand(batch_size, device=device) < effective_cfg_drop
             cond_style_id = torch.where(
@@ -616,20 +593,18 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                pred_joints = inbetweener(
-                    noisy_joints=noisy_joints,
-                    target_joints=target_joints,
-                    joint_weights=joint_weights,
+                pred_clean_clip = inbetweener(
+                    noisy_clip=noisy_clip,
+                    target_poses=target_poses,
+                    weight_mask=weight_mask,
                     denoise_progress=denoise_progress,
                     style_id=cond_style_id,
-                    joint_metadata=joint_metadata,
-                    graph_dist_matrix=graph_dist_matrix,
                     frame_pad_mask=frame_pad_mask,
                 )
             loss, _ = compute_losses(
-                pred_joints_norm=pred_joints,
-                gt_joints_norm=clean_joints,
-                joint_weights=joint_weights,
+                pred_norm=pred_clean_clip,
+                gt_norm=clean_clip,
+                weight_mask=weight_mask,
                 denoise_progress=denoise_progress,
                 frame_pad_mask=frame_pad_mask,
                 mean=mean,
@@ -654,14 +629,18 @@ def main():
             val_totals = {"total": 0.0, "rec": 0.0, "fk": 0.0, "vel": 0.0, "acc": 0.0, "rvel": 0.0, "foot": 0.0, "snap": 0.0}
             val_batches = 0
             val_rng = torch.Generator(device=device).manual_seed(1234)
+            rot6d_end = 3 + 6 * num_joints
+            upper_group = group_masks[1] | group_masks[2] | group_masks[3]
+            upper_rot_cols = torch.cat(
+                [torch.arange(3 + 6 * j, 3 + 6 * (j + 1), device=device) for j in upper_group.nonzero(as_tuple=True)[0].tolist()]
+            )
+
             with torch.no_grad():
                 for start_i in range(0, num_val, args.batch_size):
-                    clean_flat = val_motions_norm[start_i : start_i + args.batch_size].to(device, non_blocking=True)
+                    clean_clip = val_motions_norm[start_i : start_i + args.batch_size].to(device, non_blocking=True)
                     style_id = val_style_ids[start_i : start_i + args.batch_size].to(device, non_blocking=True)
-                    batch_size = clean_flat.shape[0]
-                    clean_joints = pack_flat_to_joint_tokens(clean_flat, num_joints, foot_indices)
+                    batch_size = clean_clip.shape[0]
 
-                    # Cycle short/medium/full lengths and mix 2-pose + partial mid-pose checks.
                     length_choices = torch.tensor(
                         [max(args.min_frames, max_frames // 2), (max_frames * 3) // 4, max_frames],
                         device=device,
@@ -670,39 +649,35 @@ def main():
                     frame_grid = torch.arange(max_frames, device=device).unsqueeze(0)
                     frame_pad_mask = frame_grid >= clip_lengths.unsqueeze(1)
 
-                    joint_weights = torch.zeros_like(clean_joints)
-                    joint_weights[:, 0, :, :] = 1.0
-                    joint_weights[torch.arange(batch_size, device=device), clip_lengths - 1, :, :] = 1.0
+                    weight_mask = torch.zeros_like(clean_clip)
+                    weight_mask[:, 0, :] = 1.0
+                    weight_mask[torch.arange(batch_size, device=device), clip_lengths - 1, :] = 1.0
                     # Add a partial upper-body + soft-root mid-keyframe on every odd validation clip.
                     odd_idx = torch.arange(1, batch_size, 2, device=device)
                     if len(odd_idx) > 0:
                         mid_frames = (clip_lengths[odd_idx] - 1) // 2
-                        upper_group = group_masks[1] | group_masks[2] | group_masks[3]
-                        joint_weights[odd_idx[:, None], mid_frames[:, None], upper_group.nonzero(as_tuple=True)[0][None, :], 0:6] = 1.0
-                        joint_weights[odd_idx, mid_frames, 0, 6:9] = 0.5
-                    joint_weights = joint_weights * valid_channel_mask
+                        weight_mask[odd_idx[:, None], mid_frames[:, None], upper_rot_cols[None, :]] = 1.0
+                        weight_mask[odd_idx, mid_frames, 0:3] = 0.5
 
-                    hard_mask = (joint_weights >= 0.999).float()
+                    hard_mask = (weight_mask >= 0.999).float()
                     denoise_progress = torch.full((batch_size,), 0.5, device=device)
-                    val_noise = torch.randn(clean_joints.shape, generator=val_rng, device=device) * valid_channel_mask
-                    interp_joints = 0.5 * val_noise + 0.5 * clean_joints
-                    noisy_joints = hard_mask * clean_joints + (1.0 - hard_mask) * interp_joints
-                    noisy_joints = noisy_joints.masked_fill(frame_pad_mask[:, :, None, None], 0.0)
+                    val_noise = torch.randn(clean_clip.shape, generator=val_rng, device=device)
+                    interp_clip = 0.5 * val_noise + 0.5 * clean_clip
+                    noisy_clip = hard_mask * clean_clip + (1.0 - hard_mask) * interp_clip
+                    noisy_clip = noisy_clip.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
 
-                    pred_joints = inbetweener(
-                        noisy_joints=noisy_joints,
-                        target_joints=clean_joints,
-                        joint_weights=joint_weights,
+                    pred_clean_clip = inbetweener(
+                        noisy_clip=noisy_clip,
+                        target_poses=clean_clip,
+                        weight_mask=weight_mask,
                         denoise_progress=denoise_progress,
                         style_id=style_id,
-                        joint_metadata=joint_metadata,
-                        graph_dist_matrix=graph_dist_matrix,
                         frame_pad_mask=frame_pad_mask,
                     )
                     loss, parts = compute_losses(
-                        pred_joints_norm=pred_joints,
-                        gt_joints_norm=clean_joints,
-                        joint_weights=joint_weights,
+                        pred_norm=pred_clean_clip,
+                        gt_norm=clean_clip,
+                        weight_mask=weight_mask,
                         denoise_progress=denoise_progress,
                         frame_pad_mask=frame_pad_mask,
                         mean=mean,
@@ -727,20 +702,17 @@ def main():
             )
 
             checkpoint = {
-                "arch": "skeletal_temporal",
+                "arch": "flat_temporal_v2",
                 "model": inbetweener.state_dict(),
                 "mean": mean_cpu,
                 "std": std_cpu,
                 "epoch": epoch,
                 "feat_dim": feat_dim,
-                "num_joints": num_joints,
-                "joint_feat_dim": JOINT_FEAT_DIM,
                 "num_styles": num_styles,
                 "d_model": args.d_model,
                 "n_layers": args.n_layers,
                 "n_heads": args.n_heads,
                 "mlp_ratio": args.mlp_ratio,
-                "max_graph_dist": 8,
                 "max_time_dist": 16,
                 "min_frames": args.min_frames,
                 "max_frames": max_frames,

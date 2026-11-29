@@ -1,9 +1,9 @@
 # ml-Inbetweener
 
-3D character motion in-betweening using a **Factorized Skeletal-Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`) trained on 100STYLE BVH data, with native continuous per-bone constraint weights, analytic 2-bone leg IK foot locking, and an interactive Blender N-panel UI.
+3D character motion in-betweening using a **Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`) trained on 100STYLE BVH data, with native continuous per-bone constraint weights, signed relative temporal attention, analytic 2-bone leg IK foot locking, and an interactive Blender N-panel UI.
 
 ## Key Features
-- **Skeletal-Temporal Transformer (`[B, N, J, 10]`)**: Alternating **Spatial Attention** (across joints with learnable skeleton tree hop-distance bias) and **Temporal Attention** (across frames with learnable signed relative time-distance bias), modulated by style and denoising progress via AdaLN-Zero.
+- **Full-Body Temporal Transformer (`[B, N, D]`)**: Fuses all 23 joints per frame for coherent whole-body locomotion rhythm, with signed **relative temporal distance bias** (`Δt ∈ [-16, +16]`) and AdaLN-Zero style + progress conditioning.
 - **Native Continuous Per-Bone Weights (`w ∈ [0, 1]`)**: Supports `0` (free), `0 < w < 1` (soft guide trained with calibrated guide noise), and `1.0` (exact hard lock) independently per bone and root position.
 - **Smooth Pose & Boundary Learning**: Curriculum keyframe-gated upper-body pose augmentation, `t`-scaled kinematic velocity/acceleration/foot-skating losses, and explicit undiluted boundary-snap losses.
 - **Interactive Blender UI**: Assign Start, End, and any number of In-Between armatures with per-group or per-bone weight sliders, waypoint-aware auto duration, and optional 2-bone leg IK foot locking.
@@ -36,10 +36,10 @@ ml-Inbetweener/
 ├── core/                         # Core library modules
 │   ├── bvh_io.py                 # BVH I/O, 6D rotations, differentiable FK
 │   ├── foot_ik.py                # Post-process analytic 2-bone leg IK foot locking
-│   └── model.py                  # Skeletal-Temporal KeyframeInbetweener, Spatial/Temporal Attention
+│   └── model.py                  # KeyframeInbetweener, StyledTemporalBlock, TemporalSelfAttention
 ├── scripts/                      # Runnable ML pipeline entrypoints
 │   ├── preprocess_100style.py    # Trim, downsample (30 fps), canonicalize, compute style stride stats
-│   ├── train.py                  # Skeletal-Temporal Flow Matching training, curriculum aug & snap losses
+│   ├── train.py                  # Flow Matching training with partial weights, curriculum aug & snap losses
 │   ├── sample.py                 # Shared ODE sampler & CLI inference (eval / custom 2-pose & 3-pose)
 │   └── infer_from_blender.py     # Native continuous-weight inference backend called by Blender UI
 ├── blender/                      # Blender scripts & UI addon
@@ -61,11 +61,11 @@ python scripts/preprocess_100style.py --data_dir 100STYLE --out_pt data/neutral_
 python scripts/preprocess_100style.py --data_dir 100STYLE --out_pt data/multistyle_poc.pt --movements FW SW TR1 --stride 10
 
 # 2. Train on GPU
-# Fast Neutral validation (compact 4-layer model, ~1.6M params, ~4.7 GB VRAM):
-python scripts/train.py --data_pt data/neutral_poc.pt --out_dir checkpoints/neutral_poc --epochs 250 --batch_size 32 --d_model 128 --n_layers 4 --n_heads 4 --val_every 10
+# Fast Neutral validation (~11M params, ~3-4s/epoch):
+python scripts/train.py --data_pt data/neutral_poc.pt --out_dir checkpoints/neutral_poc --epochs 300 --batch_size 128 --val_every 15
 
-# Full Multistyle model (5-layer model, ~4.4M params, ~8.6 GB VRAM):
-python scripts/train.py --data_pt data/multistyle_poc.pt --out_dir checkpoints/multistyle_poc --epochs 250 --batch_size 32 --val_every 10
+# Full Multistyle model (~11M params, ~15-20s/epoch):
+python scripts/train.py --data_pt data/multistyle_poc.pt --out_dir checkpoints/multistyle_poc --epochs 300 --batch_size 128 --val_every 15
 
 # 3. Sample from CLI
 python scripts/sample.py --data_pt data/multistyle_poc.pt --ckpt checkpoints/multistyle_poc/best.pt --mode custom --style Angry --distance_m 3.0
