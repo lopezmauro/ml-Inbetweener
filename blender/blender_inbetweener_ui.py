@@ -182,7 +182,7 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     show_paths: bpy.props.BoolProperty(name="Paths & Model Setup", default=False)
     python_exe: bpy.props.StringProperty(
         name="Python",
-        default="python",
+        default=r"C:\Users\vince\AppData\Local\Microsoft\WindowsApps\python.exe",
         description="Python executable with PyTorch + CUDA installed",
     )
     project_dir: bpy.props.StringProperty(

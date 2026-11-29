@@ -337,9 +337,12 @@ def main():
 
     train_motions = motions[~is_val]
     mean = train_motions.mean(dim=(0, 1))
-    std = train_motions.std(dim=(0, 1)).clamp(min=1e-4)
-    # Map binary foot contacts [0, 1] cleanly to [-1, +1] instead of empirical z-scoring.
+    std = train_motions.std(dim=(0, 1))
+    # Floor rigid-joint stds so hand-posed edits and augmentation never explode in z-score space.
     contact_start = 3 + 6 * len(parents)
+    std[:3] = std[:3].clamp(min=0.05)
+    std[3:contact_start] = std[3:contact_start].clamp(min=0.05)
+    # Map binary foot contacts [0, 1] cleanly to [-1, +1] instead of empirical z-scoring.
     mean[contact_start:] = 0.5
     std[contact_start:] = 0.5
 

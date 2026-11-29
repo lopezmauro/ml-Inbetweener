@@ -3,7 +3,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence
 import numpy as np
 import torch
 
@@ -13,8 +13,50 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.bvh_io import forward_kinematics, mat_to_rot6d, read_bvh, rot6d_to_mat, write_bvh
 from core.foot_ik import apply_foot_lock_ik
-from core.model import KeyframeInbetweener
+from core.model import (
+    JOINT_FEAT_DIM,
+    KeyframeInbetweener,
+    build_joint_metadata,
+    compute_skeleton_graph_distances,
+    pack_flat_to_joint_tokens,
+    unpack_joint_tokens_to_flat,
+)
 from scripts.preprocess_100style import canonicalize_window, compute_foot_contacts
+
+
+def build_valid_channel_mask(
+    num_joints: int, foot_indices: List[int], device: torch.device
+) -> torch.Tensor:
+    """Marks active slots in (1, 1, J, 10): rot6d on all joints, root XYZ on joint 0, contact on feet."""
+    valid_mask = torch.zeros((1, 1, num_joints, JOINT_FEAT_DIM), dtype=torch.float32, device=device)
+    valid_mask[:, :, :, 0:6] = 1.0
+    valid_mask[:, :, 0, 6:9] = 1.0
+    for foot_idx in foot_indices:
+        if 0 <= foot_idx < num_joints:
+            valid_mask[:, :, foot_idx, 9] = 1.0
+    return valid_mask
+
+
+def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:
+    """Instantiates and loads a Skeletal-Temporal KeyframeInbetweener from a saved checkpoint."""
+    if checkpoint.get("arch") != "skeletal_temporal":
+        raise RuntimeError(
+            "This checkpoint was trained with the legacy flat architecture. "
+            "Please retrain with scripts/train.py to create a Skeletal-Temporal checkpoint."
+        )
+    model = KeyframeInbetweener(
+        num_styles=int(checkpoint["num_styles"]),
+        joint_feat_dim=int(checkpoint.get("joint_feat_dim", JOINT_FEAT_DIM)),
+        d_model=int(checkpoint.get("d_model", 192)),
+        n_layers=int(checkpoint.get("n_layers", 5)),
+        n_heads=int(checkpoint.get("n_heads", 6)),
+        mlp_ratio=float(checkpoint.get("mlp_ratio", 3.0)),
+        max_graph_dist=int(checkpoint.get("max_graph_dist", 8)),
+        max_time_dist=int(checkpoint.get("max_time_dist", 16)),
+    ).to(device)
+    model.load_state_dict(checkpoint["model"])
+    model.eval()
+    return model
 
 
 def load_canonical_pose_from_bvh(
@@ -58,7 +100,7 @@ def load_canonical_pose_from_bvh(
         left_hips[0] if left_hips else None,
         right_hips[0] if right_hips else None,
     )
-    # Keep true crouched hip height (Y) while placing the pose at (target_x, target_z).
+    # Keep true hip height (Y) while placing the pose at (target_x, target_z).
     canon_root[0, 0] = target_x
     canon_root[0, 2] = target_z
     rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_rots)).numpy().reshape(1, -1)
@@ -76,17 +118,20 @@ def estimate_transition_frames(
     max_frames: int = 120,
     fps: float = 30.0,
     duration_buffer: float = 1.10,
+    waypoint_poses: Optional[Sequence[torch.Tensor]] = None,
 ) -> int:
-    """Estimates natural frame count from Pose A->B XZ distance and the style's avg stride length."""
-    dx = float(pose_b[0].item() - pose_a[0].item())
-    dz = float(pose_b[2].item() - pose_a[2].item())
-    dist_m = math.hypot(dx, dz)
+    """Estimates natural frame count from total XZ path length (including waypoints) and style stride."""
+    path_points = [pose_a] + list(waypoint_poses or []) + [pose_b]
+    dist_m = 0.0
+    for prev_pose, next_pose in zip(path_points[:-1], path_points[1:]):
+        dx = float(next_pose[0].item() - prev_pose[0].item())
+        dz = float(next_pose[2].item() - prev_pose[2].item())
+        dist_m += math.hypot(dx, dz)
 
     style_stats = dataset_pkg.get("style_stats", {})
     if style_name and style_name in style_stats:
         stats = style_stats[style_name]
     elif style_stats:
-        # Average across available styles when unconditional ('None') or style not listed.
         all_stats = list(style_stats.values())
         stats = {
             "avg_stride_length_m": sum(s["avg_stride_length_m"] for s in all_stats) / len(all_stats),
@@ -101,11 +146,10 @@ def estimate_transition_frames(
     avg_speed_mps = max(float(stats["avg_speed_mps"]), 0.20)
 
     est_strides = dist_m / avg_stride_m
-    # Add a small buffer (+10%) over steady-state cruising speed for start/end pose settling.
     raw_frames = int(round(est_strides * avg_stride_frames * duration_buffer))
     chosen_frames = max(min_frames, min(max_frames, raw_frames))
     print(
-        f"[Duration Est] Style='{style_name or 'Uncond'}' | dist={dist_m:.2f}m | "
+        f"[Duration Est] Style='{style_name or 'Uncond'}' | path_dist={dist_m:.2f}m | "
         f"avg_stride={avg_stride_m:.2f}m ({avg_stride_frames:.1f} f/stride, {avg_speed_mps:.2f} m/s) "
         f"-> {est_strides:.2f} strides (+{int((duration_buffer - 1.0) * 100)}%) -> {chosen_frames} frames ({chosen_frames / fps:.2f}s)"
     )
@@ -115,20 +159,24 @@ def estimate_transition_frames(
 @torch.no_grad()
 def sample_inbetween_clip(
     inbetweener: KeyframeInbetweener,
-    keyframe_poses_norm: torch.Tensor,   # (1, N, D)
-    locked_mask: torch.Tensor,           # (1, N, D)
+    target_joints_norm: torch.Tensor,   # (1, N, J, 10)
+    joint_weights: torch.Tensor,        # (1, N, J, 10) continuous weights in [0, 1]
+    joint_metadata: torch.Tensor,       # (J, 8)
+    graph_dist_matrix: torch.Tensor,    # (J, J)
+    valid_channel_mask: torch.Tensor,   # (1, 1, J, 10)
     style_id: int,
-    cfg_scale: float = 2.5,
+    cfg_scale: float = 1.75,
     steps: int = 20,
     seed: int = 42,
 ) -> torch.Tensor:
-    """Integrates the flow ODE from noise (0) to clean clip (1) with hard keyframe locking."""
-    device = keyframe_poses_norm.device
+    """Integrates the Flow Matching ODE using native continuous per-joint weights (no SDEdit hacks)."""
+    device = target_joints_norm.device
     rng = torch.Generator(device=device).manual_seed(seed)
 
-    # Only unlocked channels start from noise; locked keyframes stay exact throughout integration.
-    noise = torch.randn(keyframe_poses_norm.shape, generator=rng, device=device)
-    current_clip = locked_mask * keyframe_poses_norm + (1.0 - locked_mask) * noise
+    # Pin only hard-locked channels (w == 1); let soft-guided (0 < w < 1) and free channels flow from noise.
+    hard_mask = (joint_weights >= 0.999).float() * valid_channel_mask
+    noise = torch.randn(target_joints_norm.shape, generator=rng, device=device) * valid_channel_mask
+    current_joints = hard_mask * target_joints_norm + (1.0 - hard_mask) * noise
 
     styled_id = torch.tensor([style_id], dtype=torch.long, device=device)
     uncond_style_id = torch.tensor([inbetweener.null_style_id], dtype=torch.long, device=device)
@@ -144,32 +192,41 @@ def sample_inbetween_clip(
         progress_tensor = torch.tensor([progress_scalar], dtype=torch.float32, device=device)
 
         if use_cfg:
-            # Batch styled and unstyled passes together so CFG runs in one forward call.
-            batched_clip = torch.cat([current_clip, current_clip], dim=0)
-            batched_keyframes = torch.cat([keyframe_poses_norm, keyframe_poses_norm], dim=0)
-            batched_mask = torch.cat([locked_mask, locked_mask], dim=0)
+            batched_joints = torch.cat([current_joints, current_joints], dim=0)
+            batched_targets = torch.cat([target_joints_norm, target_joints_norm], dim=0)
+            batched_weights = torch.cat([joint_weights, joint_weights], dim=0)
             batched_progress = torch.cat([progress_tensor, progress_tensor], dim=0)
             batched_style = torch.cat([styled_id, uncond_style_id], dim=0)
 
             batched_pred = inbetweener(
-                batched_clip, batched_keyframes, batched_mask, batched_progress, batched_style
+                noisy_joints=batched_joints,
+                target_joints=batched_targets,
+                joint_weights=batched_weights,
+                denoise_progress=batched_progress,
+                style_id=batched_style,
+                joint_metadata=joint_metadata,
+                graph_dist_matrix=graph_dist_matrix,
             )
             pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
-            pred_clean_guided = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
+            pred_clean = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
         else:
-            pred_clean_guided = inbetweener(
-                current_clip, keyframe_poses_norm, locked_mask, progress_tensor, styled_id
+            pred_clean = inbetweener(
+                noisy_joints=current_joints,
+                target_joints=target_joints_norm,
+                joint_weights=joint_weights,
+                denoise_progress=progress_tensor,
+                style_id=styled_id,
+                joint_metadata=joint_metadata,
+                graph_dist_matrix=graph_dist_matrix,
             )
 
-        # Hard-clamp locked keyframe channels so Pose A / Pose B match 100% with zero CFG drift.
-        pred_clean_guided = locked_mask * keyframe_poses_norm + (1.0 - locked_mask) * pred_clean_guided
+        # Hard-clamp only w == 1 channels so soft weights blend naturally across neighboring frames.
+        pred_clean = (hard_mask * target_joints_norm + (1.0 - hard_mask) * pred_clean) * valid_channel_mask
+        flow_velocity = (pred_clean - current_joints) / max(1.0 - progress_scalar, 1e-5)
+        current_joints = (current_joints + step_size * flow_velocity) * valid_channel_mask
+        current_joints = hard_mask * target_joints_norm + (1.0 - hard_mask) * current_joints
 
-        # Convert clean-clip prediction to flow velocity and take one Euler step toward clean data.
-        flow_velocity = (pred_clean_guided - current_clip) / max(1.0 - progress_scalar, 1e-5)
-        current_clip = current_clip + step_size * flow_velocity
-        current_clip = locked_mask * keyframe_poses_norm + (1.0 - locked_mask) * current_clip
-
-    return current_clip
+    return current_joints
 
 
 def export_tensor_to_bvh(
@@ -215,8 +272,8 @@ def export_tensor_to_bvh(
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data_pt", type=Path, default=Path("data/100style_poc.pt"))
-    parser.add_argument("--ckpt", type=Path, default=Path("checkpoints/best.pt"))
+    parser.add_argument("--data_pt", type=Path, default=Path("data/multistyle_poc.pt"))
+    parser.add_argument("--ckpt", type=Path, default=Path("checkpoints/multistyle_poc/best.pt"))
     parser.add_argument("--out_dir", type=Path, default=Path("outputs"))
     parser.add_argument("--mode", choices=["eval", "custom"], default="eval")
     parser.add_argument("--val_index", type=int, default=0)
@@ -232,20 +289,26 @@ def main():
     parser.add_argument("--mid_frame", type=int, default=-1, help="Target timeline frame for mid keyframe (-1 = halfway)")
     parser.add_argument("--mid_x", type=float, default=0.0, help="X position (meters) for optional mid keyframe")
     parser.add_argument("--mid_z", type=float, default=None, help="Z position (meters) for optional mid keyframe (default: distance_m / 2)")
-    parser.add_argument("--mid_root_only", action="store_true", help="Lock only root XYZ (not body pose) at the mid frame")
+    parser.add_argument("--mid_weight", type=float, default=1.0, help="Continuous weight in [0, 1] for optional mid keyframe")
+    parser.add_argument("--mid_root_only", action="store_true", help="Constrain only root XYZ (not body pose) at the mid frame")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dataset_pkg = torch.load(args.data_pt, weights_only=False)
     checkpoint = torch.load(args.ckpt, map_location=device, weights_only=False)
+    inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
 
-    inbetweener = KeyframeInbetweener(
-        feat_dim=checkpoint["feat_dim"], num_styles=checkpoint["num_styles"]
-    ).to(device)
-    inbetweener.load_state_dict(checkpoint["model"])
-    inbetweener.eval()
+    parents: List[int] = dataset_pkg["parents"]
+    offsets_m = dataset_pkg["offsets_m"].to(device)
+    foot_indices: List[int] = dataset_pkg["foot_indices"]
+    num_joints = len(parents)
+    graph_dist_matrix = compute_skeleton_graph_distances(parents, max_dist=inbetweener.max_graph_dist).to(device)
+    joint_metadata = build_joint_metadata(parents, offsets_m, foot_indices).to(device)
+    valid_channel_mask = build_valid_channel_mask(num_joints, foot_indices, device)
 
-    mean, std = dataset_pkg["mean"].to(device), dataset_pkg["std"].to(device)
+    # Prefer the checkpoint's clamped mean/std so training and inference always share exact scaling.
+    mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
+    std = checkpoint.get("std", dataset_pkg["std"]).to(device)
     val_motions = dataset_pkg["motions"][dataset_pkg["is_val"]]
     val_styles = dataset_pkg["style_ids"][dataset_pkg["is_val"]]
     max_frames, feat_dim = val_motions.shape[1], val_motions.shape[2]
@@ -258,12 +321,11 @@ def main():
     if args.mode == "eval":
         num_frames = args.frames if args.frames > 0 else max_frames
         num_frames = max(12, min(max_frames, num_frames))
-        gt_clip = val_motions[args.val_index, :num_frames].to(device)  # (N, D)
+        gt_clip = val_motions[args.val_index, :num_frames].to(device)
         style_id = int(val_styles[args.val_index].item())
         keyframe_poses = gt_clip.unsqueeze(0)
         export_tensor_to_bvh(gt_clip, dataset_pkg, args.out_dir / "gt.bvh", apply_ik=False)
     else:
-        # Resolve style ID (fall back to the only available style in single-style PoC checkpoints).
         if args.style.lower() == "none":
             style_id = inbetweener.null_style_id
             resolved_style_name = None
@@ -276,11 +338,17 @@ def main():
         else:
             raise KeyError(f"Unknown style '{args.style}'. Available: {list(dataset_pkg['style_to_id'].keys())}")
 
-        # Take canonical frame-0 poses (both facing +Z) and place Pose B at +distance_m along +Z.
         pose_a = val_motions[args.val_index, 0].clone().to(device)
         pose_b = val_motions[(args.val_index + 1) % len(val_motions), 0].clone().to(device)
         pose_b[0] = 0.0
         pose_b[2] = args.distance_m
+
+        pose_mid: Optional[torch.Tensor] = None
+        if args.mid_pose_bvh is not None:
+            mid_z = (args.distance_m * 0.5) if args.mid_z is None else args.mid_z
+            pose_mid = load_canonical_pose_from_bvh(
+                args.mid_pose_bvh, args.mid_bvh_frame, dataset_pkg, args.mid_x, mid_z, device
+            )
 
         if args.frames > 0:
             num_frames = max(12, min(max_frames, args.frames))
@@ -293,38 +361,52 @@ def main():
                 min_frames=min_frames,
                 max_frames=max_frames,
                 fps=fps,
+                waypoint_poses=[pose_mid] if pose_mid is not None else None,
             )
 
         keyframe_poses = torch.zeros((1, num_frames, feat_dim), device=device)
         keyframe_poses[0, 0] = pose_a
         keyframe_poses[0, -1] = pose_b
 
-    # Lock start (Pose A), end (Pose B), and optional middle keyframe (Pose Mid).
-    locked_mask = torch.zeros((1, num_frames, feat_dim), device=device)
-    locked_mask[:, 0, :] = 1.0
-    locked_mask[:, -1, :] = 1.0
+    # Build per-joint continuous weights tensor (1, N, J, 10).
+    joint_weights = torch.zeros((1, num_frames, num_joints, JOINT_FEAT_DIM), device=device)
+    joint_weights[:, 0, :, :] = 1.0
+    joint_weights[:, -1, :, :] = 1.0
     locked_frame_list = [0, num_frames - 1]
     mid_idx: Optional[int] = None
 
-    if args.mode == "custom" and args.mid_pose_bvh is not None:
+    if args.mode == "custom" and args.mid_pose_bvh is not None and pose_mid is not None:
         mid_idx = (num_frames // 2) if args.mid_frame < 0 else max(1, min(num_frames - 2, args.mid_frame))
-        mid_z = (args.distance_m * 0.5) if args.mid_z is None else args.mid_z
-        pose_mid = load_canonical_pose_from_bvh(
-            args.mid_pose_bvh, args.mid_bvh_frame, dataset_pkg, args.mid_x, mid_z, device
-        )
         keyframe_poses[0, mid_idx] = pose_mid
+        mid_w = float(np.clip(args.mid_weight, 0.0, 1.0))
         if args.mid_root_only:
-            locked_mask[:, mid_idx, :3] = 1.0
+            joint_weights[:, mid_idx, 0, 6:9] = mid_w
         else:
-            locked_mask[:, mid_idx, :] = 1.0
-        locked_frame_list.append(mid_idx)
-        print(f"[Mid Pose] Locked ({'root XYZ only' if args.mid_root_only else 'full pose'}) at timeline frame {mid_idx} / {num_frames - 1}")
+            joint_weights[:, mid_idx, :, 0:6] = mid_w
+            joint_weights[:, mid_idx, 0, 6:9] = mid_w
+            joint_weights[:, mid_idx, :, 9] = 1.0 if mid_w >= 0.999 else 0.0
+        if mid_w >= 0.999 and not args.mid_root_only:
+            locked_frame_list.append(mid_idx)
+        print(f"[Mid Pose] Weight={mid_w:.2f} ({'root XYZ only' if args.mid_root_only else 'full pose'}) at frame {mid_idx} / {num_frames - 1}")
 
+    joint_weights = joint_weights * valid_channel_mask
     keyframe_poses_norm = (keyframe_poses - mean) / std
-    pred_clip_norm = sample_inbetween_clip(
-        inbetweener, keyframe_poses_norm, locked_mask, style_id, cfg_scale=args.cfg, steps=args.steps, seed=args.seed
+    target_joints_norm = pack_flat_to_joint_tokens(keyframe_poses_norm, num_joints, foot_indices)
+
+    pred_joints_norm = sample_inbetween_clip(
+        inbetweener=inbetweener,
+        target_joints_norm=target_joints_norm,
+        joint_weights=joint_weights,
+        joint_metadata=joint_metadata,
+        graph_dist_matrix=graph_dist_matrix,
+        valid_channel_mask=valid_channel_mask,
+        style_id=style_id,
+        cfg_scale=args.cfg,
+        steps=args.steps,
+        seed=args.seed,
     )
-    pred_clip = (pred_clip_norm * std + mean)[0]
+    pred_flat_norm = unpack_joint_tokens_to_flat(pred_joints_norm, foot_indices)
+    pred_clip = (pred_flat_norm * std + mean)[0]
 
     pred_path = args.out_dir / f"pred_{args.mode}.bvh"
     export_tensor_to_bvh(
@@ -347,7 +429,6 @@ def main():
             keyframe_poses[0, mid_idx : mid_idx + 1].repeat(2, 1), dataset_pkg, pose_mid_path, apply_ik=False
         )
 
-    # Save anchor coordinates (in meters) and static pose BVHs for Blender inspection.
     meta = {
         "pred_bvh": str(pred_path.resolve()),
         "gt_bvh": str((args.out_dir / "gt.bvh").resolve()) if args.mode == "eval" else None,

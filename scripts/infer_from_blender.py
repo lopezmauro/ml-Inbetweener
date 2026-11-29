@@ -13,8 +13,19 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.bvh_io import forward_kinematics, mat_to_rot6d, rot6d_to_mat, write_bvh
 from core.foot_ik import apply_foot_lock_ik
-from core.model import KeyframeInbetweener
-from scripts.sample import estimate_transition_frames
+from core.model import (
+    JOINT_FEAT_DIM,
+    build_joint_metadata,
+    compute_skeleton_graph_distances,
+    pack_flat_to_joint_tokens,
+    unpack_joint_tokens_to_flat,
+)
+from scripts.sample import (
+    build_valid_channel_mask,
+    estimate_transition_frames,
+    load_inbetweener_from_checkpoint,
+    sample_inbetween_clip,
+)
 
 
 def _compute_canonical_transform(
@@ -24,7 +35,7 @@ def _compute_canonical_transform(
     left_hip_idx: Optional[int],
     right_hip_idx: Optional[int],
 ) -> Tuple[np.ndarray, float, np.ndarray]:
-    """Computes (xz0, yaw_rad, Ry_to_canon) that moves root XZ to (0,0) and faces +Z."""
+    """Computes (xz0, yaw_rad, rot_y) moving start root XZ to (0, 0) and rotating facing to +Z."""
     if left_hip_idx is not None and right_hip_idx is not None:
         hip_across = world_pos_m[left_hip_idx] - world_pos_m[right_hip_idx]
         forward = np.cross(hip_across, np.array([0.0, 1.0, 0.0], dtype=np.float32))
@@ -47,7 +58,7 @@ def _apply_canonical_to_pose(
     xz0: np.ndarray,
     rot_y: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Transforms a single world-space pose into the start pose's canonical space."""
+    """Transforms one world-space pose into the start pose's canonical (+Z facing) frame."""
     canon_root = (root_pos_m - xz0) @ rot_y.T
     canon_rots = local_rots.copy()
     canon_rots[0] = rot_y @ local_rots[0]
@@ -60,7 +71,7 @@ def _uncanonicalize_clip(
     xz0: np.ndarray,             # (3,)
     rot_y: np.ndarray,           # (3, 3)
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Transforms a canonical-space generated clip back to original world XZ and yaw."""
+    """Transforms a canonical-space generated clip back to original Blender world XZ and yaw."""
     rot_y_inv = rot_y.T
     world_root = (root_pos_m @ rot_y_inv.T) + xz0
     world_rots = local_rots.copy()
@@ -76,9 +87,9 @@ def _pose_dict_to_arrays(
     bone_mats: Dict[str, list] = pose_dict["local_rots"]
     num_joints = len(joint_names)
     local_rots = np.repeat(np.eye(3, dtype=np.float32)[None, :, :], num_joints, axis=0)
-    for j_idx, name in enumerate(joint_names):
+    for joint_idx, name in enumerate(joint_names):
         if name in bone_mats:
-            local_rots[j_idx] = np.array(bone_mats[name], dtype=np.float32)
+            local_rots[joint_idx] = np.array(bone_mats[name], dtype=np.float32)
     return root_pos_m, local_rots
 
 
@@ -97,84 +108,12 @@ def _pack_canonical_pose(
             parents,
             offsets_m,
         )
-    # Approximate static foot contact from ankle/toe proximity to ground (y < 0.14m).
+    # Mark a foot planted only if it is close to the floor (< 0.16m) and near the lowest foot.
     foot_y = world_pos[0, foot_indices, 1].numpy()
     min_y = float(foot_y.min())
-    contacts = ((foot_y - min_y) < 0.06).astype(np.float32)
+    contacts = ((foot_y < 0.16) & ((foot_y - min_y) < 0.06)).astype(np.float32)
     rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_rots)).numpy().reshape(-1)
     return np.concatenate([canon_root, rot6d_flat, contacts], axis=-1).astype(np.float32)
-
-
-@torch.no_grad()
-def sample_inbetween_clip_weighted(
-    inbetweener: KeyframeInbetweener,
-    keyframe_poses_norm: torch.Tensor,   # (1, N, D)
-    weight_mask: torch.Tensor,           # (1, N, D) continuous weights in [0, 1]
-    style_id: int,
-    cfg_scale: float = 1.75,
-    steps: int = 20,
-    seed: int = 42,
-) -> torch.Tensor:
-    """
-    Flow Matching ODE integration supporting continuous per-bone weights in [0, 1]:
-      - w == 1.0: hard-locked for all steps (exact match)
-      - 0 < w < 1: guides the channel for the first w fraction of steps (Flow SDEdit),
-                   then releases it so the model refines natural timing and physics
-      - w == 0.0: completely free
-    """
-    device = keyframe_poses_norm.device
-    rng = torch.Generator(device=device).manual_seed(seed)
-
-    hard_mask = (weight_mask >= 0.999).float()
-    noise = torch.randn(keyframe_poses_norm.shape, generator=rng, device=device)
-    # Initialize hard locks exact and soft-guided channels partially blended toward target.
-    soft_init = weight_mask * keyframe_poses_norm + (1.0 - weight_mask) * noise
-    current_clip = hard_mask * keyframe_poses_norm + (1.0 - hard_mask) * soft_init
-
-    styled_id = torch.tensor([style_id], dtype=torch.long, device=device)
-    uncond_style_id = torch.tensor([inbetweener.null_style_id], dtype=torch.long, device=device)
-    use_cfg = (
-        inbetweener.num_styles > 1
-        and abs(cfg_scale - 1.0) > 1e-4
-        and style_id != inbetweener.null_style_id
-    )
-    step_size = 1.0 / steps
-
-    for step_idx in range(steps):
-        progress_scalar = step_idx * step_size
-        progress_tensor = torch.tensor([progress_scalar], dtype=torch.float32, device=device)
-
-        # Channels with weight w remain active while progress < w, then release for natural polish.
-        active_mask = (weight_mask > (progress_scalar + 1e-4)).float()
-        active_mask = torch.maximum(active_mask, hard_mask)
-
-        if use_cfg:
-            batched_clip = torch.cat([current_clip, current_clip], dim=0)
-            batched_keyframes = torch.cat([keyframe_poses_norm, keyframe_poses_norm], dim=0)
-            batched_mask = torch.cat([active_mask, active_mask], dim=0)
-            batched_progress = torch.cat([progress_tensor, progress_tensor], dim=0)
-            batched_style = torch.cat([styled_id, uncond_style_id], dim=0)
-
-            batched_pred = inbetweener(
-                batched_clip, batched_keyframes, batched_mask, batched_progress, batched_style
-            )
-            pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
-            pred_clean_guided = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
-        else:
-            pred_clean_guided = inbetweener(
-                current_clip, keyframe_poses_norm, active_mask, progress_tensor, styled_id
-            )
-
-        # Softly blend active guided channels during their active window; hard-clamp w == 1.0.
-        soft_pull = torch.where(active_mask > 0.5, weight_mask, torch.zeros_like(weight_mask))
-        pred_clean_guided = (1.0 - soft_pull) * pred_clean_guided + soft_pull * keyframe_poses_norm
-        pred_clean_guided = hard_mask * keyframe_poses_norm + (1.0 - hard_mask) * pred_clean_guided
-
-        flow_velocity = (pred_clean_guided - current_clip) / max(1.0 - progress_scalar, 1e-5)
-        current_clip = current_clip + step_size * flow_velocity
-        current_clip = hard_mask * keyframe_poses_norm + (1.0 - hard_mask) * current_clip
-
-    return current_clip
 
 
 def run_blender_request(request_path: Path) -> None:
@@ -187,6 +126,7 @@ def run_blender_request(request_path: Path) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dataset_pkg = torch.load(data_pt, weights_only=False)
     checkpoint = torch.load(ckpt_pt, map_location=device, weights_only=False)
+    inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
 
     joint_names: List[str] = dataset_pkg["joint_names"]
     parents: List[int] = dataset_pkg["parents"]
@@ -197,6 +137,10 @@ def run_blender_request(request_path: Path) -> None:
     max_frames = int(checkpoint.get("max_frames", dataset_pkg.get("window", 120)))
     min_frames = int(checkpoint.get("min_frames", 24))
 
+    graph_dist_matrix = compute_skeleton_graph_distances(parents, max_dist=inbetweener.max_graph_dist).to(device)
+    joint_metadata = build_joint_metadata(parents, offsets_m.to(device), foot_indices).to(device)
+    valid_channel_mask = build_valid_channel_mask(num_joints, foot_indices, device)
+
     left_hips = [
         i for i, n in enumerate(joint_names) if "left" in n.lower() and ("hip" in n.lower() or "upleg" in n.lower())
     ]
@@ -206,7 +150,7 @@ def run_blender_request(request_path: Path) -> None:
     left_hip_idx = left_hips[0] if left_hips else None
     right_hip_idx = right_hips[0] if right_hips else None
 
-    # 1. Extract Start and End poses from Blender request and compute canonical frame from Start.
+    # 1. Extract Start, End, and all In-Between poses into the Start pose's canonical space.
     start_root, start_rots = _pose_dict_to_arrays(req["start_pose"], joint_names)
     end_root, end_rots = _pose_dict_to_arrays(req["end_pose"], joint_names)
 
@@ -223,17 +167,24 @@ def run_blender_request(request_path: Path) -> None:
 
     start_c_root, start_c_rots = _apply_canonical_to_pose(start_root, start_rots, xz0, rot_y)
     end_c_root, end_c_rots = _apply_canonical_to_pose(end_root, end_rots, xz0, rot_y)
-
     start_feat = torch.from_numpy(_pack_canonical_pose(start_c_root, start_c_rots, parents, offsets_m, foot_indices))
     end_feat = torch.from_numpy(_pack_canonical_pose(end_c_root, end_c_rots, parents, offsets_m, foot_indices))
 
-    # 2. Load model and resolve style ID.
-    inbetweener = KeyframeInbetweener(
-        feat_dim=checkpoint["feat_dim"], num_styles=checkpoint["num_styles"]
-    ).to(device)
-    inbetweener.load_state_dict(checkpoint["model"])
-    inbetweener.eval()
+    inbetweens = req.get("inbetweens", [])
+    parsed_inbetweens: List[Tuple[dict, torch.Tensor]] = []
+    waypoint_poses: List[torch.Tensor] = []
+    for inb in inbetweens:
+        inb_root, inb_rots = _pose_dict_to_arrays(inb["pose"], joint_names)
+        inb_c_root, inb_c_rots = _apply_canonical_to_pose(inb_root, inb_rots, xz0, rot_y)
+        inb_feat = torch.from_numpy(
+            _pack_canonical_pose(inb_c_root, inb_c_rots, parents, offsets_m, foot_indices)
+        )
+        parsed_inbetweens.append((inb, inb_feat))
+        # Include waypoints whose root position is actively weighted when estimating path duration.
+        if float(inb.get("root_weight", 1.0)) > 0.1:
+            waypoint_poses.append(inb_feat)
 
+    # 2. Resolve requested locomotion style ID.
     style_name = req.get("style", "None")
     if style_name.lower() == "none":
         style_id = inbetweener.null_style_id
@@ -245,7 +196,7 @@ def run_blender_request(request_path: Path) -> None:
         style_id = inbetweener.null_style_id
         resolved_style = None
 
-    # 3. Determine clip duration (manual or auto-estimated from Start -> End distance).
+    # 3. Determine clip duration from manual frame count or total Start -> Waypoints -> End distance.
     requested_frames = int(req.get("frames", 0))
     if requested_frames > 0:
         num_frames = max(12, min(max_frames, requested_frames))
@@ -258,67 +209,67 @@ def run_blender_request(request_path: Path) -> None:
             min_frames=min_frames,
             max_frames=max_frames,
             fps=fps,
+            waypoint_poses=waypoint_poses,
         )
 
+    # 4. Pack boundary keyframes and weighted in-betweens into (1, N, J, 10) tokens + weights.
     feat_dim = int(checkpoint["feat_dim"])
     keyframe_poses = torch.zeros((1, num_frames, feat_dim), device=device)
-    weight_mask = torch.zeros((1, num_frames, feat_dim), device=device)
+    joint_weights = torch.zeros((1, num_frames, num_joints, JOINT_FEAT_DIM), device=device)
 
     keyframe_poses[0, 0] = start_feat.to(device)
-    weight_mask[0, 0, :] = 1.0
+    joint_weights[0, 0, :, :] = 1.0
     keyframe_poses[0, -1] = end_feat.to(device)
-    weight_mask[0, -1, :] = 1.0
+    joint_weights[0, -1, :, :] = 1.0
     hard_locked_frames = [0, num_frames - 1]
 
-    # 4. Apply any number of user in-between poses with per-bone & root weights in [0, 1].
-    inbetweens = req.get("inbetweens", [])
-    for idx_inb, inb in enumerate(inbetweens):
-        inb_root, inb_rots = _pose_dict_to_arrays(inb["pose"], joint_names)
-        inb_c_root, inb_c_rots = _apply_canonical_to_pose(inb_root, inb_rots, xz0, rot_y)
-        inb_feat = torch.from_numpy(
-            _pack_canonical_pose(inb_c_root, inb_c_rots, parents, offsets_m, foot_indices)
-        ).to(device)
-
+    for idx_inb, (inb, inb_feat) in enumerate(parsed_inbetweens):
         if inb.get("auto_frame", False) or int(inb.get("frame", -1)) < 0:
-            # Evenly space auto-placed in-betweens between start and end.
-            target_f = int(round((idx_inb + 1) * (num_frames - 1) / (len(inbetweens) + 1)))
+            target_f = int(round((idx_inb + 1) * (num_frames - 1) / (len(parsed_inbetweens) + 1)))
         else:
             # Blender frames are 1-based; convert cleanly to 0-based index inside [1, num_frames - 2].
             target_f = int(inb["frame"]) - 1
         target_f = max(1, min(num_frames - 2, target_f))
 
-        keyframe_poses[0, target_f] = inb_feat
-
+        keyframe_poses[0, target_f] = inb_feat.to(device)
         root_w = float(np.clip(inb.get("root_weight", 1.0), 0.0, 1.0))
         bone_weights_map: Dict[str, float] = inb.get("bone_weights", {})
-        weight_mask[0, target_f, :3] = root_w
+        joint_weights[0, target_f, 0, 6:9] = root_w
 
         all_hard = root_w >= 0.999
-        for j_idx, j_name in enumerate(joint_names):
-            bw = float(np.clip(bone_weights_map.get(j_name, 1.0), 0.0, 1.0))
-            weight_mask[0, target_f, 3 + 6 * j_idx : 3 + 6 * (j_idx + 1)] = bw
-            if bw < 0.999:
+        for joint_idx, joint_name in enumerate(joint_names):
+            bone_w = float(np.clip(bone_weights_map.get(joint_name, 1.0), 0.0, 1.0))
+            joint_weights[0, target_f, joint_idx, 0:6] = bone_w
+            if bone_w < 0.999:
                 all_hard = False
 
-        # Only lock contact channels when the entire pose is hard-locked.
-        weight_mask[0, target_f, 3 + 6 * num_joints :] = 1.0 if all_hard else 0.0
+        # Lock contact channels only when the entire pose is hard-locked (matches training contract).
+        joint_weights[0, target_f, :, 9] = 1.0 if all_hard else 0.0
         if all_hard:
             hard_locked_frames.append(target_f)
 
-    # 5. Run weighted Flow Matching sampling in canonical space.
-    mean = dataset_pkg["mean"].to(device)
-    std = dataset_pkg["std"].to(device)
+    joint_weights = joint_weights * valid_channel_mask
+
+    # 5. Run clean native-weight Skeletal-Temporal Flow Matching ODE in canonical space.
+    mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
+    std = checkpoint.get("std", dataset_pkg["std"]).to(device)
     keyframe_poses_norm = (keyframe_poses - mean) / std
-    pred_norm = sample_inbetween_clip_weighted(
+    target_joints_norm = pack_flat_to_joint_tokens(keyframe_poses_norm, num_joints, foot_indices)
+
+    pred_joints_norm = sample_inbetween_clip(
         inbetweener=inbetweener,
-        keyframe_poses_norm=keyframe_poses_norm,
-        weight_mask=weight_mask,
+        target_joints_norm=target_joints_norm,
+        joint_weights=joint_weights,
+        joint_metadata=joint_metadata,
+        graph_dist_matrix=graph_dist_matrix,
+        valid_channel_mask=valid_channel_mask,
         style_id=style_id,
         cfg_scale=float(req.get("cfg", 1.75)),
         steps=int(req.get("steps", 20)),
         seed=int(req.get("seed", 42)),
     )
-    pred_clip = (pred_norm * std + mean)[0]
+    pred_flat_norm = unpack_joint_tokens_to_flat(pred_joints_norm, foot_indices)
+    pred_clip = (pred_flat_norm * std + mean)[0]
 
     # 6. Un-canonicalize back to Blender world space and apply optional 2-bone foot-lock IK.
     canon_root_out = pred_clip[:, :3].cpu().numpy()
