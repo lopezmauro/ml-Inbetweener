@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
+from tqdm import tqdm
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -206,7 +207,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data_dir", type=Path, required=True, help="Root folder containing 100STYLE BVHs & Frame_Cuts.csv")
     parser.add_argument("--out_pt", type=Path, default=Path("data/100style_poc.pt"))
-    parser.add_argument("--styles", nargs="+", default=DEFAULT_STYLES, help="Styles to include (e.g., --styles Neutral)")
+    parser.add_argument(
+        "--styles",
+        nargs="+",
+        default=DEFAULT_STYLES,
+        help="Styles to include (e.g., --styles Neutral Angry, or --styles ALL for all styles)",
+    )
     parser.add_argument("--movements", nargs="+", default=None, help="Optional movement filter (e.g., FW SW TR1)")
     parser.add_argument("--window", type=int, default=120, help="Max window length at 30 fps (120 = 4s)")
     parser.add_argument("--stride", type=int, default=30, help="Sliding window stride at 30 fps")
@@ -214,6 +220,7 @@ def main():
     args = parser.parse_args()
 
     cuts = load_frame_cuts(args.data_dir / "Frame_Cuts.csv")
+    include_all_styles = any(style.lower() in ("all", "*") for style in args.styles)
     style_lookup = {style.lower(): style for style in args.styles}
     movement_filter = {mov.upper() for mov in args.movements} if args.movements else None
     bvh_files = sorted(args.data_dir.rglob("*.bvh"))
@@ -227,12 +234,14 @@ def main():
             continue
         style_raw, movement = stem_parts[0], stem_parts[1].upper()
         available_styles.add(style_raw)
-        if style_raw.lower() in style_lookup:
+        if include_all_styles or style_raw.lower() in style_lookup:
             if movement_filter is None or movement in movement_filter:
-                selected_files.append((bvh_path, style_lookup[style_raw.lower()], movement))
+                resolved_style = style_raw if include_all_styles else style_lookup[style_raw.lower()]
+                selected_files.append((bvh_path, resolved_style, movement))
 
     if not selected_files:
         raise RuntimeError(f"No matching BVHs for styles={args.styles}, movements={args.movements}. Found styles sample: {sorted(available_styles)[:15]}")
+    print(f"[Discovery] Matched {len(selected_files)} BVH files across {len({s for _, s, _ in selected_files})} styles.")
 
     ref_bvh = read_bvh(selected_files[0][0])
     run_fk_and_roundtrip_check(ref_bvh, args.scale_to_m, args.out_pt.parent / "phase1_roundtrip_check.bvh")
@@ -267,8 +276,11 @@ def main():
     style_ids: List[int] = []
     val_mask: List[bool] = []  # Hold out last 10% of each clip (non-overlapping) for validation
 
-    for path, style_name, movement in selected_files:
+    for path, style_name, movement in tqdm(selected_files, desc="Preprocessing BVHs"):
         bvh = read_bvh(path)
+        if len(bvh.joint_names) != len(ref_bvh.joint_names):
+            print(f"[WARN] Skipping {path.name}: joint count {len(bvh.joint_names)} != {len(ref_bvh.joint_names)}")
+            continue
         start_frame, end_frame = cuts.get((style_name.lower(), movement), (0, len(bvh.root_pos)))
         # Trim at 60 fps then downsample 2x -> 30 fps
         root_pos_m = (bvh.root_pos[start_frame:end_frame:2] * args.scale_to_m).astype(np.float32)
