@@ -44,9 +44,11 @@ Movement codes in 100STYLE: `FW` (Forward Walk), `FR` (Forward Run), `BW` (Backw
 
 ```text
 ml-Inbetweener/
-├── core/                         # Core library modules
+├── core/                         # Core DCC-agnostic library modules
 │   ├── bvh_io.py                 # BVH I/O, 6D rotations, differentiable FK
+│   ├── chaining.py               # Sliding-window chaining, PCHIP path spline & overlap stitching
 │   ├── foot_ik.py                # Velocity-gated analytic 2-bone leg IK with anatomical knee pole
+│   ├── inference.py              # DCC-agnostic inference engine (single-window, chaining, easing, BVH/JSON export)
 │   ├── losses.py                 # Modular weighted reconstruction, kinematic, foot & seam losses
 │   ├── model.py                  # KeyframeInbetweener, StyledTemporalBlock, TemporalSelfAttention
 │   └── synthetic_data.py         # Body groups, continuous mask/weight sampling, pose augmentation
@@ -54,7 +56,7 @@ ml-Inbetweener/
 │   ├── preprocess_100style.py    # Trim, downsample (30 fps), canonicalize, compute style stride stats
 │   ├── train.py                  # Flow Matching training, validation & checkpointing loop
 │   ├── sample.py                 # Shared ODE sampler & CLI inference (eval / custom 2-pose & 3-pose)
-│   └── infer_from_blender.py     # Native continuous-weight inference + boundary easing backend for Blender
+│   └── infer_dcc.py              # Thin DCC CLI wrapper (--request / --list_styles) for Blender, Maya, etc.
 ├── blender/                      # Blender scripts & UI addon
 │   ├── blender_inbetweener_ui.py # Interactive 3D Viewport N-panel UI (Start, End, N In-Betweens + weights)
 │   └── blender_load_result.py    # Quick loader for CLI outputs/meta.json

@@ -1,0 +1,339 @@
+import json
+import math
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+from core.bvh_io import write_bvh
+from core.chaining import (
+    build_pose_weight_vector,
+    generate_chained_motion,
+    resolve_inbetween_frames,
+)
+from core.foot_ik import apply_foot_lock_ik
+from scripts.sample import estimate_transition_frames, load_inbetweener_from_checkpoint
+
+MAX_CHAINED_FRAMES = 1200
+
+
+def pose_dict_to_arrays(
+    pose_dict: dict, joint_names: List[str]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Extracts root_pos_m (3,) and local_rots (J, 3, 3) ordered by dataset joint_names."""
+    root_pos_m = np.array(pose_dict["root_pos_m"], dtype=np.float32)
+    bone_mats: Dict[str, list] = pose_dict["local_rots"]
+    num_joints = len(joint_names)
+    local_rots = np.repeat(np.eye(3, dtype=np.float32)[None, :, :], num_joints, axis=0)
+    for joint_idx, name in enumerate(joint_names):
+        if name in bone_mats:
+            local_rots[joint_idx] = np.array(bone_mats[name], dtype=np.float32)
+    return root_pos_m, local_rots
+
+
+def _geodesic_midpoint(rot_a: np.ndarray, rot_b: np.ndarray) -> np.ndarray:
+    """Computes the exact SLERP midpoint between two 3x3 rotation matrices."""
+    rel_vec = Rotation.from_matrix(rot_a.T @ rot_b).as_rotvec()
+    return (rot_a @ Rotation.from_rotvec(0.5 * rel_vec).as_matrix()).astype(np.float32)
+
+
+def apply_smooth_boundary_easing(
+    world_root_m: np.ndarray,    # (N, 3)
+    world_rots: np.ndarray,      # (N, J, 3, 3)
+    weight_mask: np.ndarray,     # (N, D) continuous weights in [0, 1]
+    ease_frames: int = 6,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Spreads any leftover seam residual at hard-locked (w == 1) frames smoothly over +-ease_frames
+    using a raised-cosine curve so custom OOD poses never 1-frame pop."""
+    num_frames, num_joints = world_rots.shape[0], world_rots.shape[1]
+    if ease_frames <= 0 or num_frames < 4:
+        return world_root_m, world_rots
+
+    out_root = world_root_m.copy()
+    out_rots = world_rots.copy()
+
+    # 1. Smoothly ease any leftover root position residual at hard-locked root frames.
+    root_hard_frames = np.where(weight_mask[:, :3].min(axis=-1) >= 0.999)[0].tolist()
+    root_delta_accum = np.zeros_like(out_root)
+    for idx_pos, lock_f in enumerate(root_hard_frames):
+        if lock_f == 0:
+            est_pos = world_root_m[1] - (world_root_m[2] - world_root_m[1])
+        elif lock_f == num_frames - 1:
+            est_pos = world_root_m[-2] + (world_root_m[-2] - world_root_m[-3])
+        else:
+            est_pos = 0.5 * (world_root_m[lock_f - 1] + world_root_m[lock_f + 1])
+
+        residual = world_root_m[lock_f] - est_pos
+        if float(np.linalg.norm(residual)) < 1e-4:
+            continue
+
+        prev_lock = root_hard_frames[idx_pos - 1] if idx_pos > 0 else -1
+        next_lock = root_hard_frames[idx_pos + 1] if idx_pos + 1 < len(root_hard_frames) else num_frames
+        left_span = min(ease_frames, (lock_f - prev_lock - 1) // 2) if prev_lock >= 0 else min(ease_frames, lock_f)
+        right_span = min(ease_frames, (next_lock - lock_f - 1) // 2) if next_lock < num_frames else min(ease_frames, num_frames - 1 - lock_f)
+
+        for offset in range(1, left_span + 1):
+            alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (left_span + 1)))
+            root_delta_accum[lock_f - offset] += alpha * residual
+        for offset in range(1, right_span + 1):
+            alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (right_span + 1)))
+            root_delta_accum[lock_f + offset] += alpha * residual
+    out_root = out_root + root_delta_accum
+
+    # 2. Smoothly ease any leftover per-bone rotation seam residual in shortest-arc axis-angle space.
+    for joint_idx in range(num_joints):
+        col_start = 3 + 6 * joint_idx
+        bone_hard_frames = np.where(weight_mask[:, col_start : col_start + 6].min(axis=-1) >= 0.999)[0].tolist()
+        if not bone_hard_frames:
+            continue
+
+        rotvec_accum = np.zeros((num_frames, 3), dtype=np.float32)
+        for idx_pos, lock_f in enumerate(bone_hard_frames):
+            if lock_f == 0:
+                est_rot = world_rots[1, joint_idx]
+            elif lock_f == num_frames - 1:
+                est_rot = world_rots[num_frames - 2, joint_idx]
+            else:
+                est_rot = _geodesic_midpoint(world_rots[lock_f - 1, joint_idx], world_rots[lock_f + 1, joint_idx])
+
+            delta_rotvec = Rotation.from_matrix(world_rots[lock_f, joint_idx] @ est_rot.T).as_rotvec().astype(np.float32)
+            if float(np.linalg.norm(delta_rotvec)) < 1e-4:
+                continue
+
+            prev_lock = bone_hard_frames[idx_pos - 1] if idx_pos > 0 else -1
+            next_lock = bone_hard_frames[idx_pos + 1] if idx_pos + 1 < len(bone_hard_frames) else num_frames
+            left_span = min(ease_frames, (lock_f - prev_lock - 1) // 2) if prev_lock >= 0 else min(ease_frames, lock_f)
+            right_span = min(ease_frames, (next_lock - lock_f - 1) // 2) if next_lock < num_frames else min(ease_frames, num_frames - 1 - lock_f)
+
+            for offset in range(1, left_span + 1):
+                alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (left_span + 1)))
+                rotvec_accum[lock_f - offset] += alpha * delta_rotvec
+            for offset in range(1, right_span + 1):
+                alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (right_span + 1)))
+                rotvec_accum[lock_f + offset] += alpha * delta_rotvec
+
+        for frame_idx in range(num_frames):
+            if float(np.linalg.norm(rotvec_accum[frame_idx])) > 1e-5:
+                delta_m = Rotation.from_rotvec(rotvec_accum[frame_idx]).as_matrix().astype(np.float32)
+                out_rots[frame_idx, joint_idx] = delta_m @ out_rots[frame_idx, joint_idx]
+
+    return out_root.astype(np.float32), out_rots.astype(np.float32)
+
+
+def export_animation_json(
+    out_path: Path,
+    joint_names: List[str],
+    root_pos_m: np.ndarray,      # (N, 3) Y-up meters
+    local_rots: np.ndarray,      # (N, J, 3, 3) parent-relative matrices
+    fps: float,
+) -> None:
+    """Exports DCC-neutral per-frame root positions and local XYZW quaternions for direct key baking."""
+    num_frames, num_joints = local_rots.shape[0], local_rots.shape[1]
+    quats = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(num_frames, num_joints, 4)
+    payload = {
+        "fps": float(fps),
+        "frames": int(num_frames),
+        "joint_names": joint_names,
+        "root_pos_m": np.round(root_pos_m, 6).tolist(),
+        "local_quats_xyzw": np.round(quats, 6).tolist(),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def list_dataset_metadata(data_pt: Path) -> dict:
+    """Returns sorted style names and skeleton joint names from a preprocessed dataset .pt."""
+    pkg = torch.load(data_pt, weights_only=False)
+    return {
+        "styles": ["None"] + sorted(pkg["style_to_id"].keys()),
+        "joint_names": pkg["joint_names"],
+    }
+
+
+def _find_hip_indices(joint_names: List[str]) -> Tuple[Optional[int], Optional[int]]:
+    left_hips = [i for i, n in enumerate(joint_names) if "left" in n.lower() and ("hip" in n.lower() or "upleg" in n.lower())]
+    right_hips = [i for i, n in enumerate(joint_names) if "right" in n.lower() and ("hip" in n.lower() or "upleg" in n.lower())]
+    return (left_hips[0] if left_hips else None), (right_hips[0] if right_hips else None)
+
+
+def run_inference_request(req: dict) -> dict:
+    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH/JSON."""
+    data_pt = Path(req["data_pt"])
+    ckpt_pt = Path(req["ckpt_pt"])
+    out_bvh = Path(req["out_bvh"]) if req.get("out_bvh") else None
+    out_anim_json = Path(req["out_anim_json"]) if req.get("out_anim_json") else None
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dataset_pkg = torch.load(data_pt, weights_only=False)
+    checkpoint = torch.load(ckpt_pt, map_location=device, weights_only=False)
+    inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
+
+    joint_names: List[str] = dataset_pkg["joint_names"]
+    parents: List[int] = dataset_pkg["parents"]
+    offsets_m: torch.Tensor = dataset_pkg["offsets_m"]
+    foot_indices: List[int] = dataset_pkg["foot_indices"]
+    fps = float(dataset_pkg.get("fps", 30.0))
+    feat_dim = int(checkpoint["feat_dim"])
+    model_max_frames = int(checkpoint.get("max_frames", dataset_pkg.get("window", 120)))
+    min_frames = int(checkpoint.get("min_frames", 24))
+    left_hip_idx, right_hip_idx = _find_hip_indices(joint_names)
+
+    # 1. Parse Start, End, and all In-Between world poses (Y-up meters) and constraint weights.
+    start_root, start_rots = pose_dict_to_arrays(req["start_pose"], joint_names)
+    end_root, end_rots = pose_dict_to_arrays(req["end_pose"], joint_names)
+    end_weight_vec, end_all_hard = build_pose_weight_vector(
+        float(req.get("end_root_weight", 1.0)), req.get("end_bone_weights", None), joint_names, feat_dim
+    )
+
+    parsed_inbetweens: List[dict] = []
+    waypoint_roots: List[torch.Tensor] = []
+    for inb in req.get("inbetweens", []):
+        inb_root, inb_rots = pose_dict_to_arrays(inb["pose"], joint_names)
+        root_w = float(np.clip(inb.get("root_weight", 1.0), 0.0, 1.0))
+        weight_vec, all_hard = build_pose_weight_vector(root_w, inb.get("bone_weights", {}), joint_names, feat_dim)
+        parsed_inbetweens.append({
+            "world_root": inb_root,
+            "world_rots": inb_rots,
+            "auto_frame": bool(inb.get("auto_frame", False)),
+            "frame": int(inb.get("frame", -1)),
+            "root_weight": root_w,
+            "weight_vec": weight_vec,
+            "all_hard": all_hard,
+        })
+        if root_w > 0.1:
+            waypoint_roots.append(torch.from_numpy(inb_root))
+
+    # 2. Resolve locomotion style ID.
+    style_name = req.get("style", "None")
+    if style_name.lower() == "none" or style_name not in dataset_pkg["style_to_id"]:
+        style_id = inbetweener.null_style_id
+        resolved_style = None
+    else:
+        style_id = dataset_pkg["style_to_id"][style_name]
+        resolved_style = style_name
+
+    # 3. Determine total clip length (uncapped up to MAX_CHAINED_FRAMES when chaining is enabled).
+    enable_chaining = bool(req.get("enable_chaining", True))
+    max_total_frames = MAX_CHAINED_FRAMES if enable_chaining else model_max_frames
+    requested_frames = int(req.get("frames", 0))
+    duration_scale = float(np.clip(req.get("duration_scale", 1.0), 0.5, 1.5))
+
+    if requested_frames > 0:
+        num_frames = max(12, min(max_total_frames, requested_frames))
+    else:
+        num_frames = estimate_transition_frames(
+            torch.from_numpy(start_root),
+            torch.from_numpy(end_root),
+            resolved_style,
+            dataset_pkg,
+            min_frames=min_frames,
+            max_frames=max_total_frames,
+            fps=fps,
+            duration_buffer=duration_scale,
+            waypoint_poses=waypoint_roots,
+        )
+
+    # 4. Resolve arc-length in-between frames and track hard-locked keyframes for Foot-Lock IK.
+    resolved_frames = resolve_inbetween_frames(start_root, end_root, parsed_inbetweens, num_frames)
+    hard_locked_frames = [0]
+    if end_all_hard:
+        hard_locked_frames.append(num_frames - 1)
+    for item, target_f in zip(parsed_inbetweens, resolved_frames):
+        item["target_f"] = target_f
+        if item["all_hard"]:
+            hard_locked_frames.append(target_f)
+
+    # 5. Generate single-window (<= 120f) or re-canonicalized sliding-window chained motion (> 120f).
+    mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
+    std = checkpoint.get("std", dataset_pkg["std"]).to(device)
+    eff_window_size = model_max_frames if num_frames <= model_max_frames else min(100, model_max_frames)
+    chain_overlap = int(np.clip(req.get("chain_overlap", 4), 2, 8))
+    auto_turn_path = bool(req.get("auto_turn_path", True))
+
+    world_root_m, world_rots, pred_contacts, user_weight_mask, num_windows = generate_chained_motion(
+        inbetweener=inbetweener,
+        start_root=start_root,
+        start_rots=start_rots,
+        end_root=end_root,
+        end_rots=end_rots,
+        end_weight_vec=end_weight_vec,
+        resolved_inbetweens=parsed_inbetweens,
+        total_frames=num_frames,
+        style_id=style_id,
+        mean=mean,
+        std=std,
+        parents=parents,
+        offsets_m=offsets_m,
+        foot_indices=foot_indices,
+        left_hip_idx=left_hip_idx,
+        right_hip_idx=right_hip_idx,
+        window_size=eff_window_size,
+        overlap=chain_overlap,
+        min_frames=min_frames,
+        auto_turn_path=auto_turn_path,
+        cfg_scale=float(req.get("cfg", 1.75)),
+        steps=int(req.get("steps", 20)),
+        seed=int(req.get("seed", 42)),
+    )
+
+    # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.
+    if bool(req.get("boundary_ease", True)):
+        world_root_m, world_rots = apply_smooth_boundary_easing(
+            world_root_m=world_root_m,
+            world_rots=world_rots,
+            weight_mask=user_weight_mask,
+            ease_frames=int(req.get("ease_frames", 6)),
+        )
+
+    if bool(req.get("foot_ik", True)) and num_frames >= 4:
+        world_rots = apply_foot_lock_ik(
+            root_pos_m=world_root_m,
+            local_rots=world_rots,
+            pred_contacts=pred_contacts,
+            joint_names=joint_names,
+            parents=parents,
+            offsets_m=offsets_m.cpu().numpy(),
+            foot_indices=foot_indices,
+            locked_frames=tuple(sorted(set(hard_locked_frames))),
+            blend_frames=4,
+            fps=fps,
+        )
+
+    # 7. Export BVH and/or DCC-neutral animation JSON (for direct keyframe baking in Maya, etc.).
+    if out_bvh is not None:
+        root_pos_raw = world_root_m / float(dataset_pkg["scale_to_m"])
+        write_bvh(
+            out_bvh,
+            dataset_pkg["header_text"],
+            dataset_pkg["channels"],
+            dataset_pkg["rot_orders"],
+            root_pos_raw,
+            world_rots,
+            frame_time=1.0 / fps,
+        )
+    if out_anim_json is not None:
+        export_animation_json(out_anim_json, joint_names, world_root_m, world_rots, fps=fps)
+
+    resp = {
+        "status": "ok",
+        "out_bvh": str(out_bvh.resolve()) if out_bvh is not None else None,
+        "out_anim_json": str(out_anim_json.resolve()) if out_anim_json is not None else None,
+        "frames": num_frames,
+        "num_windows": num_windows,
+        "style": style_name,
+        "num_inbetweens": len(parsed_inbetweens),
+    }
+    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_name})")
+    return resp
+
+
+def run_inference_from_json(request_path: Path) -> dict:
+    """Loads a JSON request file, runs inference, and writes response_json if provided."""
+    req = json.loads(request_path.read_text(encoding="utf-8"))
+    resp = run_inference_request(req)
+    if req.get("response_json"):
+        response_path = Path(req["response_json"])
+        response_path.parent.mkdir(parents=True, exist_ok=True)
+        response_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
+    return resp
