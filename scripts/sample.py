@@ -95,7 +95,7 @@ def estimate_transition_frames(
     min_frames: int = 24,
     max_frames: int = 120,
     fps: float = 30.0,
-    duration_buffer: float = 1.10,
+    duration_buffer: float = 1.00,
     waypoint_poses: Optional[Sequence[torch.Tensor]] = None,
 ) -> int:
     """Estimates natural frame count from total XZ path length (including waypoints) and style stride."""

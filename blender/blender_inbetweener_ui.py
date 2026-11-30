@@ -56,24 +56,24 @@ def _resolve_path(project_dir: str, rel_or_abs: str) -> Path:
     return path if path.is_absolute() else (Path(project_dir) / path)
 
 
-def _group_weight_for_bone(item, bone_name: str) -> float:
-    """Maps a bone name to its corresponding body-group weight slider on an In-Between item."""
+def _group_weight_for_bone(owner, bone_name: str, prefix: str = "") -> float:
+    """Maps a bone name to its corresponding body-group weight slider on an In-Between or End Pose."""
     low = bone_name.lower()
     if "neck" in low or "head" in low:
-        return float(item.head_weight)
+        return float(getattr(owner, f"{prefix}head_weight"))
     is_left = "left" in low
     is_right = "right" in low
     is_arm = any(k in low for k in ("collar", "shoulder", "arm", "elbow", "wrist", "hand"))
     is_leg = any(k in low for k in ("hip", "thigh", "upleg", "knee", "ankle", "foot", "toe"))
     if is_arm and is_left:
-        return float(item.left_arm_weight)
+        return float(getattr(owner, f"{prefix}left_arm_weight"))
     if is_arm and is_right:
-        return float(item.right_arm_weight)
+        return float(getattr(owner, f"{prefix}right_arm_weight"))
     if is_leg and is_left and low != "hips":
-        return float(item.left_leg_weight)
+        return float(getattr(owner, f"{prefix}left_leg_weight"))
     if is_leg and is_right and low != "hips":
-        return float(item.right_leg_weight)
-    return float(item.spine_weight)
+        return float(getattr(owner, f"{prefix}right_leg_weight"))
+    return float(getattr(owner, f"{prefix}spine_weight"))
 
 
 def extract_armature_pose_bvh(context, arm_obj) -> dict:
@@ -213,6 +213,18 @@ class INBTW_Settings(bpy.types.PropertyGroup):
         poll=_is_armature,
         description="Armature defining the End keyframe (Pose B)",
     )
+    use_end_weights: bpy.props.BoolProperty(
+        name="End Pose Weights",
+        default=False,
+        description="Customize body-group weights on the End Pose (e.g. lower legs so footsteps land naturally)",
+    )
+    end_root_weight: bpy.props.FloatProperty(name="Root Position", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_spine_weight: bpy.props.FloatProperty(name="Hips & Spine", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_head_weight: bpy.props.FloatProperty(name="Neck & Head", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_left_arm_weight: bpy.props.FloatProperty(name="Left Arm", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_right_arm_weight: bpy.props.FloatProperty(name="Right Arm", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_left_leg_weight: bpy.props.FloatProperty(name="Left Leg", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    end_right_leg_weight: bpy.props.FloatProperty(name="Right Leg", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
 
     inbetweens: bpy.props.CollectionProperty(type=INBTW_InbetweenPose)
     active_inbetween_idx: bpy.props.IntProperty(name="Active In-Between", default=0)
@@ -225,12 +237,31 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     auto_duration: bpy.props.BoolProperty(
         name="Auto Duration",
         default=True,
-        description="Estimate frame count from Start->End distance and style stride length (+10% buffer)",
+        description="Estimate frame count from path distance and style stride length",
+    )
+    duration_scale: bpy.props.FloatProperty(
+        name="Timing Scale",
+        default=1.0,
+        min=0.5,
+        max=1.5,
+        description="Scale auto-estimated frame count (< 1.0 = brisker pace, > 1.0 = slower)",
     )
     frames: bpy.props.IntProperty(name="Frames", default=72, min=16, max=120)
     cfg_scale: bpy.props.FloatProperty(name="CFG Scale", default=1.75, min=1.0, max=4.0)
     steps: bpy.props.IntProperty(name="ODE Steps", default=20, min=4, max=60)
     seed: bpy.props.IntProperty(name="Seed", default=42, min=0, max=999999)
+    boundary_ease: bpy.props.BoolProperty(
+        name="Smooth Boundary Easing",
+        default=True,
+        description="Ease leftover seam residuals across neighboring frames to remove 1-frame pops",
+    )
+    ease_frames: bpy.props.IntProperty(
+        name="Ease Frames",
+        default=6,
+        min=2,
+        max=16,
+        description="Half-window (frames) for smooth cosine boundary easing",
+    )
     foot_ik: bpy.props.BoolProperty(name="Foot-Lock IK", default=True)
     last_status: bpy.props.StringProperty(name="Status", default="Ready")
 
@@ -436,6 +467,13 @@ class INBTW_OT_Generate(bpy.types.Operator):
                 "bone_weights": bone_weights_dict,
             })
 
+        end_bone_weights = None
+        if s.use_end_weights:
+            end_bone_weights = {
+                bone_name: _group_weight_for_bone(s, bone_name, prefix="end_")
+                for bone_name in end_pose["local_rots"].keys()
+            }
+
         request_data = {
             "data_pt": str(data_pt),
             "ckpt_pt": str(ckpt_pt),
@@ -443,12 +481,17 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "response_json": str(resp_path),
             "style": s.style,
             "frames": 0 if s.auto_duration else int(s.frames),
+            "duration_scale": float(s.duration_scale),
             "cfg": float(s.cfg_scale),
             "steps": int(s.steps),
             "seed": int(s.seed),
+            "boundary_ease": bool(s.boundary_ease),
+            "ease_frames": int(s.ease_frames),
             "foot_ik": bool(s.foot_ik),
             "start_pose": start_pose,
             "end_pose": end_pose,
+            "end_root_weight": float(s.end_root_weight) if s.use_end_weights else 1.0,
+            "end_bone_weights": end_bone_weights,
             "inbetweens": inbetween_payload,
         }
         req_path.write_text(json.dumps(request_data, indent=2), encoding="utf-8")
@@ -537,6 +580,17 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         box.label(text="Boundary Poses", icon="KEYFRAME_HLT")
         box.prop(s, "start_armature")
         box.prop(s, "end_armature")
+        box.prop(s, "use_end_weights")
+        if s.use_end_weights:
+            sub_end = box.box()
+            sub_end.prop(s, "end_root_weight", slider=True)
+            col_ew = sub_end.column(align=True)
+            col_ew.prop(s, "end_spine_weight", slider=True)
+            col_ew.prop(s, "end_head_weight", slider=True)
+            col_ew.prop(s, "end_left_arm_weight", slider=True)
+            col_ew.prop(s, "end_right_arm_weight", slider=True)
+            col_ew.prop(s, "end_left_leg_weight", slider=True)
+            col_ew.prop(s, "end_right_leg_weight", slider=True)
 
         # 3. Dynamic In-Between Poses List + Weights.
         box = layout.box()
@@ -592,13 +646,19 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
 
         trow = box.row(align=True)
         trow.prop(s, "auto_duration")
-        if not s.auto_duration:
+        if s.auto_duration:
+            trow.prop(s, "duration_scale")
+        else:
             trow.prop(s, "frames")
 
         col_s = box.column(align=True)
         col_s.prop(s, "cfg_scale")
         col_s.prop(s, "steps")
         col_s.prop(s, "seed")
+        erow = box.row(align=True)
+        erow.prop(s, "boundary_ease")
+        if s.boundary_ease:
+            erow.prop(s, "ease_frames")
         box.prop(s, "foot_ik")
 
         # 5. Generate Button & Status.

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -108,6 +109,94 @@ def _pack_canonical_pose(
     return np.concatenate([canon_root, rot6d_flat, contacts], axis=-1).astype(np.float32)
 
 
+def _geodesic_midpoint(rot_a: np.ndarray, rot_b: np.ndarray) -> np.ndarray:
+    """Computes the exact SLERP midpoint between two 3x3 rotation matrices."""
+    rel_vec = Rotation.from_matrix(rot_a.T @ rot_b).as_rotvec()
+    return (rot_a @ Rotation.from_rotvec(0.5 * rel_vec).as_matrix()).astype(np.float32)
+
+
+def apply_smooth_boundary_easing(
+    world_root_m: np.ndarray,    # (N, 3)
+    world_rots: np.ndarray,      # (N, J, 3, 3)
+    weight_mask: np.ndarray,     # (N, D) continuous weights in [0, 1]
+    ease_frames: int = 6,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Spreads any leftover seam residual at hard-locked (w == 1) frames smoothly over +-ease_frames
+    using a raised-cosine curve so custom OOD poses never 1-frame pop."""
+    num_frames, num_joints = world_rots.shape[:2]
+    if ease_frames <= 0 or num_frames < 4:
+        return world_root_m, world_rots
+
+    out_root = world_root_m.copy()
+    out_rots = world_rots.copy()
+
+    # 1. Smoothly ease any leftover root-position seam residual at hard-locked root frames.
+    root_hard_frames = np.where(weight_mask[:, :3].min(axis=-1) >= 0.999)[0].tolist()
+    root_delta_accum = np.zeros_like(out_root)
+    for idx_pos, lock_f in enumerate(root_hard_frames):
+        if lock_f == 0:
+            est_root = 2.0 * world_root_m[1] - world_root_m[2]
+        elif lock_f == num_frames - 1:
+            est_root = 2.0 * world_root_m[num_frames - 2] - world_root_m[num_frames - 3]
+        else:
+            est_root = 0.5 * (world_root_m[lock_f - 1] + world_root_m[lock_f + 1])
+
+        residual = world_root_m[lock_f] - est_root
+        prev_lock = root_hard_frames[idx_pos - 1] if idx_pos > 0 else -1
+        next_lock = root_hard_frames[idx_pos + 1] if idx_pos + 1 < len(root_hard_frames) else num_frames
+
+        # Cap blend span at half the gap to adjacent locked frames so tails never collide.
+        left_span = min(ease_frames, (lock_f - prev_lock - 1) // 2) if prev_lock >= 0 else min(ease_frames, lock_f)
+        right_span = min(ease_frames, (next_lock - lock_f - 1) // 2) if next_lock < num_frames else min(ease_frames, num_frames - 1 - lock_f)
+
+        for offset in range(1, left_span + 1):
+            alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (left_span + 1)))
+            root_delta_accum[lock_f - offset] += alpha * residual
+        for offset in range(1, right_span + 1):
+            alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (right_span + 1)))
+            root_delta_accum[lock_f + offset] += alpha * residual
+    out_root = out_root + root_delta_accum
+
+    # 2. Smoothly ease any leftover per-bone rotation seam residual in shortest-arc axis-angle space.
+    for joint_idx in range(num_joints):
+        col_start = 3 + 6 * joint_idx
+        bone_hard_frames = np.where(weight_mask[:, col_start : col_start + 6].min(axis=-1) >= 0.999)[0].tolist()
+        if not bone_hard_frames:
+            continue
+
+        rotvec_accum = np.zeros((num_frames, 3), dtype=np.float32)
+        for idx_pos, lock_f in enumerate(bone_hard_frames):
+            if lock_f == 0:
+                est_rot = world_rots[1, joint_idx]
+            elif lock_f == num_frames - 1:
+                est_rot = world_rots[num_frames - 2, joint_idx]
+            else:
+                est_rot = _geodesic_midpoint(world_rots[lock_f - 1, joint_idx], world_rots[lock_f + 1, joint_idx])
+
+            delta_rotvec = Rotation.from_matrix(world_rots[lock_f, joint_idx] @ est_rot.T).as_rotvec().astype(np.float32)
+            if float(np.linalg.norm(delta_rotvec)) < 1e-4:
+                continue
+
+            prev_lock = bone_hard_frames[idx_pos - 1] if idx_pos > 0 else -1
+            next_lock = bone_hard_frames[idx_pos + 1] if idx_pos + 1 < len(bone_hard_frames) else num_frames
+            left_span = min(ease_frames, (lock_f - prev_lock - 1) // 2) if prev_lock >= 0 else min(ease_frames, lock_f)
+            right_span = min(ease_frames, (next_lock - lock_f - 1) // 2) if next_lock < num_frames else min(ease_frames, num_frames - 1 - lock_f)
+
+            for offset in range(1, left_span + 1):
+                alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (left_span + 1)))
+                rotvec_accum[lock_f - offset] += alpha * delta_rotvec
+            for offset in range(1, right_span + 1):
+                alpha = 0.5 * (1.0 + math.cos(math.pi * offset / (right_span + 1)))
+                rotvec_accum[lock_f + offset] += alpha * delta_rotvec
+
+        for frame_idx in range(num_frames):
+            if float(np.linalg.norm(rotvec_accum[frame_idx])) > 1e-5:
+                delta_m = Rotation.from_rotvec(rotvec_accum[frame_idx]).as_matrix().astype(np.float32)
+                out_rots[frame_idx, joint_idx] = delta_m @ out_rots[frame_idx, joint_idx]
+
+    return out_root.astype(np.float32), out_rots.astype(np.float32)
+
+
 def run_blender_request(request_path: Path) -> None:
     req = json.loads(request_path.read_text(encoding="utf-8"))
     data_pt = Path(req["data_pt"])
@@ -185,6 +274,7 @@ def run_blender_request(request_path: Path) -> None:
 
     # 3. Determine clip duration from manual frame count or total Start -> Waypoints -> End distance.
     requested_frames = int(req.get("frames", 0))
+    duration_scale = float(np.clip(req.get("duration_scale", 1.0), 0.5, 1.5))
     if requested_frames > 0:
         num_frames = max(12, min(max_frames, requested_frames))
     else:
@@ -196,6 +286,7 @@ def run_blender_request(request_path: Path) -> None:
             min_frames=min_frames,
             max_frames=max_frames,
             fps=fps,
+            duration_buffer=duration_scale,
             waypoint_poses=waypoint_poses,
         )
 
@@ -206,9 +297,27 @@ def run_blender_request(request_path: Path) -> None:
 
     keyframe_poses[0, 0] = start_feat.to(device)
     weight_mask[0, 0, :] = 1.0
+    hard_locked_frames = [0]
+
+    # End pose supports optional per-bone / root weights (defaults to exact 1.0 full-body lock).
     keyframe_poses[0, -1] = end_feat.to(device)
-    weight_mask[0, -1, :] = 1.0
-    hard_locked_frames = [0, num_frames - 1]
+    end_root_w = float(np.clip(req.get("end_root_weight", 1.0), 0.0, 1.0))
+    end_bone_weights_map: Optional[Dict[str, float]] = req.get("end_bone_weights", None)
+    if end_bone_weights_map is None and end_root_w >= 0.999:
+        weight_mask[0, -1, :] = 1.0
+        hard_locked_frames.append(num_frames - 1)
+    else:
+        weight_mask[0, -1, :3] = end_root_w
+        all_end_hard = end_root_w >= 0.999
+        end_bone_weights_map = end_bone_weights_map or {}
+        for joint_idx, joint_name in enumerate(joint_names):
+            bone_w = float(np.clip(end_bone_weights_map.get(joint_name, 1.0), 0.0, 1.0))
+            weight_mask[0, -1, 3 + 6 * joint_idx : 3 + 6 * (joint_idx + 1)] = bone_w
+            if bone_w < 0.999:
+                all_end_hard = False
+        weight_mask[0, -1, 3 + 6 * num_joints :] = 1.0 if all_end_hard else 0.0
+        if all_end_hard:
+            hard_locked_frames.append(num_frames - 1)
 
     for idx_inb, (inb, inb_feat) in enumerate(parsed_inbetweens):
         if inb.get("auto_frame", False) or int(inb.get("frame", -1)) < 0:
@@ -251,11 +360,19 @@ def run_blender_request(request_path: Path) -> None:
     )
     pred_clip = (pred_norm * std + mean)[0]
 
-    # 6. Un-canonicalize back to Blender world space and apply optional 2-bone foot-lock IK.
+    # 6. Un-canonicalize back to Blender world space, ease any tiny boundary residuals, then Foot-Lock IK.
     canon_root_out = pred_clip[:, :3].cpu().numpy()
     rot6d_out = pred_clip[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6)
     canon_rots_out = rot6d_to_mat(rot6d_out).cpu().numpy()
     world_root_m, world_rots = _uncanonicalize_clip(canon_root_out, canon_rots_out, xz0, rot_y)
+
+    if bool(req.get("boundary_ease", True)):
+        world_root_m, world_rots = apply_smooth_boundary_easing(
+            world_root_m=world_root_m,
+            world_rots=world_rots,
+            weight_mask=weight_mask[0].cpu().numpy(),
+            ease_frames=int(req.get("ease_frames", 6)),
+        )
 
     if bool(req.get("foot_ik", True)) and num_frames >= 4:
         pred_contacts = pred_clip[:, 3 + 6 * num_joints :].clamp(0.0, 1.0).cpu().numpy()
