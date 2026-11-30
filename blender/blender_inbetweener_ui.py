@@ -16,8 +16,8 @@ from mathutils import Matrix
 
 # Default workspace paths (editable in the UI panel).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
-DEFAULT_DATA_PT = r"data\multistyle_poc.pt"
-DEFAULT_CKPT_PT = r"checkpoints\multistyle_poc\best.pt"
+DEFAULT_DATA_PT = r"data\full_100style.pt"
+DEFAULT_CKPT_PT = r"checkpoints\full_100style\best.pt"
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -157,7 +157,7 @@ class INBTW_InbetweenPose(bpy.types.PropertyGroup):
         name="Frame",
         default=36,
         min=2,
-        max=119,
+        max=1199,
         description="1-based timeline frame index for this in-between pose",
     )
 
@@ -246,10 +246,27 @@ class INBTW_Settings(bpy.types.PropertyGroup):
         max=1.5,
         description="Scale auto-estimated frame count (< 1.0 = brisker pace, > 1.0 = slower)",
     )
-    frames: bpy.props.IntProperty(name="Frames", default=72, min=16, max=120)
-    cfg_scale: bpy.props.FloatProperty(name="CFG Scale", default=1.75, min=1.0, max=4.0)
-    steps: bpy.props.IntProperty(name="ODE Steps", default=20, min=4, max=60)
-    seed: bpy.props.IntProperty(name="Seed", default=42, min=0, max=999999)
+    frames: bpy.props.IntProperty(name="Frames", default=72, min=16, max=1200)
+    enable_chaining: bpy.props.BoolProperty(
+        name="Sliding-Window Chaining (>120f)",
+        default=True,
+        description="Chain overlapping re-canonicalized windows for long walks and curved paths",
+    )
+    chain_overlap: bpy.props.IntProperty(
+        name="Handoff Frames",
+        default=4,
+        min=2,
+        max=8,
+        description="Number of locked overlap frames handed off between consecutive windows",
+    )
+    auto_turn_path: bpy.props.BoolProperty(
+        name="Auto-Turn Along Curve",
+        default=True,
+        description="Gently guide intermediate window hip facing yaw along curved waypoint paths",
+    )
+    style_scale: bpy.props.FloatProperty(name="Style Scale", default=1.75, min=1.0, max=4.0)
+    steps: bpy.props.IntProperty(name="Denoise Steps", default=20, min=4, max=60)
+    seed: bpy.props.IntProperty(name="RandomSeed", default=42, min=0, max=999999)
     boundary_ease: bpy.props.BoolProperty(
         name="Smooth Boundary Easing",
         default=True,
@@ -285,7 +302,7 @@ class INBTW_OT_RefreshStyles(bpy.types.Operator):
     def execute(self, context):
         global _STYLE_ITEMS
         s = context.scene.inbetweener_settings
-        script = _resolve_path(s.project_dir, r"scripts\infer_from_blender.py")
+        script = _resolve_path(s.project_dir, r"scripts\infer_dcc.py")
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         if not script.exists() or not data_pt.exists():
             self.report({"ERROR"}, f"Missing script or dataset: {data_pt}")
@@ -425,7 +442,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         proj = Path(s.project_dir)
-        script = proj / "scripts" / "infer_from_blender.py"
+        script = proj / "scripts" / "infer_dcc.py"
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
         out_dir = proj / "outputs"
@@ -482,7 +499,10 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "style": s.style,
             "frames": 0 if s.auto_duration else int(s.frames),
             "duration_scale": float(s.duration_scale),
-            "cfg": float(s.cfg_scale),
+            "enable_chaining": bool(s.enable_chaining),
+            "chain_overlap": int(s.chain_overlap),
+            "auto_turn_path": bool(s.auto_turn_path),
+            "cfg": float(s.style_scale),
             "steps": int(s.steps),
             "seed": int(s.seed),
             "boundary_ease": bool(s.boundary_ease),
@@ -511,6 +531,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         resp = json.loads(resp_path.read_text(encoding="utf-8"))
         gen_frames = int(resp["frames"])
+        gen_windows = int(resp.get("num_windows", 1))
 
         # Replace previous Generated_Motion armature cleanly so iterations don't clutter the scene.
         if context.mode != "OBJECT":
@@ -537,7 +558,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
         context.scene.frame_end = gen_frames
         context.scene.frame_set(1)
 
-        s.last_status = f"Generated {gen_frames}f ({s.style}, {len(inbetween_payload)} mid poses)"
+        win_suffix = f", {gen_windows} windows" if gen_windows > 1 else ""
+        s.last_status = f"Generated {gen_frames}f ({s.style}{win_suffix}, {len(inbetween_payload)} mid poses)"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
 
@@ -651,8 +673,14 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         else:
             trow.prop(s, "frames")
 
+        crow = box.row(align=True)
+        crow.prop(s, "enable_chaining")
+        if s.enable_chaining:
+            crow.prop(s, "chain_overlap")
+            box.prop(s, "auto_turn_path")
+
         col_s = box.column(align=True)
-        col_s.prop(s, "cfg_scale")
+        col_s.prop(s, "style_scale")
         col_s.prop(s, "steps")
         col_s.prop(s, "seed")
         erow = box.row(align=True)

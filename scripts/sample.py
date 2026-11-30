@@ -93,7 +93,7 @@ def estimate_transition_frames(
     style_name: Optional[str],
     dataset_pkg: dict,
     min_frames: int = 24,
-    max_frames: int = 120,
+    max_frames: Optional[int] = 120,
     fps: float = 30.0,
     duration_buffer: float = 1.00,
     waypoint_poses: Optional[Sequence[torch.Tensor]] = None,
@@ -125,7 +125,7 @@ def estimate_transition_frames(
 
     est_strides = dist_m / avg_stride_m
     raw_frames = int(round(est_strides * avg_stride_frames * duration_buffer))
-    chosen_frames = max(min_frames, min(max_frames, raw_frames))
+    chosen_frames = max(min_frames, raw_frames) if max_frames is None else max(min_frames, min(max_frames, raw_frames))
     print(
         f"[Duration Est] Style='{style_name or 'Uncond'}' | path_dist={dist_m:.2f}m | "
         f"avg_stride={avg_stride_m:.2f}m ({avg_stride_frames:.1f} f/stride, {avg_speed_mps:.2f} m/s) "
