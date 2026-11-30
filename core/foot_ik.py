@@ -27,26 +27,30 @@ def _axis_angle_to_matrix(axis: np.ndarray, angle_rad: float) -> np.ndarray:
 
 
 def _rotation_between_vectors(vec_from: np.ndarray, vec_to: np.ndarray) -> np.ndarray:
-    """Minimal 3x3 rotation matrix aligning vec_from onto vec_to."""
-    n1 = float(np.linalg.norm(vec_from))
-    n2 = float(np.linalg.norm(vec_to))
+    """Minimal 3x3 rotation matrix aligning vec_from onto vec_to (float64-safe against 180-deg flips)."""
+    v1 = np.asarray(vec_from, dtype=np.float64)
+    v2 = np.asarray(vec_to, dtype=np.float64)
+    n1 = float(np.linalg.norm(v1))
+    n2 = float(np.linalg.norm(v2))
     if n1 < 1e-8 or n2 < 1e-8:
         return np.eye(3, dtype=np.float32)
-    u1, u2 = vec_from / n1, vec_to / n2
+    u1, u2 = v1 / n1, v2 / n2
     dot = float(np.clip(np.dot(u1, u2), -1.0, 1.0))
-    if dot > 1.0 - 1e-7:
+    if dot > 1.0 - 1e-6:
         return np.eye(3, dtype=np.float32)
     cross = np.cross(u1, u2)
     cross_norm = float(np.linalg.norm(cross))
-    if cross_norm < 1e-7:
-        # Vectors are opposite: pick any orthogonal axis.
-        ortho = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    if cross_norm < 1e-6:
+        # Collinear: return identity if same direction, or 180-deg flip only if truly opposite.
+        if dot > 0.0:
+            return np.eye(3, dtype=np.float32)
+        ortho = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         if abs(u1[0]) > 0.9:
-            ortho = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+            ortho = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         axis = np.cross(u1, ortho)
-        return _axis_angle_to_matrix(axis, np.pi)
+        return _axis_angle_to_matrix(axis.astype(np.float32), float(np.pi))
     angle = float(np.arctan2(cross_norm, dot))
-    return _axis_angle_to_matrix(cross / cross_norm, angle)
+    return _axis_angle_to_matrix((cross / cross_norm).astype(np.float32), angle)
 
 
 def find_biped_leg_chains(
@@ -142,29 +146,40 @@ def _solve_two_bone_ik_frame(
 
     target_vec = target_ankle_pos - hip_pos
     target_dist_raw = float(np.linalg.norm(target_vec))
-    # Clamp reach slightly inside full extension to prevent knee popping.
+    cur_leg_dist = float(np.linalg.norm(ankle_pos - hip_pos))
+    # Clamp reach slightly inside full extension to prevent knee popping without buckling straight stances.
     min_reach = abs(len_thigh - len_shin) + 1e-3
-    max_reach = (len_thigh + len_shin) * 0.998
+    max_reach = max((len_thigh + len_shin) * 0.992, min(cur_leg_dist, (len_thigh + len_shin) * 0.998))
     target_dist = float(np.clip(target_dist_raw, min_reach, max_reach))
     target_dir = target_vec / max(target_dist_raw, 1e-8)
     clamped_target_vec = target_dir * target_dist
 
-    # Law of Cosines for exterior knee bend angle (0 = straight leg, pi/2 = 90 deg bend).
-    cur_leg_dist = float(np.linalg.norm(ankle_pos - hip_pos))
-    cos_cur = np.clip((cur_leg_dist**2 - len_thigh**2 - len_shin**2) / (2.0 * len_thigh * len_shin), -1.0, 1.0)
+    # Law of Cosines for desired exterior knee bend angle (always >= 0 anatomical flexion).
     cos_des = np.clip((target_dist**2 - len_thigh**2 - len_shin**2) / (2.0 * len_thigh * len_shin), -1.0, 1.0)
-    theta_cur = float(np.arccos(cos_cur))
     theta_des = float(np.arccos(cos_des))
 
-    # Preserve original knee bend plane; fallback to lateral +X axis if leg is nearly straight.
-    bend_axis = np.cross(thigh_vec, shin_vec)
-    if float(np.linalg.norm(bend_axis)) < 1e-5:
-        bend_axis = knee_world_rot[:, 0]
-    rot_knee_delta = _axis_angle_to_matrix(bend_axis, theta_des - theta_cur)
-    new_shin_vec = rot_knee_delta @ shin_vec
+    # Build an anatomical knee hinge axis (+X in 100STYLE) so IK can never invert the knee backward.
+    thigh_dir = thigh_vec / len_thigh
+    shin_dir = shin_vec / len_shin
+    ref_hinge = knee_world_rot[:, 0] - float(np.dot(knee_world_rot[:, 0], thigh_dir)) * thigh_dir
+    if float(np.linalg.norm(ref_hinge)) < 1e-5:
+        ref_hinge = hip_world_rot[:, 0] - float(np.dot(hip_world_rot[:, 0], thigh_dir)) * thigh_dir
+    ref_hinge = ref_hinge / max(float(np.linalg.norm(ref_hinge)), 1e-8)
+
+    cross_ts = np.cross(thigh_dir, shin_dir)
+    cross_norm = float(np.linalg.norm(cross_ts))
+    if cross_norm > 0.08 and float(np.dot(cross_ts / cross_norm, ref_hinge)) > 0.5:
+        bend_axis = cross_ts / cross_norm
+    else:
+        bend_axis = ref_hinge
+
+    # Place the bent shin strictly in the anatomical forward-knee plane, then swing the hip onto target.
+    bend_back_dir = np.cross(bend_axis, thigh_dir)
+    bend_back_dir = bend_back_dir / max(float(np.linalg.norm(bend_back_dir)), 1e-8)
+    new_shin_vec = (float(np.cos(theta_des)) * thigh_dir + float(np.sin(theta_des)) * bend_back_dir) * len_shin
+    rot_knee_delta = _rotation_between_vectors(shin_vec, new_shin_vec)
     new_leg_vec = thigh_vec + new_shin_vec
 
-    # Swing the hip so the bent leg lands directly on the locked ankle target.
     rot_hip_delta = _rotation_between_vectors(new_leg_vec, clamped_target_vec)
     new_hip_world_rot = rot_hip_delta @ hip_world_rot
     new_knee_world_rot = rot_hip_delta @ rot_knee_delta @ knee_world_rot
@@ -216,7 +231,7 @@ def apply_foot_lock_ik(
         ankle_speed_xz = np.zeros(num_frames, dtype=np.float32)
         ankle_speed_xz[1:] = np.linalg.norm(ankle_pos[1:, [0, 2]] - ankle_pos[:-1, [0, 2]], axis=-1) * fps
         ankle_speed_xz[0] = ankle_speed_xz[1]
-        near_floor = (ankle_pos[:, 1] - floor_y) < 0.08
+        near_floor = (ankle_pos[:, 1] - floor_y) < 0.065
 
         # Match predicted contact channels belonging to this leg (ankle/foot/toe).
         side_contact_cols = [
@@ -224,9 +239,12 @@ def apply_foot_lock_ik(
         ]
         if pred_contacts is not None and side_contact_cols:
             contact_prob = pred_contacts[:, side_contact_cols].max(axis=-1)
-            raw_planted = ((contact_prob > 0.5) & near_floor) | ((ankle_speed_xz < 0.22) & near_floor)
+            # Gate contact probability by horizontal speed so low stepping feet are never glued down.
+            raw_planted = near_floor & (
+                ((contact_prob > 0.55) & (ankle_speed_xz < 0.45)) | (ankle_speed_xz < 0.18)
+            )
         else:
-            raw_planted = (ankle_speed_xz < 0.25) & near_floor
+            raw_planted = (ankle_speed_xz < 0.20) & near_floor
 
         planted = _clean_binary_contacts(raw_planted, min_gap=2, min_run=2)
         intervals = _extract_intervals(planted)
@@ -236,18 +254,23 @@ def apply_foot_lock_ik(
         # Build per-frame target offsets and cosine blend weights so transitions stay pop-free.
         target_pos = ankle_pos.copy()
         blend_weight = np.zeros(num_frames, dtype=np.float32)
+        len_thigh = float(np.linalg.norm(world_pos[0, knee_idx] - world_pos[0, hip_idx]))
+        len_shin = float(np.linalg.norm(world_pos[0, ankle_idx] - world_pos[0, knee_idx]))
+        safe_leg_reach = (len_thigh + len_shin) * 0.990
 
         for start_f, end_f in intervals:
-            # If stance touches a locked boundary keyframe, anchor to its exact position.
-            if start_f in locked_set:
+            med_xz = np.median(ankle_pos[start_f : end_f + 1, [0, 2]], axis=0)
+            med_y = float(min(np.median(ankle_pos[start_f : end_f + 1, 1]), floor_y + 0.02))
+            # Only anchor directly to a locked boundary if it lies near this stance (never yank across steps).
+            if start_f in locked_set and float(np.linalg.norm(ankle_pos[start_f, [0, 2]] - med_xz)) < 0.15:
                 anchor_xz = ankle_pos[start_f, [0, 2]].copy()
                 anchor_y = float(ankle_pos[start_f, 1])
-            elif end_f in locked_set:
+            elif end_f in locked_set and float(np.linalg.norm(ankle_pos[end_f, [0, 2]] - med_xz)) < 0.15:
                 anchor_xz = ankle_pos[end_f, [0, 2]].copy()
                 anchor_y = float(ankle_pos[end_f, 1])
             else:
-                anchor_xz = np.median(ankle_pos[start_f : end_f + 1, [0, 2]], axis=0)
-                anchor_y = float(min(np.median(ankle_pos[start_f : end_f + 1, 1]), floor_y + 0.02))
+                anchor_xz = med_xz
+                anchor_y = med_y
 
             anchor = np.array([anchor_xz[0], anchor_y, anchor_xz[1]], dtype=np.float32)
             target_pos[start_f : end_f + 1] = anchor
@@ -271,15 +294,28 @@ def apply_foot_lock_ik(
                 blend_weight[locked_f] = 0.0
 
         hip_parent = parents[hip_idx]
+        max_pull_m = 0.14
         for f in range(num_frames):
             if blend_weight[f] <= 1e-4:
                 continue
+            # Cap pull displacement and attenuate out-of-reach targets so IK never over-stretches the leg.
+            pull_vec = target_pos[f] - ankle_pos[f]
+            pull_dist = float(np.linalg.norm(pull_vec))
+            if pull_dist > max_pull_m:
+                pull_vec = pull_vec * (max_pull_m / pull_dist)
+            safe_target = ankle_pos[f] + pull_vec
+            cur_reach = float(np.linalg.norm(ankle_pos[f] - world_pos[f, hip_idx]))
+            tgt_reach = float(np.linalg.norm(safe_target - world_pos[f, hip_idx]))
+            if tgt_reach > max(safe_leg_reach, cur_reach) and tgt_reach > cur_reach + 1e-5:
+                reach_scale = max(0.0, (max(safe_leg_reach, cur_reach) - cur_reach) / (tgt_reach - cur_reach))
+                safe_target = ankle_pos[f] + reach_scale * (safe_target - ankle_pos[f])
+
             parent_rot = world_rot[f, hip_parent] if hip_parent >= 0 else np.eye(3, dtype=np.float32)
             new_hip_l, new_knee_l, new_ankle_l = _solve_two_bone_ik_frame(
                 world_pos[f, hip_idx],
                 world_pos[f, knee_idx],
                 world_pos[f, ankle_idx],
-                target_pos[f],
+                safe_target,
                 parent_rot,
                 world_rot[f, hip_idx],
                 world_rot[f, knee_idx],
