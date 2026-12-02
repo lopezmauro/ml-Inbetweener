@@ -93,9 +93,10 @@ class StyledTemporalBlock(nn.Module):
     def forward(
         self,
         frame_tokens: torch.Tensor,                      # (B, N, d_model)
-        style_time_cond: torch.Tensor,                   # (B, d_model)
+        style_time_cond: torch.Tensor,                   # (B, d_model) or (B, N, d_model)
         frame_pad_mask: Optional[torch.Tensor] = None,   # (B, N)
     ) -> torch.Tensor:
+        cond = style_time_cond.unsqueeze(1) if style_time_cond.ndim == 2 else style_time_cond
         (
             temporal_attn_scale,
             temporal_attn_shift,
@@ -103,7 +104,7 @@ class StyledTemporalBlock(nn.Module):
             pose_mlp_scale,
             pose_mlp_shift,
             pose_mlp_gate,
-        ) = self.ada(style_time_cond).unsqueeze(1).chunk(6, dim=-1)
+        ) = self.ada(cond).chunk(6, dim=-1)
 
         # 1. Cross-frame temporal pass: coordinate whole-body walk phase and keyframe curves.
         styled_for_attn = self.norm1(frame_tokens) * (1.0 + temporal_attn_scale) + temporal_attn_shift
@@ -118,14 +119,50 @@ class StyledTemporalBlock(nn.Module):
         return frame_tokens
 
 
+class FourierMotionStyleEncoder(nn.Module):
+    """Multi-frequency Fourier + LayerNorm motion style encoder matched in scale to time_embed.
+
+    Encodes each continuous axis z_k with [z_k, sin(w*z_k), cos(w*z_k)] (strictly zeroed when
+    mask_k == 0) alongside the active mask indicator, then normalizes and scales output so style
+    conditioning carries equal weight to denoising time inside AdaLN-Zero from epoch 1.
+    """
+
+    def __init__(self, style_dim: int, d_model: int, num_freqs: int = 4):
+        super().__init__()
+        self.style_dim = style_dim
+        self.num_freqs = num_freqs
+        freqs = torch.tensor([0.5 * (2.0 ** i) for i in range(num_freqs)], dtype=torch.float32)
+        self.register_buffer("freqs", freqs, persistent=False)
+        in_dim = style_dim * (2 + 2 * num_freqs)
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+            nn.LayerNorm(d_model),
+        )
+        # LayerNorm(384) has norm ~19.6; scale=0.45 yields norm ~8.8 matching time_embed (~7-10).
+        self.out_scale = nn.Parameter(torch.tensor(0.45, dtype=torch.float32))
+
+    def forward(self, style_vec: torch.Tensor, style_mask: torch.Tensor) -> torch.Tensor:
+        masked_vec = style_vec * style_mask
+        angles = masked_vec.unsqueeze(-1) * self.freqs.to(dtype=masked_vec.dtype)
+        fourier = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        # Zero Fourier cos(0)=1 terms on inactive/auto axes so mask==0 contributes zero signal.
+        fourier = (fourier * style_mask.unsqueeze(-1)).reshape(*style_vec.shape[:-1], -1)
+        features = torch.cat([masked_vec, fourier, style_mask], dim=-1)
+        return self.net(features) * self.out_scale
+
+
 class KeyframeInbetweener(nn.Module):
     """Flat Temporal Flow Matching Transformer over (B, N, D_flat) full-body tokens
-    with native continuous per-channel constraint weights and relative temporal attention."""
+    with native continuous per-channel constraint weights, relative temporal attention,
+    and continuous masked Fourier motion-style conditioning."""
 
     def __init__(
         self,
         feat_dim: int,
-        num_styles: int,
+        style_dim: int = 11,
         d_model: int = 384,
         n_layers: int = 6,
         n_heads: int = 6,
@@ -134,14 +171,12 @@ class KeyframeInbetweener(nn.Module):
     ):
         super().__init__()
         self.feat_dim = feat_dim
-        self.num_styles = num_styles
+        self.style_dim = style_dim
         self.d_model = d_model
         self.n_layers = n_layers
         self.n_heads = n_heads
         self.mlp_ratio = mlp_ratio
         self.max_time_dist = max_time_dist
-        # Extra style slot used as "unconditional / no style" for Classifier-Free Guidance.
-        self.null_style_id = num_styles
 
         # Packs [noisy_clip, active_target_poses, continuous_weights] per frame into one pose token.
         self.in_proj = nn.Linear(feat_dim * 3, d_model)
@@ -152,7 +187,8 @@ class KeyframeInbetweener(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
-        self.style_embed = nn.Embedding(num_styles + 1, d_model)
+        self.style_encoder = FourierMotionStyleEncoder(style_dim, d_model)
+
         self.blocks = nn.ModuleList(
             [
                 StyledTemporalBlock(
@@ -173,10 +209,11 @@ class KeyframeInbetweener(nn.Module):
         target_poses: torch.Tensor,                      # (B, N, D) keyframe/guide poses
         weight_mask: torch.Tensor,                       # (B, N, D) continuous weights in [0, 1]
         denoise_progress: torch.Tensor,                  # (B,) flow progress in [0, 1]
-        style_id: torch.Tensor,                          # (B,) style index (or null_style_id)
         frame_pad_mask: Optional[torch.Tensor] = None,   # (B, N) True = padded/ignored frame
+        style_vec: Optional[torch.Tensor] = None,        # (B, K) or (B, N, K) continuous motion style coords
+        style_mask: Optional[torch.Tensor] = None,       # (B, K) or (B, N, K) active mask in [0, 1]
     ) -> torch.Tensor:
-        _, num_frames, _ = noisy_clip.shape
+        batch_size, num_frames, _ = noisy_clip.shape
 
         # Keep target pose undistorted whenever w > 0 so soft weights don't shrink rotation vectors.
         has_constraint = (weight_mask > 1e-4).to(noisy_clip.dtype)
@@ -188,8 +225,15 @@ class KeyframeInbetweener(nn.Module):
         if frame_pad_mask is not None:
             frame_tokens = frame_tokens.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
 
-        # Combine denoising stage and locomotion style into one AdaLN-Zero control vector per clip.
-        style_time_cond = self.time_embed(denoise_progress * 1000.0) + self.style_embed(style_id)
+        # Combine denoising stage and motion style (clip-level or per-frame) into AdaLN-Zero control.
+        if style_vec is None or style_mask is None:
+            zeros = noisy_clip.new_zeros((batch_size, self.style_dim))
+            style_vec = zeros if style_vec is None else style_vec
+            style_mask = zeros if style_mask is None else style_mask
+        style_cond = self.style_encoder(style_vec.to(noisy_clip.dtype), style_mask.to(noisy_clip.dtype))
+
+        time_cond = self.time_embed(denoise_progress * 1000.0)
+        style_time_cond = (time_cond.unsqueeze(1) + style_cond) if style_cond.ndim == 3 else (time_cond + style_cond)
         for temporal_block in self.blocks:
             frame_tokens = temporal_block(frame_tokens, style_time_cond, frame_pad_mask=frame_pad_mask)
 

@@ -221,10 +221,10 @@ def _sample_interior_keyframe_weights(
     group_masks: torch.Tensor,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Samples interior keyframe slot weights (25% none, 25% full, 35% partial, 15% root-only)."""
+    """Samples interior keyframe slot weights (35% none, 20% full, 30% partial, 15% root-only)."""
     mode_roll = torch.rand(batch_size, device=device)
-    is_full_mid = (mode_roll >= 0.25) & (mode_roll < 0.50)
-    is_partial_mid = (mode_roll >= 0.50) & (mode_roll < 0.85)
+    is_full_mid = (mode_roll >= 0.35) & (mode_roll < 0.55)
+    is_partial_mid = (mode_roll >= 0.55) & (mode_roll < 0.85)
     is_root_mid = mode_roll >= 0.85
 
     num_kfs = torch.zeros(batch_size, dtype=torch.long, device=device)
@@ -288,8 +288,14 @@ def sample_training_masks_and_weights(
     group_masks: torch.Tensor,            # (6, J) bool
     min_frames: int,
     device: torch.device,
+    root_only_boundary_prob: float = 0.25,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Vectorized generator for variable clip lengths, boundary/interior weights, and edit anchors."""
+    """Vectorized generator for variable clip lengths, boundary/interior weights, and edit anchors.
+
+    On `root_only_boundary_prob` of clips, Start/End lock ONLY Root XYZ (and no interior body
+    rotations) so boundary poses cannot leak the clip's style, forcing FourierMotionStyleEncoder to
+    strongly control crouch, energy, bounce, stiffness, sway, and step cadence.
+    """
     low_len = min(max(min_frames, 12), max_frames)
     rand_lengths = torch.randint(low_len, max_frames + 1, (batch_size,), device=device)
     clip_lengths = torch.where(
@@ -339,6 +345,17 @@ def sample_training_masks_and_weights(
             weight_mask[batch_arange, frame_idx], cand_weights[:, slot_idx]
         )
 
+    # Root-only boundary regime: clear all body rotation & contact locks so style MUST drive motion.
+    if root_only_boundary_prob > 0.0:
+        is_root_only = torch.rand(batch_size, device=device) < root_only_boundary_prob
+        if is_root_only.any():
+            root_only_mask = torch.zeros_like(weight_mask)
+            root_only_mask[:, 0, 0:3] = 1.0
+            root_only_mask[batch_arange, clip_lengths - 1, 0:3] = 1.0
+            # Keep only root-XYZ interior waypoints if any were sampled on these clips.
+            root_only_mask[:, :, 0:3] = torch.maximum(root_only_mask[:, :, 0:3], weight_mask[:, :, 0:3])
+            weight_mask = torch.where(is_root_only[:, None, None], root_only_mask, weight_mask)
+
     # Pick one constrained keyframe per clip so curriculum pose edits align directly with it.
     boundary_anchor = torch.where(
         torch.rand(batch_size, device=device) < 0.5,
@@ -365,7 +382,13 @@ def build_flow_matching_inputs(
     soft_mask = (weight_mask > 1e-4).float() * (1.0 - hard_mask)
 
     # Only hard locks (w == 1) stay pinned; soft and unconstrained channels flow from Gaussian noise.
-    denoise_progress = torch.rand(batch_size, device=device)
+    # Mix 25% low-t [0, 0.30] (strong style control before noisy_clip leaks), 45% Uniform(0, 1),
+    # and 30% high-t [0.75, 1.0] so Flow Matching gets ~2.4x more practice locking crisp foot contacts.
+    t_roll = torch.rand(batch_size, device=device)
+    u_low = torch.rand(batch_size, device=device) * 0.30
+    u_full = torch.rand(batch_size, device=device)
+    u_high = 0.75 + torch.rand(batch_size, device=device) * 0.25
+    denoise_progress = torch.where(t_roll < 0.25, u_low, torch.where(t_roll < 0.70, u_full, u_high))
     flow_noise = torch.randn_like(clean_clip)
     interp_clip = (
         (1.0 - denoise_progress[:, None, None]) * flow_noise
@@ -409,4 +432,26 @@ def build_validation_masks(
         mid_frames = (clip_lengths[odd_idx] - 1) // 2
         weight_mask[odd_idx[:, None], mid_frames[:, None], upper_rot_cols[None, :]] = 1.0
         weight_mask[odd_idx, mid_frames, 0:3] = 0.5
+    return weight_mask, frame_pad_mask
+
+
+def build_root_only_validation_masks(
+    batch_size: int,
+    max_frames: int,
+    feat_dim: int,
+    min_frames: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic Root-XYZ-only Start/End validation masks to directly measure style-following strength."""
+    length_choices = torch.tensor(
+        [max(min_frames, max_frames // 2), (max_frames * 3) // 4, max_frames],
+        device=device,
+    )
+    clip_lengths = length_choices[torch.arange(batch_size, device=device) % len(length_choices)]
+    frame_grid = torch.arange(max_frames, device=device).unsqueeze(0)
+    frame_pad_mask = frame_grid >= clip_lengths.unsqueeze(1)
+
+    weight_mask = torch.zeros((batch_size, max_frames, feat_dim), device=device)
+    weight_mask[:, 0, 0:3] = 1.0
+    weight_mask[torch.arange(batch_size, device=device), clip_lengths - 1, 0:3] = 1.0
     return weight_mask, frame_pad_mask
