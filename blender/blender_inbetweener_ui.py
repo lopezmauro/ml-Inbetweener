@@ -8,11 +8,12 @@ bl_info = {
     "category": "Animation",
 }
 
+import atexit
 import json
 import subprocess
 from pathlib import Path
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Quaternion, Vector
 
 # Default workspace paths (editable in the UI panel).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
@@ -57,6 +58,98 @@ ALL_SLIDER_AXES = PRIMARY_MOTION_AXES + ADVANCED_MOTION_AXES
 _STYLE_ITEMS = [("None", "Auto (None)", "Unpin all axes — let keyframes and speed drive locomotion")]
 _STYLE_PRESETS = {}
 _UPDATING_PRESET = False
+
+
+class _WarmWorkerClient:
+    """Manages a persistent background Python inference worker over line-delimited JSON."""
+
+    def __init__(self):
+        self.proc = None
+        self.config = None  # (python_exe, project_dir)
+        self.status = "Idle"
+
+    def is_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.poll() is None and self.proc.stdin is not None:
+                    self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            try:
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+        self.config = None
+        self.status = "Idle"
+
+    def ensure_started(self, python_exe: str, project_dir: str) -> None:
+        cfg = (str(python_exe), str(project_dir))
+        if self.is_alive() and self.config == cfg:
+            return
+        self.stop()
+
+        worker_script = Path(project_dir) / "inference" / "worker.py"
+        if not worker_script.exists():
+            raise FileNotFoundError(f"Missing worker script: {worker_script}")
+
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(
+            [python_exe, "-u", str(worker_script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # Stream diagnostic logs live to Blender's System Console (zero deadlock).
+            text=True,
+            bufsize=1,
+            cwd=str(project_dir),
+            creationflags=creation_flags,
+        )
+        self.config = cfg
+
+        ready_line = self.proc.stdout.readline() if self.proc.stdout else ""
+        if not ready_line:
+            rc = self.proc.poll()
+            self.stop()
+            raise RuntimeError(f"Warm worker failed to start (exit={rc}). Check Python path & System Console.")
+        ready = json.loads(ready_line)
+        if ready.get("status") != "ready":
+            self.stop()
+            raise RuntimeError(f"Unexpected worker handshake: {ready}")
+        self.status = "Ready (CUDA)" if ready.get("cuda_available") else "Ready (CPU)"
+
+    def request(self, python_exe: str, project_dir: str, payload: dict) -> dict:
+        self.ensure_started(python_exe, project_dir)
+        try:
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+            resp_line = self.proc.stdout.readline()
+        except Exception:
+            self.stop()
+            raise
+        if not resp_line:
+            rc = self.proc.poll()
+            self.stop()
+            raise RuntimeError(f"Warm worker disconnected (exit={rc}). See System Console.")
+        resp = json.loads(resp_line)
+        if resp.get("status") == "error":
+            raise RuntimeError(resp.get("error", "Unknown worker error"))
+        if resp.get("device"):
+            self.status = f"Warm ({str(resp['device']).upper()})"
+        return resp
+
+
+_WORKER = _WarmWorkerClient()
+atexit.register(_WORKER.stop)
 
 
 def _get_style_items(self, context):
@@ -190,6 +283,125 @@ def extract_armature_pose_bvh(context, arm_obj) -> dict:
     }
 
 
+def _get_or_reset_action_fcurves(arm_obj, action_name: str):
+    """Creates or clears an Action's F-Curves, supporting both Blender 3.6-4.3 and 4.4+/5.0 Slotted Actions."""
+    if arm_obj.animation_data is None:
+        arm_obj.animation_data_create()
+    action = bpy.data.actions.get(action_name)
+    if action is None:
+        action = bpy.data.actions.new(action_name)
+    arm_obj.animation_data.action = action
+
+    # Blender 4.4+ / 5.0 Slotted Actions API.
+    if hasattr(action, "layers") and hasattr(action, "slots"):
+        slot = getattr(arm_obj.animation_data, "action_slot", None)
+        if slot is None:
+            slot = next((sl for sl in action.slots if sl.target_id_type == "OBJECT"), None)
+            if slot is None:
+                slot = action.slots.new(id_type="OBJECT", name=arm_obj.name)
+            arm_obj.animation_data.action_slot = slot
+        layer = action.layers[0] if len(action.layers) > 0 else action.layers.new("Layer")
+        strip = layer.strips[0] if len(layer.strips) > 0 else layer.strips.new(type="KEYFRAME")
+        cbag = strip.channelbag(slot, ensure=True)
+        cbag.fcurves.clear()
+        return cbag.fcurves
+
+    # Classic Blender 3.6 - 4.3 Actions API.
+    for fc in list(action.fcurves):
+        action.fcurves.remove(fc)
+    return action.fcurves
+
+
+def _can_reuse_armature(arm_obj, joint_names) -> bool:
+    if arm_obj is None or arm_obj.type != "ARMATURE" or arm_obj.pose is None:
+        return False
+    pose_bones = arm_obj.pose.bones
+    return all(name in pose_bones for name in joint_names)
+
+
+def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
+    """Directly bakes BVH-space root positions and local WXYZ quaternions into Blender F-Curves.
+
+    Exact closed-form inverse of extract_armature_pose_bvh(), preserving object references,
+    parented meshes, modifiers, and viewport settings without deleting or re-importing BVH.
+    """
+    joint_names = motion_data["joint_names"]
+    root_pos_list = motion_data["root_pos_m"]
+    local_quats_list = motion_data["local_quats_wxyz"]
+    num_frames = len(root_pos_list)
+    if num_frames == 0:
+        return
+
+    fcurves = _get_or_reset_action_fcurves(arm_obj, f"{arm_obj.name}_Action")
+
+    arm_mat_world = arm_obj.matrix_world.copy()
+    arm_mat_inv = arm_mat_world.inverted()
+    arm_rot_bl_T = arm_mat_world.to_quaternion().to_matrix().transposed()
+    max_y = max(abs(b.head_local.y) for b in arm_obj.data.bones)
+    max_z = max(abs(b.head_local.z) for b in arm_obj.data.bones)
+    arm_local_is_yup = max_y >= max_z
+
+    frames_1based = [float(f + 1) for f in range(num_frames)]
+    coords_buf = [0.0] * (2 * num_frames)
+    coords_buf[0::2] = frames_1based
+
+    def _write_fcurve(data_path: str, idx: int, values) -> None:
+        fc = fcurves.new(data_path=data_path, index=idx)
+        fc.keyframe_points.add(num_frames)
+        coords_buf[1::2] = values
+        fc.keyframe_points.foreach_set("co", coords_buf)
+        fc.update()
+
+    # Precompute constant left/right conjugation quaternions per bone for exact, zero-matrix frame baking.
+    for j_idx, bone_name in enumerate(joint_names):
+        pb = arm_obj.pose.bones.get(bone_name)
+        if pb is None:
+            continue
+        pb.rotation_mode = "QUATERNION"
+        rest_rot = pb.bone.matrix_local.to_3x3().to_quaternion().to_matrix()
+        rest_rot_T = rest_rot.transposed()
+
+        if pb.parent is None:
+            rest_head = pb.bone.head_local.copy()
+            loc_x, loc_y, loc_z = [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames
+            for f in range(num_frames):
+                rp = root_pos_list[f]
+                arm_pos = arm_mat_inv @ (M_BVH_TO_BL @ Vector((rp[0], rp[1], rp[2])))
+                pb_loc = rest_rot_T @ (arm_pos - rest_head)
+                loc_x[f], loc_y[f], loc_z[f] = pb_loc.x, pb_loc.y, pb_loc.z
+            loc_path = f'pose.bones["{bone_name}"].location'
+            _write_fcurve(loc_path, 0, loc_x)
+            _write_fcurve(loc_path, 1, loc_y)
+            _write_fcurve(loc_path, 2, loc_z)
+
+            left_m = rest_rot_T @ arm_rot_bl_T @ M_BVH_TO_BL
+            right_m = rest_rot if arm_local_is_yup else (M_BL_TO_BVH @ rest_rot)
+        else:
+            left_m = rest_rot_T if arm_local_is_yup else (rest_rot_T @ M_BVH_TO_BL)
+            right_m = rest_rot if arm_local_is_yup else (M_BL_TO_BVH @ rest_rot)
+
+        q_left = left_m.to_quaternion()
+        q_right = right_m.to_quaternion()
+
+        qw, qx, qy, qz = [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames
+        prev_q = None
+        for f in range(num_frames):
+            q_bvh = Quaternion(local_quats_list[f][j_idx])
+            q = q_left @ q_bvh @ q_right
+            if prev_q is not None and q.dot(prev_q) < 0.0:
+                q.negate()
+            prev_q = q
+            qw[f], qx[f], qy[f], qz[f] = q.w, q.x, q.y, q.z
+
+        rot_path = f'pose.bones["{bone_name}"].rotation_quaternion'
+        _write_fcurve(rot_path, 0, qw)
+        _write_fcurve(rot_path, 1, qx)
+        _write_fcurve(rot_path, 2, qy)
+        _write_fcurve(rot_path, 3, qz)
+
+    arm_obj.update_tag()
+
+
 def _draw_body_weights(layout, owner, prefix: str = "") -> None:
     layout.prop(owner, f"{prefix}root_weight", slider=True)
     col = layout.column(align=True)
@@ -233,6 +445,19 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     project_dir: bpy.props.StringProperty(name="Project Dir", default=DEFAULT_PROJECT_DIR, subtype="DIR_PATH")
     data_pt: bpy.props.StringProperty(name="Dataset (.pt)", default=DEFAULT_DATA_PT)
     ckpt_pt: bpy.props.StringProperty(name="Checkpoint (.pt)", default=DEFAULT_CKPT_PT)
+    worker_device: bpy.props.EnumProperty(
+        name="Worker Device",
+        items=[
+            ("AUTO", "Auto (CUDA)", "Use CUDA GPU if available (~180 MB VRAM)"),
+            ("CPU", "CPU Only", "Run inference on CPU (leaves 100% of GPU VRAM free for training)"),
+        ],
+        default="AUTO",
+    )
+    save_bvh: bpy.props.BoolProperty(
+        name="Also Export BVH",
+        default=False,
+        description="Write outputs/pred_blender.bvh on every generate in addition to direct F-Curve baking",
+    )
 
     start_armature: bpy.props.PointerProperty(name="Start Pose", type=bpy.types.Object, poll=_is_armature)
     end_armature: bpy.props.PointerProperty(name="End Pose", type=bpy.types.Object, poll=_is_armature)
@@ -295,33 +520,90 @@ class INBTW_UL_Inbetweens(bpy.types.UIList):
 class INBTW_OT_RefreshStyles(bpy.types.Operator):
     bl_idname = "inbetweener.refresh_styles"
     bl_label = "Refresh Styles"
-    bl_description = "Load available continuous style presets from Dataset (.pt)"
+    bl_description = "Load available continuous style presets from Dataset (.pt) via warm worker"
 
     def execute(self, context):
         global _STYLE_ITEMS, _STYLE_PRESETS
         s = context.scene.inbetweener_settings
-        proj = Path(s.project_dir)
-        script = proj / "inference" / "pipeline.py"
         data_pt = _resolve_path(s.project_dir, s.data_pt)
-        if not script.exists() or not data_pt.exists():
-            self.report({"ERROR"}, f"Missing script or dataset:\n{script}\n{data_pt}")
+        if not data_pt.exists():
+            self.report({"ERROR"}, f"Missing dataset:\n{data_pt}")
             return {"CANCELLED"}
 
-        proc = subprocess.run(
-            [s.python_exe, str(script), "--list_styles", "--data_pt", str(data_pt)],
-            capture_output=True, text=True, cwd=str(proj),
-        )
-        if proc.returncode != 0:
-            self.report({"ERROR"}, f"Style load failed: {(proc.stderr or proc.stdout).strip()[:200]}")
+        try:
+            info = _WORKER.request(
+                s.python_exe,
+                s.project_dir,
+                {"cmd": "list_styles", "data_pt": str(data_pt)},
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, f"Style load failed: {str(exc)[:220]}")
             return {"CANCELLED"}
 
-        info = json.loads(proc.stdout.strip().splitlines()[-1])
         styles = info.get("styles", ["None"])
         _STYLE_ITEMS = [(st, "Auto (None)" if st == "None" else st, f"{st} preset") for st in styles]
         _STYLE_PRESETS = info.get("style_presets", {})
-        s.last_status = f"Loaded {len(styles) - 1} presets from {data_pt.name}"
+        s.last_status = f"Loaded {len(styles) - 1} presets ({_WORKER.status})"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
+
+
+class INBTW_OT_WarmWorker(bpy.types.Operator):
+    bl_idname = "inbetweener.warm_worker"
+    bl_label = "Warm Up Worker"
+    bl_description = "Preload dataset metadata and checkpoint weights into the persistent background worker"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        data_pt = _resolve_path(s.project_dir, s.data_pt)
+        ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
+        if not data_pt.exists() or not ckpt_pt.exists():
+            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
+            return {"CANCELLED"}
+
+        try:
+            resp = _WORKER.request(
+                s.python_exe,
+                s.project_dir,
+                {
+                    "cmd": "preload",
+                    "data_pt": str(data_pt),
+                    "ckpt_pt": str(ckpt_pt),
+                    "device": s.worker_device.lower(),
+                },
+            )
+        except Exception as exc:
+            self.report({"ERROR"}, f"Worker preload failed: {str(exc)[:220]}")
+            return {"CANCELLED"}
+
+        eff_n = int(resp.get("num_effectors", 0))
+        eff_tag = f", {eff_n} handles" if eff_n > 0 else ""
+        s.last_status = f"Worker warm on {str(resp.get('device', '')).upper()} ({resp.get('elapsed_ms', 0):.0f}ms{eff_tag})"
+        self.report({"INFO"}, s.last_status)
+        return {"FINISHED"}
+
+
+class INBTW_OT_StopWorker(bpy.types.Operator):
+    bl_idname = "inbetweener.stop_worker"
+    bl_label = "Stop Worker"
+    bl_description = "Shut down the background inference worker and release RAM/VRAM"
+
+    def execute(self, context):
+        _WORKER.stop()
+        context.scene.inbetweener_settings.last_status = "Worker stopped (VRAM freed)"
+        self.report({"INFO"}, "Stopped background inference worker.")
+        return {"FINISHED"}
+
+
+class INBTW_OT_NextVariation(bpy.types.Operator):
+    bl_idname = "inbetweener.next_variation"
+    bl_label = "Next Seed"
+    bl_description = "Increment RandomSeed by 1 and regenerate immediately"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        s.seed = (int(s.seed) + 1) % 1000000
+        return bpy.ops.inbetweener.generate()
 
 
 class INBTW_OT_ResetAutoMotion(bpy.types.Operator):
@@ -397,15 +679,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         proj = Path(s.project_dir)
-        script = proj / "inference" / "pipeline.py"
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
         out_dir = proj / "outputs"
         out_dir.mkdir(parents=True, exist_ok=True)
-        req_path, resp_path, out_bvh = out_dir / "blender_request.json", out_dir / "blender_response.json", out_dir / "pred_blender.bvh"
+        out_bvh = out_dir / "pred_blender.bvh"
 
-        if not script.exists() or not data_pt.exists() or not ckpt_pt.exists():
-            self.report({"ERROR"}, f"Missing script, dataset, or checkpoint:\n{script}\n{data_pt}\n{ckpt_pt}")
+        if not data_pt.exists() or not ckpt_pt.exists():
+            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
             return {"CANCELLED"}
 
         start_pose = extract_armature_pose_bvh(context, s.start_armature)
@@ -431,11 +712,16 @@ class INBTW_OT_Generate(bpy.types.Operator):
             for axis_key, _, _ in ALL_SLIDER_AXES
         }
 
+        existing_obj = bpy.data.objects.get("Generated_Motion")
+        reuse_existing = _can_reuse_armature(existing_obj, start_pose["local_rots"].keys())
+
         request_data = {
             "data_pt": str(data_pt),
             "ckpt_pt": str(ckpt_pt),
             "out_bvh": str(out_bvh),
-            "response_json": str(resp_path),
+            "write_bvh": bool(s.save_bvh or not reuse_existing),
+            "return_motion_data": True,
+            "device": s.worker_device.lower(),
             "style": s.style,
             "style_controls": style_controls,
             "step_mode": s.step_mode.lower(),
@@ -458,34 +744,41 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "end_bone_weights": end_bone_weights,
             "inbetweens": inbetween_payload,
         }
-        req_path.write_text(json.dumps(request_data, indent=2), encoding="utf-8")
 
-        proc = subprocess.run(
-            [s.python_exe, str(script), "--request", str(req_path)],
-            capture_output=True, text=True, cwd=str(proj),
-        )
-        if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+        try:
+            resp = _WORKER.request(
+                s.python_exe,
+                s.project_dir,
+                {"cmd": "infer", "request": request_data},
+            )
+        except Exception as exc:
             s.last_status = "Error (see System Console)"
-            print("[Inbetweener ERROR]\n", proc.stdout, "\n", proc.stderr)
-            self.report({"ERROR"}, "Inference failed: " + " | ".join(err_msg)[:220])
+            self.report({"ERROR"}, f"Inference failed: {str(exc)[:220]}")
             return {"CANCELLED"}
 
-        resp = json.loads(resp_path.read_text(encoding="utf-8"))
-        gen_frames, gen_windows = int(resp["frames"]), int(resp.get("num_windows", 1))
+        gen_frames = int(resp["frames"])
+        gen_windows = int(resp.get("num_windows", 1))
+        motion_data = resp.get("motion")
 
-        prev_obj = bpy.data.objects.get("Generated_Motion")
-        if prev_obj is not None:
-            bpy.data.objects.remove(prev_obj, do_unlink=True)
-        _import_bvh(context, out_bvh, "Generated_Motion")
+        if reuse_existing and motion_data is not None:
+            gen_obj = existing_obj
+            bake_motion_to_armature(context, gen_obj, motion_data)
+        else:
+            if existing_obj is not None:
+                bpy.data.objects.remove(existing_obj, do_unlink=True)
+            gen_obj = _import_bvh(context, out_bvh, "Generated_Motion")
+            if motion_data is not None:
+                bake_motion_to_armature(context, gen_obj, motion_data)
 
         context.scene.render.fps = 30
         context.scene.frame_start = 1
         context.scene.frame_end = gen_frames
-        context.scene.frame_set(1)
+        clamped_f = min(max(1, context.scene.frame_current), gen_frames)
+        context.scene.frame_set(clamped_f)
 
-        win_suffix = f", {gen_windows} windows" if gen_windows > 1 else ""
-        s.last_status = f"Generated {gen_frames}f ({resp.get('style', s.style)}{win_suffix}, {len(inbetween_payload)} mid poses)"
+        elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
+        win_suffix = f", {gen_windows}w" if gen_windows > 1 else ""
+        s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s ({resp.get('style', s.style)}{win_suffix})"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
 
@@ -505,15 +798,26 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
 
         # 1. Collapsible Paths & Setup.
         box = layout.box()
-        box.row().prop(s, "show_paths", icon="TRIA_DOWN" if s.show_paths else "TRIA_RIGHT", emboss=False)
+        hdr = box.row(align=True)
+        hdr.prop(s, "show_paths", icon="TRIA_DOWN" if s.show_paths else "TRIA_RIGHT", emboss=False)
+        hdr.label(text=_WORKER.status, icon="RADIOBUT_ON" if _WORKER.is_alive() else "RADIOBUT_OFF")
         if s.show_paths:
-            for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt"):
+            for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt", "worker_device"):
                 box.prop(s, prop)
+            box.prop(s, "save_bvh")
+            wrow = box.row(align=True)
+            wrow.operator("inbetweener.warm_worker", icon="PLAY")
+            wrow.operator("inbetweener.stop_worker", icon="CANCEL")
             row = box.row(align=True)
             row.operator("inbetweener.refresh_styles", icon="FILE_REFRESH")
             row.operator("inbetweener.spawn_pose_rig", icon="OUTLINER_OB_ARMATURE")
         else:
-            box.operator("inbetweener.spawn_pose_rig", icon="OUTLINER_OB_ARMATURE")
+            row = box.row(align=True)
+            row.operator("inbetweener.spawn_pose_rig", icon="OUTLINER_OB_ARMATURE")
+            if _WORKER.is_alive():
+                row.operator("inbetweener.stop_worker", text="", icon="CANCEL")
+            else:
+                row.operator("inbetweener.warm_worker", text="Warm Up", icon="PLAY")
 
         # 2. Boundary Poses.
         box = layout.box()
@@ -587,9 +891,10 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         box.prop(s, "foot_ik")
 
         # 6. Generate.
-        row = layout.row()
+        row = layout.row(align=True)
         row.scale_y = 1.5
         row.operator("inbetweener.generate", icon="PLAY")
+        row.operator("inbetweener.next_variation", text="", icon="FILE_REFRESH")
         layout.label(text=s.last_status, icon="INFO")
 
 
@@ -598,6 +903,9 @@ CLASSES = (
     INBTW_Settings,
     INBTW_UL_Inbetweens,
     INBTW_OT_RefreshStyles,
+    INBTW_OT_WarmWorker,
+    INBTW_OT_StopWorker,
+    INBTW_OT_NextVariation,
     INBTW_OT_ResetAutoMotion,
     INBTW_OT_SpawnPoseRig,
     INBTW_OT_AddInbetween,
@@ -614,6 +922,7 @@ def register():
 
 
 def unregister():
+    _WORKER.stop()
     if hasattr(bpy.types.Scene, "inbetweener_settings"):
         del bpy.types.Scene.inbetweener_settings
     for cls in reversed(CLASSES):

@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -122,9 +123,76 @@ def apply_smooth_boundary_easing(
     return out_root.astype(np.float32), out_rots.astype(np.float32)
 
 
-def list_dataset_metadata(data_pt: Path) -> dict:
+_DATASET_META_KEYS = (
+    "joint_names",
+    "parents",
+    "offsets_m",
+    "foot_indices",
+    "fps",
+    "window",
+    "mean",
+    "std",
+    "scale_to_m",
+    "header_text",
+    "channels",
+    "rot_orders",
+    "style_stats",
+    "style_axis_names",
+    "style_norm_stats",
+    "style_presets",
+)
+
+
+def _strip_dataset_to_metadata(pkg: dict) -> dict:
+    """Drops multi-GB training tensors, keeping only compact inference metadata (~1 MB)."""
+    return {k: pkg[k] for k in _DATASET_META_KEYS if k in pkg}
+
+
+class InferenceCache:
+    """Keeps stripped dataset metadata and model weights warm across DCC requests,
+    auto-reloading whenever a file's mtime changes (e.g. updated best.pt during training)."""
+
+    def __init__(self, device_pref: str = "auto"):
+        self.device_pref = device_pref
+        self._dataset_key: Optional[Tuple[str, int]] = None
+        self._dataset_meta: Optional[dict] = None
+        self._ckpt_key: Optional[Tuple[str, int, str]] = None
+        self._ckpt_meta: Optional[dict] = None
+        self._model = None
+
+    def resolve_device(self, override: Optional[str] = None) -> torch.device:
+        pref = (override or self.device_pref or "auto").lower()
+        if pref == "cpu":
+            return torch.device("cpu")
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def get_dataset(self, data_pt: Path) -> dict:
+        resolved = data_pt.resolve()
+        mtime = resolved.stat().st_mtime_ns
+        key = (str(resolved), mtime)
+        if self._dataset_key != key or self._dataset_meta is None:
+            raw_pkg = torch.load(resolved, weights_only=False)
+            self._dataset_meta = _strip_dataset_to_metadata(raw_pkg)
+            self._dataset_key = key
+            del raw_pkg
+        return self._dataset_meta
+
+    def get_model(self, ckpt_pt: Path, device: torch.device):
+        resolved = ckpt_pt.resolve()
+        mtime = resolved.stat().st_mtime_ns
+        key = (str(resolved), mtime, str(device))
+        if self._ckpt_key != key or self._model is None or self._ckpt_meta is None:
+            raw_ckpt = torch.load(resolved, map_location=device, weights_only=False)
+            self._model = load_inbetweener_from_checkpoint(raw_ckpt, device)
+            self._ckpt_meta = {k: v for k, v in raw_ckpt.items() if k != "model"}
+            self._ckpt_key = key
+            del raw_ckpt
+        return self._model, self._ckpt_meta
+
+
+def list_dataset_metadata(data_pt: Path, cache: Optional[InferenceCache] = None) -> dict:
     """Returns sorted preset names, joint names, continuous style metadata, and effector handle names."""
-    pkg = torch.load(data_pt, weights_only=False)
+    pkg = cache.get_dataset(data_pt) if cache is not None else _strip_dataset_to_metadata(torch.load(data_pt, weights_only=False))
     style_presets = pkg.get("style_presets", {})
     return {
         "styles": ["None"] + sorted(style_presets.keys()),
@@ -135,16 +203,42 @@ def list_dataset_metadata(data_pt: Path) -> dict:
     }
 
 
-def run_inference_request(req: dict) -> dict:
-    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH."""
+def _pack_motion_payload(
+    world_root_m: np.ndarray,   # (N, 3) BVH Y-up meters
+    local_rots: np.ndarray,     # (N, J, 3, 3) BVH local rotation matrices
+    joint_names: List[str],
+    fps: float,
+) -> dict:
+    """Packs compact motion arrays (root XYZ + per-bone WXYZ quaternions) for direct DCC keyframe bake."""
+    num_frames, num_joints = local_rots.shape[0], local_rots.shape[1]
+    quats_xyzw = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(num_frames, num_joints, 4)
+    quats_wxyz = np.concatenate([quats_xyzw[..., 3:4], quats_xyzw[..., 0:3]], axis=-1).astype(np.float32)
+    return {
+        "fps": float(fps),
+        "joint_names": list(joint_names),
+        "root_pos_m": np.round(world_root_m, 5).tolist(),
+        "local_quats_wxyz": np.round(quats_wxyz, 5).tolist(),
+    }
+
+
+def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> dict:
+    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH/motion."""
+    t_start = time.perf_counter()
     data_pt = Path(req["data_pt"])
     ckpt_pt = Path(req["ckpt_pt"])
     out_bvh = Path(req["out_bvh"]) if req.get("out_bvh") else None
+    write_bvh_file = out_bvh is not None and bool(req.get("write_bvh", True))
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dataset_pkg = torch.load(data_pt, weights_only=False)
-    checkpoint = torch.load(ckpt_pt, map_location=device, weights_only=False)
-    inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
+    if cache is not None:
+        device = cache.resolve_device(req.get("device"))
+        dataset_pkg = cache.get_dataset(data_pt)
+        inbetweener, checkpoint = cache.get_model(ckpt_pt, device)
+    else:
+        dev_pref = str(req.get("device", "auto")).lower()
+        device = torch.device("cpu") if dev_pref == "cpu" else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        dataset_pkg = torch.load(data_pt, weights_only=False)
+        checkpoint = torch.load(ckpt_pt, map_location=device, weights_only=False)
+        inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
 
     joint_names: List[str] = dataset_pkg["joint_names"]
     parents: List[int] = dataset_pkg["parents"]
@@ -315,8 +409,8 @@ def run_inference_request(req: dict) -> dict:
             fps=fps,
         )
 
-    # 7. Export BVH.
-    if out_bvh is not None:
+    # 7. Export BVH (optional when direct DCC keyframe baking is active).
+    if write_bvh_file and out_bvh is not None:
         write_bvh(
             out_bvh,
             dataset_pkg["header_text"],
@@ -327,16 +421,21 @@ def run_inference_request(req: dict) -> dict:
             frame_time=1.0 / fps,
         )
 
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     resp = {
         "status": "ok",
-        "out_bvh": str(out_bvh.resolve()) if out_bvh is not None else None,
+        "out_bvh": str(out_bvh.resolve()) if (write_bvh_file and out_bvh is not None) else None,
         "frames": num_frames,
         "num_windows": num_windows,
         "style": style_summary,
         "num_inbetweens": len(parsed_inbetweens),
         "num_handles": len(resolved_handles),
+        "device": device.type,
+        "elapsed_ms": round(elapsed_ms, 1),
     }
-    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary})")
+    if bool(req.get("return_motion_data", False)):
+        resp["motion"] = _pack_motion_payload(world_root_m, world_rots, joint_names, fps)
+    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary}) in {elapsed_ms:.0f}ms")
     return resp
 
 
