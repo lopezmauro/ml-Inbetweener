@@ -10,6 +10,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from core.bvh_io import EFFECTOR_NAMES, forward_kinematics, resolve_effector_indices, rot6d_to_mat
 from core.model import KeyframeInbetweener
 from core.motion_style import (
     STYLE_AXIS_NAMES,
@@ -18,14 +19,16 @@ from core.motion_style import (
     normalize_style_features,
     sample_per_frame_style_mask,
 )
-from training.losses import compute_losses
+from training.losses import compute_losses, unpack_features
 from training.synthetic_data import (
     augment_clips_with_smooth_pose_edits,
     build_body_group_masks,
     build_flow_matching_inputs,
     build_root_only_validation_masks,
+    build_validation_effector_handles,
     build_validation_masks,
     compute_aug_curriculum,
+    sample_effector_handles,
     sample_training_masks_and_weights,
 )
 
@@ -104,6 +107,8 @@ def load_training_dataset(data_pt: Path, device: torch.device, balance_movements
     else:
         print(f"[Dataset] Streaming {len(train_motions_raw)} train / {len(val_motions_norm)} val clips from CPU RAM.")
 
+    effector_indices = resolve_effector_indices(pkg["joint_names"])
+
     return {
         "train_motions_raw": train_motions_raw,
         "train_frame_signals": train_frame_signals,
@@ -123,6 +128,8 @@ def load_training_dataset(data_pt: Path, device: torch.device, balance_movements
         "joint_names": pkg["joint_names"],
         "offsets_m": pkg["offsets_m"].to(device),
         "foot_indices": pkg["foot_indices"],
+        "effector_names": list(EFFECTOR_NAMES),
+        "effector_indices": effector_indices,
         "fps": float(pkg.get("fps", 30.0)),
         "max_frames": motions.shape[1],
         "feat_dim": motions.shape[-1],
@@ -166,7 +173,7 @@ def train_one_epoch(
         clean_raw_orig = train_raw[batch_ids].to(device, non_blocking=True)
         batch_size = clean_raw_orig.shape[0]
 
-        weight_mask, frame_pad_mask, _, anchor_frames = sample_training_masks_and_weights(
+        weight_mask, frame_pad_mask, clip_lengths, anchor_frames = sample_training_masks_and_weights(
             batch_size,
             data["max_frames"],
             num_joints,
@@ -175,12 +182,30 @@ def train_one_epoch(
             args.min_frames,
             device,
             root_only_boundary_prob=args.root_only_prob,
+            path_xz_prob=args.path_xz_prob,
         )
         clean_raw = augment_clips_with_smooth_pose_edits(
             clean_raw_orig, weight_mask, num_joints, anchor_frames,
             upper_indices, upper_max_rad, shoulder_indices, cur_aug_prob, cur_angle_scale,
         )
         clean_clip = (clean_raw - data["mean"]) / data["std"]
+
+        # Compute post-augmentation GT FK once per batch so 3D handles & losses share exact world positions.
+        with torch.no_grad():
+            gt_root_m, gt_rot6d_m, _ = unpack_features(clean_raw.float(), num_joints)
+            gt_world_pos, _ = forward_kinematics(gt_root_m, rot6d_to_mat(gt_rot6d_m), data["parents"], data["offsets_m"])
+
+        if inbetweener.num_effectors > 0:
+            effector_targets, effector_weights = sample_effector_handles(
+                gt_world_pos=gt_world_pos,
+                effector_indices=data["effector_indices"],
+                clip_lengths=clip_lengths,
+                frame_pad_mask=frame_pad_mask,
+                handle_prob=args.handle_prob,
+                soft_handle_noise_m=args.soft_handle_noise,
+            )
+        else:
+            effector_targets, effector_weights = None, None
 
         denoise_progress, noisy_clip, target_poses = build_flow_matching_inputs(
             clean_clip, weight_mask, frame_pad_mask, args.soft_noise_scale
@@ -221,11 +246,16 @@ def train_one_epoch(
                 frame_pad_mask=frame_pad_mask,
                 style_vec=style_vec,
                 style_mask=style_mask,
+                effector_targets=effector_targets,
+                effector_weights=effector_weights,
             )
 
         loss, _ = compute_losses(
             pred_clean_clip, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            effector_weights=effector_weights,
+            effector_indices=data["effector_indices"] if inbetweener.num_effectors > 0 else None,
+            gt_world_pos=gt_world_pos,
         )
         loss.backward()
         if torch.isfinite(torch.nn.utils.clip_grad_norm_(inbetweener.parameters(), 1.0)):
@@ -247,12 +277,14 @@ def evaluate_validation(
     inbetweener.eval()
     val_totals = {
         "total": 0.0, "uncond": 0.0, "root_cond": 0.0, "root_uncond": 0.0,
+        "hdl_loss": 0.0, "hdl_cm": 0.0,
         "rec": 0.0, "fk": 0.0, "vel": 0.0, "acc": 0.0, "rvel": 0.0, "foot": 0.0, "contact": 0.0, "snap": 0.0,
     }
     val_batches = 0
     val_rng = torch.Generator(device=device).manual_seed(1234)
     val_motions = data["val_motions_norm"]
     val_signals = data["val_frame_signals"]
+    num_joints = len(data["parents"])
 
     for start_i in range(0, len(val_motions), args.batch_size):
         clean_clip = val_motions[start_i : start_i + args.batch_size].to(device, non_blocking=True)
@@ -276,6 +308,10 @@ def evaluate_validation(
         style_mask = valid_mask.float()
         zeros = torch.zeros_like(style_vec)
 
+        gt_unnorm = clean_clip.float() * data["std"] + data["mean"]
+        gt_root_v, gt_rot6d_v, _ = unpack_features(gt_unnorm, num_joints)
+        gt_world_pos, _ = forward_kinematics(gt_root_v, rot6d_to_mat(gt_rot6d_v), data["parents"], data["offsets_m"])
+
         pred_clean_clip = inbetweener(
             noisy_clip=noisy_clip, target_poses=clean_clip, weight_mask=weight_mask,
             denoise_progress=denoise_progress, frame_pad_mask=frame_pad_mask,
@@ -289,8 +325,34 @@ def evaluate_validation(
         uncond_loss, _ = compute_losses(
             pred_uncond, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            gt_world_pos=gt_world_pos,
         )
         val_totals["uncond"] += uncond_loss.item()
+
+        # Sparse 3D end-effector handle benchmark (measures exact 3D tracking error in cm at t=0.5).
+        if inbetweener.num_effectors > 0:
+            eff_tgt, eff_w = build_validation_effector_handles(gt_world_pos, data["effector_indices"], frame_pad_mask)
+            pred_hdl = inbetweener(
+                noisy_clip=noisy_clip, target_poses=clean_clip, weight_mask=weight_mask,
+                denoise_progress=denoise_progress, frame_pad_mask=frame_pad_mask,
+                style_vec=style_vec, style_mask=style_mask,
+                effector_targets=eff_tgt, effector_weights=eff_w,
+            )
+            _, hdl_parts = compute_losses(
+                pred_hdl, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
+                data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+                effector_weights=eff_w, effector_indices=data["effector_indices"], gt_world_pos=gt_world_pos,
+            )
+            val_totals["hdl_loss"] += hdl_parts["handle"]
+            pred_hdl_unnorm = (hard_mask * clean_clip.float() + (1.0 - hard_mask) * pred_hdl.float()) * data["std"] + data["mean"]
+            p_root_h, p_rot6d_h, _ = unpack_features(pred_hdl_unnorm, num_joints)
+            p_world_h, _ = forward_kinematics(p_root_h, rot6d_to_mat(p_rot6d_h), data["parents"], data["offsets_m"])
+            eff_err_m = torch.linalg.norm(
+                p_world_h[:, :, data["effector_indices"], :] - gt_world_pos[:, :, data["effector_indices"], :], dim=-1
+            )
+            eff_active = eff_w * (~frame_pad_mask).float().unsqueeze(-1)
+            mean_err_cm = float(((eff_err_m * eff_active).sum() / eff_active.sum().clamp(min=1.0)).item()) * 100.0
+            val_totals["hdl_cm"] += mean_err_cm
 
         # Root-only boundary check at high noise (t=0.05) to measure true noise-to-motion style control.
         ro_wm, ro_pad = build_root_only_validation_masks(
@@ -312,10 +374,12 @@ def evaluate_validation(
         ro_lc, _ = compute_losses(
             ro_pred_c, clean_clip, ro_wm, ro_t, ro_pad,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            gt_world_pos=gt_world_pos,
         )
         ro_lu, _ = compute_losses(
             ro_pred_u, clean_clip, ro_wm, ro_t, ro_pad,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            gt_world_pos=gt_world_pos,
         )
         val_totals["root_cond"] += ro_lc.item()
         val_totals["root_uncond"] += ro_lu.item()
@@ -323,10 +387,12 @@ def evaluate_validation(
         loss, parts = compute_losses(
             pred_clean_clip, clean_clip, weight_mask, denoise_progress, frame_pad_mask,
             data["mean"], data["std"], data["parents"], data["offsets_m"], data["foot_indices"], data["fps"],
+            gt_world_pos=gt_world_pos,
         )
         val_totals["total"] += loss.item()
         for key, val in parts.items():
-            val_totals[key] += val
+            if key in val_totals:
+                val_totals[key] += val
         val_batches += 1
 
     for key in val_totals:
@@ -342,8 +408,9 @@ def save_checkpoint(
     is_best: bool,
 ) -> None:
     """Saves latest.pt (and best.pt on new validation minimum) with normalization stats embedded."""
+    has_handles = inbetweener.num_effectors > 0
     checkpoint = {
-        "arch": "flat_temporal_v3_fourier",
+        "arch": "flat_temporal_v4_handles" if has_handles else "flat_temporal_v3_fourier",
         "model": inbetweener.state_dict(),
         "mean": data["mean_cpu"],
         "std": data["std_cpu"],
@@ -353,6 +420,9 @@ def save_checkpoint(
         "style_axis_names": data["style_axis_names"],
         "style_norm_stats": data["style_norm_stats_cpu"],
         "style_presets": data["style_presets"],
+        "num_effectors": inbetweener.num_effectors,
+        "effector_names": data["effector_names"] if has_handles else [],
+        "effector_indices": data["effector_indices"] if has_handles else [],
         "d_model": args.d_model,
         "n_layers": args.n_layers,
         "n_heads": args.n_heads,
@@ -380,6 +450,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cfg_drop", type=float, default=0.15)
     parser.add_argument("--style_jitter", type=float, default=0.05, help="Mild Gaussian jitter on active continuous style coords")
     parser.add_argument("--root_only_prob", type=float, default=0.25, help="Fraction of clips with Root-XYZ-only boundaries to prevent style leakage")
+    parser.add_argument("--path_xz_prob", type=float, default=0.15, help="Fraction of clips with strided/soft Floor Path-XZ conditioning (Root Y free)")
+    parser.add_argument("--handle_prob", type=float, default=0.50, help="Fraction of clips with sparse 3D end-effector handles")
+    parser.add_argument("--soft_handle_noise", type=float, default=0.12, help="3D guide jitter (m) as soft handle weight w -> 0")
+    parser.add_argument("--no_handles", action="store_true", help="Disable sparse 3D effector handle encoder (pure v3 architecture)")
     parser.add_argument("--no_balance_movements", action="store_true", help="Disable inverse-frequency movement balancing")
     parser.add_argument("--aug_prob", type=float, default=0.35, help="Target probability of scheduled keyframe-gated pose edits")
     parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
@@ -395,7 +469,9 @@ def main() -> None:
     gpu_name = torch.cuda.get_device_name(0) if use_amp else "CPU"
 
     data = load_training_dataset(args.data_pt, device, balance_movements=(not args.no_balance_movements))
-    print(f"[Device] {gpu_name} | arch=flat_temporal_v3_fourier | amp={'bfloat16' if use_amp else 'off'}")
+    num_effectors = 0 if args.no_handles else len(data["effector_indices"])
+    arch_name = "flat_temporal_v4_handles" if num_effectors > 0 else "flat_temporal_v3_fourier"
+    print(f"[Device] {gpu_name} | arch={arch_name} | amp={'bfloat16' if use_amp else 'off'}")
 
     body_groups = build_body_group_masks(data["joint_names"], device)
     group_masks = body_groups[0]
@@ -412,11 +488,13 @@ def main() -> None:
         n_heads=args.n_heads,
         mlp_ratio=args.mlp_ratio,
         max_time_dist=16,
+        num_effectors=num_effectors,
     ).to(device)
     num_params_m = sum(p.numel() for p in inbetweener.parameters()) / 1e6
+    eff_desc = f" | handles={num_effectors} ({', '.join(data['effector_names'])})" if num_effectors > 0 else ""
     print(
         f"[Model] Flat Temporal d_model={args.d_model}, layers={args.n_layers}, heads={args.n_heads} | "
-        f"style_dim={data['style_dim']} ({', '.join(data['style_axis_names'][:4])}...) ({num_params_m:.2f}M params)"
+        f"style_dim={data['style_dim']}{eff_desc} ({num_params_m:.2f}M params)"
     )
 
     optimizer = torch.optim.AdamW(inbetweener.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -440,17 +518,19 @@ def main() -> None:
 
         if epoch % args.val_every == 0 or epoch == args.epochs:
             val_metrics = evaluate_validation(inbetweener, data, upper_rot_cols, args, device)
+            hdl_str = f" | hdl={val_metrics['hdl_cm']:.1f}cm" if num_effectors > 0 else ""
             print(
                 f"Epoch {epoch:03d} ({ep_sec:.1f}s/ep, aug={cur_aug_prob:.2f}) | train={train_loss:.4f} | "
                 f"val={val_metrics['total']:.4f} | uncond={val_metrics['uncond']:.4f} | "
-                f"root_style={val_metrics['root_cond']:.3f}/{val_metrics['root_uncond']:.3f} "
+                f"root_style={val_metrics['root_cond']:.3f}/{val_metrics['root_uncond']:.3f}{hdl_str} "
                 f"(rec={val_metrics['rec']:.4f}, fk={val_metrics['fk']:.4f}, vel={val_metrics['vel']:.4f}, "
                 f"acc={val_metrics['acc']:.4f}, rvel={val_metrics['rvel']:.4f}, foot={val_metrics['foot']:.4f}, "
                 f"ct={val_metrics['contact']:.4f}, snap={val_metrics['snap']:.4f})"
             )
-            is_best = val_metrics["total"] < best_val_loss
+            selection_score = val_metrics["total"] + (0.5 * val_metrics["hdl_loss"] if num_effectors > 0 else 0.0)
+            is_best = selection_score < best_val_loss
             if is_best:
-                best_val_loss = val_metrics["total"]
+                best_val_loss = selection_score
             save_checkpoint(inbetweener, data, args, epoch, is_best)
     print(f"[Done] Finished {args.epochs} epochs in {(time.time() - t0) / 60.0:.1f} min | best_val={best_val_loss:.4f}")
 

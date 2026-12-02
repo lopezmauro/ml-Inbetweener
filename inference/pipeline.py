@@ -12,7 +12,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.bvh_io import slerp_rotation_matrix, write_bvh
+from core.bvh_io import EFFECTOR_NAMES, slerp_rotation_matrix, write_bvh
 from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
 from inference.chaining import (
     build_pose_weight_vector,
@@ -123,7 +123,7 @@ def apply_smooth_boundary_easing(
 
 
 def list_dataset_metadata(data_pt: Path) -> dict:
-    """Returns sorted preset names, joint names, and continuous style metadata from a dataset .pt."""
+    """Returns sorted preset names, joint names, continuous style metadata, and effector handle names."""
     pkg = torch.load(data_pt, weights_only=False)
     style_presets = pkg.get("style_presets", {})
     return {
@@ -131,6 +131,7 @@ def list_dataset_metadata(data_pt: Path) -> dict:
         "joint_names": pkg["joint_names"],
         "style_axis_names": list(pkg.get("style_axis_names", STYLE_AXIS_NAMES)),
         "style_presets": style_presets,
+        "effector_names": list(EFFECTOR_NAMES),
     }
 
 
@@ -237,6 +238,24 @@ def run_inference_request(req: dict) -> dict:
         if item["all_hard"]:
             hard_locked_frames.append(target_f)
 
+    # 4b. Parse optional sparse 3D end-effector handles (1-based Blender frames -> 0-based [1, num_frames - 2]).
+    effector_names = [n.lower() for n in checkpoint.get("effector_names", EFFECTOR_NAMES)]
+    effector_name_to_idx = {name: idx for idx, name in enumerate(effector_names)}
+    resolved_handles: List[dict] = []
+    for hdl in req.get("handles", []):
+        eff_key = str(hdl.get("effector", "")).lower()
+        if eff_key not in effector_name_to_idx:
+            continue
+        f_start = max(1, min(num_frames - 2, int(hdl.get("frame_start", hdl.get("frame", 2))) - 1))
+        f_end = max(f_start, min(num_frames - 2, int(hdl.get("frame_end", hdl.get("frame", f_start + 1))) - 1))
+        resolved_handles.append({
+            "effector_idx": effector_name_to_idx[eff_key],
+            "frame_start": f_start,
+            "frame_end": f_end,
+            "world_pos_m": np.asarray(hdl["world_pos_m"], dtype=np.float32),
+            "weight": float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0)),
+        })
+
     # 5. Generate single-window (<= 120f) or lookahead-chained motion (> 120f).
     mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
     std = checkpoint.get("std", dataset_pkg["std"]).to(device)
@@ -270,6 +289,7 @@ def run_inference_request(req: dict) -> dict:
         seed=int(req.get("seed", 42)),
         style_vec=style_vec,
         style_mask=style_mask,
+        resolved_handles=resolved_handles,
     )
 
     # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.
@@ -314,6 +334,7 @@ def run_inference_request(req: dict) -> dict:
         "num_windows": num_windows,
         "style": style_summary,
         "num_inbetweens": len(parsed_inbetweens),
+        "num_handles": len(resolved_handles),
     }
     print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary})")
     return resp

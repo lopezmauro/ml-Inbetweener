@@ -268,3 +268,32 @@ def compute_foot_contacts(
     horiz_speed[1:] = np.linalg.norm(foot_pos[1:, :, [0, 2]] - foot_pos[:-1, :, [0, 2]], axis=-1) * fps
     horiz_speed[0] = horiz_speed[1]
     return ((horiz_speed < vel_thresh) & ((foot_pos[:, :, 1] - floor_y) < height_margin)).astype(np.float32)
+
+
+# Canonical 5-effector handle ordering shared across training, inference, and DCC UI.
+EFFECTOR_NAMES: Tuple[str, ...] = (
+    "head",
+    "left_hand",
+    "right_hand",
+    "left_foot",
+    "right_foot",
+)
+
+
+def resolve_effector_indices(joint_names: List[str]) -> List[int]:
+    """Resolves canonical 5 end-effector joint indices [Head, LHand, RHand, LFoot, RFoot]."""
+    low_names = [n.lower() for n in joint_names]
+
+    def _find(pred, label: str) -> int:
+        for idx, low in enumerate(low_names):
+            if pred(low):
+                return idx
+        raise ValueError(f"Could not resolve effector '{label}' from joint names: {joint_names}")
+
+    return [
+        _find(lambda s: "head" in s, "head"),
+        _find(lambda s: "left" in s and ("wrist" in s or "hand" in s), "left_hand"),
+        _find(lambda s: "right" in s and ("wrist" in s or "hand" in s), "right_hand"),
+        _find(lambda s: "left" in s and ("ankle" in s or "foot" in s), "left_foot"),
+        _find(lambda s: "right" in s and ("ankle" in s or "foot" in s), "right_foot"),
+    ]

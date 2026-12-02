@@ -9,11 +9,11 @@ from inference.foot_ik import apply_foot_lock_ik
 
 
 def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:
-    """Instantiates and loads a Flat Temporal Fourier KeyframeInbetweener checkpoint."""
+    """Instantiates and loads a Flat Temporal Fourier KeyframeInbetweener checkpoint (v3 or v4 handles)."""
     arch = checkpoint.get("arch", "")
-    if arch != "flat_temporal_v3_fourier":
+    if arch not in ("flat_temporal_v3_fourier", "flat_temporal_v4_handles"):
         raise RuntimeError(
-            f"Incompatible checkpoint arch='{arch}'. Expected 'flat_temporal_v3_fourier'."
+            f"Incompatible checkpoint arch='{arch}'. Expected 'flat_temporal_v3_fourier' or 'flat_temporal_v4_handles'."
         )
     model = KeyframeInbetweener(
         feat_dim=int(checkpoint["feat_dim"]),
@@ -23,6 +23,7 @@ def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> 
         n_heads=int(checkpoint.get("n_heads", 6)),
         mlp_ratio=float(checkpoint.get("mlp_ratio", 4.0)),
         max_time_dist=int(checkpoint.get("max_time_dist", 16)),
+        num_effectors=int(checkpoint.get("num_effectors", 0)),
     ).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
@@ -101,6 +102,8 @@ def sample_inbetween_clip(
     seed: int = 42,
     style_vec: Optional[torch.Tensor] = None,   # (1, K) or (1, N, K) continuous motion style coords
     style_mask: Optional[torch.Tensor] = None,  # (1, K) or (1, N, K) active axis mask in [0, 1]
+    effector_targets: Optional[torch.Tensor] = None,  # (1, N, E, 3) canonical 3D handle coords (m)
+    effector_weights: Optional[torch.Tensor] = None,  # (1, N, E) continuous handle weights in [0, 1]
     path_xz_m: Optional[torch.Tensor] = None,   # (1, M, 2) canonical planned root XZ path in meters
     mean_xz: Optional[torch.Tensor] = None,     # (2,) root [X, Z] normalization mean
     std_xz: Optional[torch.Tensor] = None,      # (2,) root [X, Z] normalization std
@@ -154,6 +157,11 @@ def sample_inbetween_clip(
     else:
         use_along_pace = False
 
+    eff_tgt = effector_targets.to(device=device, dtype=torch.float32) if effector_targets is not None else None
+    eff_w = effector_weights.to(device=device, dtype=torch.float32) if effector_weights is not None else None
+    eff_tgt_cfg = torch.cat([eff_tgt, eff_tgt], dim=0) if (use_cfg and eff_tgt is not None) else None
+    eff_w_cfg = torch.cat([eff_w, eff_w], dim=0) if (use_cfg and eff_w is not None) else None
+
     step_size = 1.0 / steps
     for step_idx in range(steps):
         progress_scalar = step_idx * step_size
@@ -167,6 +175,8 @@ def sample_inbetween_clip(
                 denoise_progress=torch.cat([progress_tensor, progress_tensor], dim=0),
                 style_vec=torch.cat([cond_vec, zeros], dim=0),
                 style_mask=torch.cat([cond_mask, zeros], dim=0),
+                effector_targets=eff_tgt_cfg,
+                effector_weights=eff_w_cfg,
             )
             pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
             pred_clean = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
@@ -178,6 +188,8 @@ def sample_inbetween_clip(
                 denoise_progress=progress_tensor,
                 style_vec=cond_vec,
                 style_mask=cond_mask,
+                effector_targets=eff_tgt,
+                effector_weights=eff_w,
             )
 
         pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean

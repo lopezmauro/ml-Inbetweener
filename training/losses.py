@@ -14,6 +14,7 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "contact": 1.5,
     "snap_vel": 1.0,
     "snap_rot": 1.0,
+    "handle": 8.0,
 }
 
 
@@ -245,6 +246,32 @@ def boundary_snap_rot_loss(
     return weight * raw
 
 
+def effector_handle_loss(
+    pred_world_pos: torch.Tensor,              # (B, N, J, 3) meters
+    gt_world_pos: torch.Tensor,                # (B, N, J, 3) meters
+    effector_weights: Optional[torch.Tensor],  # (B, N, E) continuous in [0, 1]
+    effector_indices: Optional[List[int]],
+    valid_frames: torch.Tensor,                # (B, N)
+    denoise_progress: torch.Tensor,            # (B,)
+    weight: float = DEFAULT_LOSS_WEIGHTS["handle"],
+) -> torch.Tensor:
+    """Undiluted Charbonnier+L2 3D tracking loss strictly on active end-effector handle pins."""
+    if weight <= 0.0 or effector_weights is None or not effector_indices:
+        return pred_world_pos.new_zeros(())
+    active_w = effector_weights.float() * valid_frames.unsqueeze(-1)
+    denom = active_w.sum()
+    if float(denom.item()) < 1e-6:
+        return pred_world_pos.new_zeros(())
+
+    pred_eff = pred_world_pos[:, :, effector_indices, :]
+    gt_eff = gt_world_pos[:, :, effector_indices, :]
+    err_sq = (pred_eff - gt_eff).pow(2).sum(dim=-1)
+    charb = torch.sqrt(err_sq + 1e-4) - 0.01
+    time_w = 0.50 + 0.50 * denoise_progress.float()
+    raw = ((err_sq + 0.25 * charb) * active_w * time_w[:, None, None]).sum() / denom.clamp(min=1.0)
+    return weight * raw
+
+
 def compute_losses(
     pred_norm: torch.Tensor,              # (B, N, D)
     gt_norm: torch.Tensor,                # (B, N, D)
@@ -258,6 +285,9 @@ def compute_losses(
     foot_indices: List[int],
     fps: float = 30.0,
     loss_weights: Optional[Dict[str, float]] = None,
+    effector_weights: Optional[torch.Tensor] = None,
+    effector_indices: Optional[List[int]] = None,
+    gt_world_pos: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Computes total weighted loss and per-term weighted contributions (sum == total)."""
     weights = {**DEFAULT_LOSS_WEIGHTS, **(loss_weights or {})}
@@ -275,8 +305,9 @@ def compute_losses(
     pred_root, pred_rot6d, pred_contacts = unpack_features(pred_unnorm, num_joints)
     gt_root, gt_rot6d, gt_contacts = unpack_features(gt_unnorm, num_joints)
     pred_world_pos, _ = forward_kinematics(pred_root, rot6d_to_mat(pred_rot6d), parents, offsets_m)
-    with torch.no_grad():
-        gt_world_pos, _ = forward_kinematics(gt_root, rot6d_to_mat(gt_rot6d), parents, offsets_m)
+    if gt_world_pos is None:
+        with torch.no_grad():
+            gt_world_pos, _ = forward_kinematics(gt_root, rot6d_to_mat(gt_rot6d), parents, offsets_m)
 
     joint_weights = _build_joint_loss_weights(parents, foot_indices, pred_norm.device)
 
@@ -298,8 +329,11 @@ def compute_losses(
     l_contact = foot_contact_loss(pred_contacts, gt_contacts, valid_frames, kin_time_scale, weight=weights["contact"])
     l_snap_vel = boundary_snap_vel_loss(pred_vel_mps, gt_vel_mps, weight_mask, valid_pairs, weight=weights["snap_vel"])
     l_snap_rot = boundary_snap_rot_loss(pred_rot_vel, gt_rot_vel, weight_mask, valid_pairs, weight=weights["snap_rot"])
+    l_handle = effector_handle_loss(
+        pred_world_pos, gt_world_pos, effector_weights, effector_indices, valid_frames, denoise_progress, weight=weights["handle"]
+    )
 
-    total_loss = l_rec + l_fk + l_vel + l_acc + l_rvel + l_foot + l_contact + l_snap_vel + l_snap_rot
+    total_loss = l_rec + l_fk + l_vel + l_acc + l_rvel + l_foot + l_contact + l_snap_vel + l_snap_rot + l_handle
     return total_loss, {
         "rec": l_rec.item(),
         "fk": l_fk.item(),
@@ -309,4 +343,5 @@ def compute_losses(
         "foot": l_foot.item(),
         "contact": l_contact.item(),
         "snap": (l_snap_vel + l_snap_rot).item(),
+        "handle": l_handle.item(),
     }
