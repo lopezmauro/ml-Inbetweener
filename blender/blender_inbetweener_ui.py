@@ -37,6 +37,20 @@ BODY_WEIGHT_SLIDERS = (
     ("right_leg_weight", "Right Leg"),
 )
 
+EFFECTOR_ITEMS = [
+    ("head", "Head", "Pin or guide Head 3D position"),
+    ("left_hand", "Left Hand", "Pin or guide Left Hand / Wrist 3D position"),
+    ("right_hand", "Right Hand", "Pin or guide Right Hand / Wrist 3D position"),
+    ("left_foot", "Left Foot", "Pin or guide Left Foot / Ankle 3D position"),
+    ("right_foot", "Right Foot", "Pin or guide Right Foot / Ankle 3D position"),
+]
+EFFECTOR_LABELS = {k: lbl for k, lbl, _ in EFFECTOR_ITEMS}
+HANDLE_MODE_ITEMS = [
+    ("POINT", "Point", "Pin 3D position at one frame"),
+    ("HOLD", "Hold", "Hold static 3D position across Start..End frames"),
+    ("TRAJECTORY", "Trajectory", "Follow the Empty's animated 3D path across Start..End frames"),
+]
+
 # Continuous motion style axes (matches core/motion_style.py STYLE_AXIS_NAMES).
 PRIMARY_MOTION_AXES = (
     ("body_energy", "Body Energy", "Leg & torso drive (- subdued, + vigorous)"),
@@ -642,6 +656,26 @@ for _w_key, _w_label in BODY_WEIGHT_SLIDERS:
     )
 
 
+def _on_handle_start_update(self, context):
+    if self.frame_start > self.frame_end:
+        self.frame_end = self.frame_start
+
+
+def _on_handle_end_update(self, context):
+    if self.frame_end < self.frame_start:
+        self.frame_start = self.frame_end
+
+
+class INBTW_EffectorHandle(bpy.types.PropertyGroup):
+    enabled: bpy.props.BoolProperty(name="Active", default=True)
+    effector: bpy.props.EnumProperty(name="Effector", items=EFFECTOR_ITEMS, default="right_hand")
+    target: bpy.props.PointerProperty(name="Target", type=bpy.types.Object)
+    mode: bpy.props.EnumProperty(name="Mode", items=HANDLE_MODE_ITEMS, default="POINT")
+    frame_start: bpy.props.IntProperty(name="Frame", default=30, min=2, max=1199, update=_on_handle_start_update)
+    frame_end: bpy.props.IntProperty(name="End", default=45, min=2, max=1199, update=_on_handle_end_update)
+    weight: bpy.props.FloatProperty(name="Weight", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+
+
 def _on_regen_start_update(self, context):
     if self.regen_start >= self.regen_end:
         self.regen_end = min(1200, self.regen_start + 1)
@@ -683,6 +717,9 @@ class INBTW_Settings(bpy.types.PropertyGroup):
 
     inbetweens: bpy.props.CollectionProperty(type=INBTW_InbetweenPose)
     active_inbetween_idx: bpy.props.IntProperty(name="Active In-Between", default=0)
+
+    handles: bpy.props.CollectionProperty(type=INBTW_EffectorHandle)
+    active_handle_idx: bpy.props.IntProperty(name="Active Handle", default=0)
 
     path_curve: bpy.props.PointerProperty(name="Path Curve", type=bpy.types.Object, poll=_is_curve)
     path_strength: bpy.props.FloatProperty(
@@ -758,6 +795,16 @@ class INBTW_UL_Inbetweens(bpy.types.UIList):
         rig_name = item.armature.name if item.armature else "<No Skeleton>"
         frame_txt = "Auto" if item.auto_frame else f"F{item.frame}"
         layout.label(text=f"{index + 1}. {rig_name}  [{frame_txt}]", icon="ARMATURE_DATA")
+
+
+class INBTW_UL_Handles(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        eff_lbl = EFFECTOR_LABELS.get(item.effector, item.effector)
+        tgt_name = item.target.name if item.target else "<No Target>"
+        span_txt = f"F{item.frame_start}" if item.mode == "POINT" else f"F{item.frame_start}-{item.frame_end}"
+        row.label(text=f"{eff_lbl}: {tgt_name} [{span_txt}, {item.weight:.2f}]", icon="EMPTY_DATA")
 
 
 class INBTW_OT_RefreshStyles(bpy.types.Operator):
@@ -942,6 +989,94 @@ class INBTW_OT_RemoveInbetween(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _find_effector_world_pos_bl(context, arm_obj, effector_key: str) -> Vector:
+    """Finds an effector bone's current Blender world position for handle spawning/snapping."""
+    if arm_obj is None or arm_obj.type != "ARMATURE":
+        return Vector((0.0, 0.0, 1.0))
+    arm_eval = arm_obj.evaluated_get(context.evaluated_depsgraph_get())
+    preds = {
+        "head": lambda s: "head" in s,
+        "left_hand": lambda s: "left" in s and ("wrist" in s or "hand" in s),
+        "right_hand": lambda s: "right" in s and ("wrist" in s or "hand" in s),
+        "left_foot": lambda s: "left" in s and ("ankle" in s or "foot" in s),
+        "right_foot": lambda s: "right" in s and ("ankle" in s or "foot" in s),
+    }
+    pred = preds.get(effector_key)
+    pb = next((b for b in arm_eval.pose.bones if pred and pred(b.name.lower())), None)
+    if pb is not None:
+        return (arm_eval.matrix_world @ pb.head).copy()
+    return arm_eval.matrix_world.translation.copy()
+
+
+def _spawn_handle_empty(context, effector_key: str, pos_bl: Vector):
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    eff_tag = EFFECTOR_LABELS.get(effector_key, effector_key).replace(" ", "")
+    obj = bpy.data.objects.new(f"Handle_{eff_tag}", None)
+    obj.empty_display_type = "SPHERE"
+    obj.empty_display_size = 0.10
+    obj.show_in_front = True
+    obj.location = pos_bl
+    context.collection.objects.link(obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    return obj
+
+
+class INBTW_OT_AddHandle(bpy.types.Operator):
+    bl_idname = "inbetweener.add_handle"
+    bl_label = "Add 3D Handle"
+    bl_description = "Add an end-effector 3D handle and spawn a sphere Empty at the pose's effector"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        used = {h.effector for h in s.handles}
+        default_eff = next((k for k in ("right_hand", "left_hand", "head", "right_foot", "left_foot") if k not in used), "right_hand")
+        ref_arm = bpy.data.objects.get("Generated_Motion") or s.start_armature or s.end_armature
+        pos_bl = _find_effector_world_pos_bl(context, ref_arm, default_eff)
+
+        item = s.handles.add()
+        item.effector = default_eff
+        cur_f = max(2, int(context.scene.frame_current))
+        item.frame_start = cur_f
+        item.frame_end = min(1199, cur_f + 15)
+        item.target = _spawn_handle_empty(context, default_eff, pos_bl)
+        s.active_handle_idx = len(s.handles) - 1
+        return {"FINISHED"}
+
+
+class INBTW_OT_RemoveHandle(bpy.types.Operator):
+    bl_idname = "inbetweener.remove_handle"
+    bl_label = "Remove 3D Handle"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        if 0 <= s.active_handle_idx < len(s.handles):
+            s.handles.remove(s.active_handle_idx)
+            s.active_handle_idx = min(s.active_handle_idx, max(0, len(s.handles) - 1))
+        return {"FINISHED"}
+
+
+class INBTW_OT_SnapHandle(bpy.types.Operator):
+    bl_idname = "inbetweener.snap_handle"
+    bl_label = "Snap Handle to Bone"
+    bl_description = "Spawn (if missing) or snap the handle Empty onto the character's effector at the current frame"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        if not (0 <= s.active_handle_idx < len(s.handles)):
+            return {"CANCELLED"}
+        item = s.handles[s.active_handle_idx]
+        ref_arm = bpy.data.objects.get("Generated_Motion") or s.start_armature or s.end_armature
+        pos_bl = _find_effector_world_pos_bl(context, ref_arm, item.effector)
+        if item.target is None:
+            item.target = _spawn_handle_empty(context, item.effector, pos_bl)
+        else:
+            item.target.location = pos_bl
+        return {"FINISHED"}
+
+
 class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
     bl_idname = "inbetweener.spawn_path_curve"
     bl_label = "Spawn Path Curve"
@@ -993,6 +1128,77 @@ class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _extract_handles_payload(context, s, handle_range=None) -> list:
+    """Packs active 3D end-effector handles (POINT, HOLD, or TRAJECTORY) in BVH Y-up meters."""
+    active = [
+        (idx, h)
+        for idx, h in enumerate(s.handles)
+        if h.enabled and h.target is not None and float(h.weight) > 1e-4
+    ]
+    if not active:
+        return []
+
+    scene = context.scene
+    traj_samples = {}
+    traj_items = [(idx, h) for idx, h in active if h.mode == "TRAJECTORY"]
+    if traj_items:
+        orig_frame = int(scene.frame_current)
+        try:
+            for idx, h in traj_items:
+                f0 = int(h.frame_start)
+                f1 = max(f0, int(h.frame_end))
+                if handle_range is not None:
+                    p_s, p_e, _ = handle_range
+                    f0 = max(f0, p_s)
+                    f1 = min(f1, p_e)
+                if f1 < f0:
+                    continue
+                pts = []
+                for f in range(f0, f1 + 1):
+                    scene.frame_set(f)
+                    tgt_eval = h.target.evaluated_get(context.evaluated_depsgraph_get())
+                    bvh_p = M_BL_TO_BVH @ tgt_eval.matrix_world.translation
+                    pts.append([round(float(bvh_p.x), 5), round(float(bvh_p.y), 5), round(float(bvh_p.z), 5)])
+                traj_samples[idx] = (f0, f1, pts)
+        finally:
+            scene.frame_set(orig_frame)
+
+    payload = []
+    for idx, h in active:
+        w = float(h.weight)
+        if h.mode == "TRAJECTORY":
+            item = traj_samples.get(idx)
+            if item is None:
+                continue
+            f0, f1, world_pos = item
+        else:
+            f0 = int(h.frame_start)
+            f1 = f0 if h.mode == "POINT" else max(f0, int(h.frame_end))
+            if handle_range is not None:
+                p_s, p_e, _ = handle_range
+                f0 = max(f0, p_s)
+                f1 = min(f1, p_e)
+                if f1 < f0:
+                    continue
+            tgt_eval = h.target.evaluated_get(context.evaluated_depsgraph_get())
+            bvh_p = M_BL_TO_BVH @ tgt_eval.matrix_world.translation
+            world_pos = [round(float(bvh_p.x), 5), round(float(bvh_p.y), 5), round(float(bvh_p.z), 5)]
+
+        if handle_range is not None:
+            _, _, span_start = handle_range
+            f0 = f0 - span_start + 1
+            f1 = f1 - span_start + 1
+
+        payload.append({
+            "effector": str(h.effector),
+            "frame_start": int(f0),
+            "frame_end": int(f1),
+            "world_pos_m": world_pos,
+            "weight": w,
+        })
+    return payload
+
+
 def _build_inference_request(
     context,
     s,
@@ -1008,6 +1214,7 @@ def _build_inference_request(
     style_controls: dict,
     frames_override: int = None,
     curve_frame_range=None,
+    handle_range=None,
 ) -> dict:
     request_data = {
         "data_pt": str(data_pt),
@@ -1052,6 +1259,9 @@ def _build_inference_request(
             if prog is not None:
                 curve_payload["progress"] = prog
             request_data["path_curve"] = curve_payload
+    handles_payload = _extract_handles_payload(context, s, handle_range=handle_range)
+    if handles_payload:
+        request_data["handles"] = handles_payload
     return request_data
 
 
@@ -1250,6 +1460,7 @@ class INBTW_OT_RegenRange(bpy.types.Operator):
             style_controls=style_controls,
             frames_override=span_len,
             curve_frame_range=(span_start, span_end, act_start, act_end),
+            handle_range=(p_start, p_end, span_start),
         )
 
         try:
@@ -1357,6 +1568,31 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
             prow.label(text="Keyframed" if (has_prog and len(has_prog.keyframe_points) >= 2) else "Constant")
             box.label(text="Tab to shape path; Alt+S scales corridor width.", icon="INFO")
 
+        # 3c. 3D Effector Handles.
+        box = layout.box()
+        box.label(text="3D Effector Handles", icon="OUTLINER_OB_EMPTY")
+        row = box.row()
+        row.template_list("INBTW_UL_Handles", "", s, "handles", s, "active_handle_idx", rows=2)
+        col = row.column(align=True)
+        col.operator("inbetweener.add_handle", icon="ADD", text="")
+        col.operator("inbetweener.remove_handle", icon="REMOVE", text="")
+        if 0 <= s.active_handle_idx < len(s.handles):
+            hdl = s.handles[s.active_handle_idx]
+            sub = box.box()
+            erow = sub.row(align=True)
+            erow.prop(hdl, "effector", text="")
+            erow.prop(hdl, "mode", text="")
+            trow = sub.row(align=True)
+            trow.prop(hdl, "target", text="")
+            trow.operator("inbetweener.snap_handle", text="Snap", icon="SNAP_ON")
+            frow = sub.row(align=True)
+            if hdl.mode == "POINT":
+                frow.prop(hdl, "frame_start", text="Frame")
+            else:
+                frow.prop(hdl, "frame_start", text="Start")
+                frow.prop(hdl, "frame_end", text="End")
+            sub.prop(hdl, "weight", slider=True)
+
         # 4. Motion Feel.
         box = layout.box()
         hdr = box.row(align=True)
@@ -1428,8 +1664,10 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
 
 CLASSES = (
     INBTW_InbetweenPose,
+    INBTW_EffectorHandle,
     INBTW_Settings,
     INBTW_UL_Inbetweens,
+    INBTW_UL_Handles,
     INBTW_OT_RefreshStyles,
     INBTW_OT_WarmWorker,
     INBTW_OT_StopWorker,
@@ -1439,6 +1677,9 @@ CLASSES = (
     INBTW_OT_SpawnPoseRig,
     INBTW_OT_AddInbetween,
     INBTW_OT_RemoveInbetween,
+    INBTW_OT_AddHandle,
+    INBTW_OT_RemoveHandle,
+    INBTW_OT_SnapHandle,
     INBTW_OT_SpawnPathCurve,
     INBTW_OT_Generate,
     INBTW_OT_RegenRange,

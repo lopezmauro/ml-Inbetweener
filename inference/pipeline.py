@@ -361,13 +361,24 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         eff_key = str(hdl.get("effector", "")).lower()
         if eff_key not in effector_name_to_idx:
             continue
-        f_start = max(1, min(num_frames - 2, int(hdl.get("frame_start", hdl.get("frame", 2))) - 1))
-        f_end = max(f_start, min(num_frames - 2, int(hdl.get("frame_end", hdl.get("frame", f_start + 1))) - 1))
+        raw_f0 = int(hdl.get("frame_start", hdl.get("frame", 2))) - 1
+        raw_f1 = max(raw_f0, int(hdl.get("frame_end", hdl.get("frame", raw_f0 + 1))) - 1)
+        if raw_f1 < 1 or raw_f0 > num_frames - 2:
+            continue
+        f_start = max(1, raw_f0)
+        f_end = min(num_frames - 2, raw_f1)
+        world_pos = np.asarray(hdl["world_pos_m"], dtype=np.float32)
+        if world_pos.ndim == 2:
+            lo = f_start - raw_f0
+            hi = f_end - raw_f0 + 1
+            world_pos = world_pos[lo:hi]
+            if len(world_pos) == 0:
+                continue
         resolved_handles.append({
             "effector_idx": effector_name_to_idx[eff_key],
             "frame_start": f_start,
             "frame_end": f_end,
-            "world_pos_m": np.asarray(hdl["world_pos_m"], dtype=np.float32),
+            "world_pos_m": world_pos,
             "weight": float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0)),
         })
 
