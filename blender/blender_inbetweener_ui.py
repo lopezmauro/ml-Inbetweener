@@ -18,7 +18,7 @@ from mathutils import Matrix, Quaternion, Vector, geometry
 # Default workspace paths (editable in the UI panel).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
 DEFAULT_DATA_PT = r"data\forward_style_v2.pt"
-DEFAULT_CKPT_PT = r"checkpoints\forward_style_v2\best.pt"
+DEFAULT_CKPT_PT = r"checkpoints\forward_style_v4_handles\best.pt"
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -642,6 +642,16 @@ for _w_key, _w_label in BODY_WEIGHT_SLIDERS:
     )
 
 
+def _on_regen_start_update(self, context):
+    if self.regen_start >= self.regen_end:
+        self.regen_end = min(1200, self.regen_start + 1)
+
+
+def _on_regen_end_update(self, context):
+    if self.regen_end <= self.regen_start:
+        self.regen_start = max(1, self.regen_end - 1)
+
+
 class INBTW_Settings(bpy.types.PropertyGroup):
     show_paths: bpy.props.BoolProperty(name="Paths & Model Setup", default=False)
     python_exe: bpy.props.StringProperty(
@@ -718,6 +728,14 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     boundary_ease: bpy.props.BoolProperty(name="Smooth Boundary Easing", default=True)
     ease_frames: bpy.props.IntProperty(name="Ease Frames", default=6, min=2, max=16)
     foot_ik: bpy.props.BoolProperty(name="Foot-Lock IK", default=True)
+    regen_start: bpy.props.IntProperty(
+        name="Start", default=16, min=1, max=1199, update=_on_regen_start_update,
+        description="First frame to locally regenerate on Generated_Motion",
+    )
+    regen_end: bpy.props.IntProperty(
+        name="End", default=48, min=2, max=1200, update=_on_regen_end_update,
+        description="Last frame to locally regenerate on Generated_Motion",
+    )
     last_status: bpy.props.StringProperty(name="Status", default="Ready")
 
 
@@ -1124,6 +1142,9 @@ class INBTW_OT_Generate(bpy.types.Operator):
         context.scene.render.fps = 30
         context.scene.frame_start = 1
         context.scene.frame_end = gen_frames
+        if gen_frames >= 2:
+            s.regen_end = min(max(2, int(s.regen_end)), gen_frames)
+            s.regen_start = min(max(1, int(s.regen_start)), s.regen_end - 1)
         clamped_f = min(max(1, context.scene.frame_current), gen_frames)
         context.scene.frame_set(clamped_f)
 
@@ -1136,8 +1157,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
 class INBTW_OT_RegenRange(bpy.types.Operator):
     bl_idname = "inbetweener.regen_range"
-    bl_label = "Re-Gen Preview Range"
-    bl_description = "Locally regenerate only the Timeline Preview Range on Generated_Motion using hard overlap locks"
+    bl_label = "Re-Gen Range"
+    bl_description = "Locally regenerate only the Start-End frame range on Generated_Motion using hard overlap locks"
 
     increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
 
@@ -1148,9 +1169,6 @@ class INBTW_OT_RegenRange(bpy.types.Operator):
         if gen_obj is None or gen_obj.type != "ARMATURE":
             self.report({"ERROR"}, "Generate motion first before locally regenerating a range.")
             return {"CANCELLED"}
-        if not scene.use_preview_range:
-            self.report({"ERROR"}, "Enable Timeline Preview Range (press P in Timeline) first.")
-            return {"CANCELLED"}
 
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
@@ -1160,11 +1178,11 @@ class INBTW_OT_RegenRange(bpy.types.Operator):
             return {"CANCELLED"}
 
         act_start, act_end = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
-        p_start = max(act_start, min(act_end, int(scene.frame_preview_start)))
-        p_end = max(act_start, min(act_end, int(scene.frame_preview_end)))
-        if p_end <= p_start:
-            self.report({"ERROR"}, f"Invalid Preview Range F{p_start}-F{p_end}.")
+        if act_end <= act_start:
+            self.report({"ERROR"}, f"Generated_Motion has invalid frame range F{act_start}-F{act_end}.")
             return {"CANCELLED"}
+        p_start = max(act_start, min(act_end - 1, int(s.regen_start)))
+        p_end = max(p_start + 1, min(act_end, int(s.regen_end)))
 
         overlap_pad = max(4, int(s.chain_overlap))
         pad_pre = min(overlap_pad, p_start - act_start)
@@ -1394,17 +1412,16 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         row.operator("inbetweener.next_variation", text="", icon="FILE_REFRESH")
 
         if bpy.data.objects.get("Generated_Motion") is not None:
-            scene = context.scene
-            rrow = layout.row(align=True)
-            if scene.use_preview_range:
-                p_s, p_e = int(scene.frame_preview_start), int(scene.frame_preview_end)
-                op = rrow.operator("inbetweener.regen_range", text=f"Re-Gen F{p_s}-F{p_e}", icon="PREVIEW_RANGE")
-                op.increment_seed = False
-                op_next = rrow.operator("inbetweener.regen_range", text="", icon="FILE_REFRESH")
-                op_next.increment_seed = True
-            else:
-                rrow.enabled = False
-                rrow.operator("inbetweener.regen_range", text="Set Preview Range (P) to Re-Gen", icon="PREVIEW_RANGE")
+            rbox = layout.box()
+            rbox.label(text="Local Re-Generate", icon="PREVIEW_RANGE")
+            srow = rbox.row(align=True)
+            srow.prop(s, "regen_start")
+            srow.prop(s, "regen_end")
+            rrow = rbox.row(align=True)
+            op = rrow.operator("inbetweener.regen_range", text=f"Re-Gen F{s.regen_start}-F{s.regen_end}", icon="PREVIEW_RANGE")
+            op.increment_seed = False
+            op_next = rrow.operator("inbetweener.regen_range", text="", icon="FILE_REFRESH")
+            op_next.increment_seed = True
 
         layout.label(text=s.last_status, icon="INFO")
 
