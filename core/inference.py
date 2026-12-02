@@ -13,7 +13,8 @@ from core.chaining import (
     resolve_inbetween_frames,
 )
 from core.foot_ik import apply_foot_lock_ik
-from scripts.sample import estimate_transition_frames, load_inbetweener_from_checkpoint
+from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
+from core.sampler import estimate_transition_frames, load_inbetweener_from_checkpoint
 
 MAX_CHAINED_FRAMES = 1200
 
@@ -143,18 +144,16 @@ def export_animation_json(
 
 
 def list_dataset_metadata(data_pt: Path) -> dict:
-    """Returns sorted style names and skeleton joint names from a preprocessed dataset .pt."""
+    """Returns sorted preset names, joint names, and continuous style metadata from a dataset .pt."""
     pkg = torch.load(data_pt, weights_only=False)
+    style_presets = pkg.get("style_presets", {})
     return {
-        "styles": ["None"] + sorted(pkg["style_to_id"].keys()),
+        "styles": ["None"] + sorted(style_presets.keys()),
         "joint_names": pkg["joint_names"],
+        "has_continuous_style": True,
+        "style_axis_names": list(pkg.get("style_axis_names", STYLE_AXIS_NAMES)),
+        "style_presets": style_presets,
     }
-
-
-def _find_hip_indices(joint_names: List[str]) -> Tuple[Optional[int], Optional[int]]:
-    left_hips = [i for i, n in enumerate(joint_names) if "left" in n.lower() and ("hip" in n.lower() or "upleg" in n.lower())]
-    right_hips = [i for i, n in enumerate(joint_names) if "right" in n.lower() and ("hip" in n.lower() or "upleg" in n.lower())]
-    return (left_hips[0] if left_hips else None), (right_hips[0] if right_hips else None)
 
 
 def run_inference_request(req: dict) -> dict:
@@ -177,7 +176,8 @@ def run_inference_request(req: dict) -> dict:
     feat_dim = int(checkpoint["feat_dim"])
     model_max_frames = int(checkpoint.get("max_frames", dataset_pkg.get("window", 120)))
     min_frames = int(checkpoint.get("min_frames", 24))
-    left_hip_idx, right_hip_idx = _find_hip_indices(joint_names)
+    skel = resolve_skeleton_groups(joint_names)
+    left_hip_idx, right_hip_idx = int(skel["left_hip"]), int(skel["right_hip"])
 
     # 1. Parse Start, End, and all In-Between world poses (Y-up meters) and constraint weights.
     start_root, start_rots = pose_dict_to_arrays(req["start_pose"], joint_names)
@@ -204,16 +204,9 @@ def run_inference_request(req: dict) -> dict:
         if root_w > 0.1:
             waypoint_roots.append(torch.from_numpy(inb_root))
 
-    # 2. Resolve locomotion style ID.
+    # 2. Determine total clip length (uncapped up to MAX_CHAINED_FRAMES when chaining is enabled).
     style_name = req.get("style", "None")
-    if style_name.lower() == "none" or style_name not in dataset_pkg["style_to_id"]:
-        style_id = inbetweener.null_style_id
-        resolved_style = None
-    else:
-        style_id = dataset_pkg["style_to_id"][style_name]
-        resolved_style = style_name
-
-    # 3. Determine total clip length (uncapped up to MAX_CHAINED_FRAMES when chaining is enabled).
+    resolved_style = style_name if style_name in dataset_pkg.get("style_stats", {}) else None
     enable_chaining = bool(req.get("enable_chaining", True))
     max_total_frames = MAX_CHAINED_FRAMES if enable_chaining else model_max_frames
     requested_frames = int(req.get("frames", 0))
@@ -234,6 +227,29 @@ def run_inference_request(req: dict) -> dict:
             waypoint_poses=waypoint_roots,
         )
 
+    # 3. Resolve continuous masked motion style conditioning.
+    path_points = [start_root] + [w.numpy() for w in waypoint_roots] + [end_root]
+    path_dist_m = sum(
+        math.hypot(float(b[0] - a[0]), float(b[2] - a[2])) for a, b in zip(path_points[:-1], path_points[1:])
+    )
+    axis_names = checkpoint.get("style_axis_names", dataset_pkg.get("style_axis_names", STYLE_AXIS_NAMES))
+    norm_stats = checkpoint.get("style_norm_stats") or dataset_pkg.get("style_norm_stats")
+    presets = checkpoint.get("style_presets") or dataset_pkg.get("style_presets", {})
+    style_vec, style_mask, style_summary = build_style_tensors_from_controls(
+        axis_names=axis_names,
+        norm_stats=norm_stats,
+        presets=presets,
+        preset_name=style_name,
+        style_controls=req.get("style_controls", None),
+        step_mode=str(req.get("step_mode", "auto")),
+        step_size_val=float(req.get("step_size", 0.0)),
+        target_steps=int(req.get("target_steps", 0)),
+        path_dist_m=path_dist_m,
+        duration_sec=float(num_frames) / fps,
+        device=device,
+    )
+    print(f"[DCC MotionStyle] {style_summary}")
+
     # 4. Resolve arc-length in-between frames and track hard-locked keyframes for Foot-Lock IK.
     resolved_frames = resolve_inbetween_frames(start_root, end_root, parsed_inbetweens, num_frames)
     hard_locked_frames = [0]
@@ -244,11 +260,11 @@ def run_inference_request(req: dict) -> dict:
         if item["all_hard"]:
             hard_locked_frames.append(target_f)
 
-    # 5. Generate single-window (<= 120f) or re-canonicalized sliding-window chained motion (> 120f).
+    # 5. Generate single-window (<= 120f) or lookahead-chained motion (> 120f).
     mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
     std = checkpoint.get("std", dataset_pkg["std"]).to(device)
-    eff_window_size = model_max_frames if num_frames <= model_max_frames else min(100, model_max_frames)
     chain_overlap = int(np.clip(req.get("chain_overlap", 4), 2, 8))
+    chain_lookahead = int(np.clip(req.get("chain_lookahead", 24), 0, 40))
     auto_turn_path = bool(req.get("auto_turn_path", True))
 
     world_root_m, world_rots, pred_contacts, user_weight_mask, num_windows = generate_chained_motion(
@@ -260,7 +276,6 @@ def run_inference_request(req: dict) -> dict:
         end_weight_vec=end_weight_vec,
         resolved_inbetweens=parsed_inbetweens,
         total_frames=num_frames,
-        style_id=style_id,
         mean=mean,
         std=std,
         parents=parents,
@@ -268,13 +283,16 @@ def run_inference_request(req: dict) -> dict:
         foot_indices=foot_indices,
         left_hip_idx=left_hip_idx,
         right_hip_idx=right_hip_idx,
-        window_size=eff_window_size,
+        window_size=model_max_frames,
         overlap=chain_overlap,
+        lookahead=chain_lookahead,
         min_frames=min_frames,
         auto_turn_path=auto_turn_path,
         cfg_scale=float(req.get("cfg", 1.75)),
         steps=int(req.get("steps", 20)),
         seed=int(req.get("seed", 42)),
+        style_vec=style_vec,
+        style_mask=style_mask,
     )
 
     # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.
@@ -287,7 +305,7 @@ def run_inference_request(req: dict) -> dict:
         )
 
     if bool(req.get("foot_ik", True)) and num_frames >= 4:
-        world_rots = apply_foot_lock_ik(
+        world_root_m, world_rots = apply_foot_lock_ik(
             root_pos_m=world_root_m,
             local_rots=world_rots,
             pred_contacts=pred_contacts,
@@ -321,10 +339,10 @@ def run_inference_request(req: dict) -> dict:
         "out_anim_json": str(out_anim_json.resolve()) if out_anim_json is not None else None,
         "frames": num_frames,
         "num_windows": num_windows,
-        "style": style_name,
+        "style": style_summary,
         "num_inbetweens": len(parsed_inbetweens),
     }
-    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_name})")
+    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary})")
     return resp
 
 

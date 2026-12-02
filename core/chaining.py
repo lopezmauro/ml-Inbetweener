@@ -7,7 +7,7 @@ from scipy.spatial.transform import Rotation
 
 from core.bvh_io import forward_kinematics, mat_to_rot6d, rot6d_to_mat
 from core.model import KeyframeInbetweener
-from scripts.sample import sample_inbetween_clip
+from core.sampler import sample_inbetween_clip
 
 
 def _yaw_matrix(yaw_rad: float) -> np.ndarray:
@@ -243,7 +243,6 @@ def generate_chained_motion(
     end_weight_vec: np.ndarray,
     resolved_inbetweens: Sequence[dict],
     total_frames: int,
-    style_id: int,
     mean: torch.Tensor,
     std: torch.Tensor,
     parents: List[int],
@@ -251,15 +250,23 @@ def generate_chained_motion(
     foot_indices: List[int],
     left_hip_idx: Optional[int],
     right_hip_idx: Optional[int],
-    window_size: int = 100,
+    window_size: int = 120,
     overlap: int = 4,
+    lookahead: int = 24,
     min_frames: int = 30,
     auto_turn_path: bool = True,
     cfg_scale: float = 1.75,
     steps: int = 20,
     seed: int = 42,
+    style_vec: Optional[torch.Tensor] = None,
+    style_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows."""
+    """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows.
+
+    Uses lookahead over-generation on non-final windows: each window generates `lookahead` frames
+    past its handoff seam (`keep_end`) and discards the tail, so the overlap frames handed to the
+    next window come from full-speed mid-window cruising rather than endpoint deceleration.
+    """
     device = mean.device
     num_joints = len(parents)
     num_contacts = len(foot_indices)
@@ -274,7 +281,16 @@ def generate_chained_motion(
         if float(item["root_weight"]) > 0.1
     ]
     path_roots, path_yaws = build_global_path_spline(start_root, end_root, waypoints, total_frames, start_yaw)
-    windows = plan_chaining_windows(total_frames, window_size=window_size, overlap=overlap, min_frames=min_frames)
+
+    # Reserve `lookahead` frames inside the model's max window_size when chaining (>1 window).
+    if total_frames <= window_size:
+        eff_lookahead = 0
+        keep_window_size = window_size
+    else:
+        eff_lookahead = max(0, min(int(lookahead), max(0, window_size - min_frames - overlap)))
+        keep_window_size = max(min_frames, window_size - eff_lookahead)
+
+    windows = plan_chaining_windows(total_frames, window_size=keep_window_size, overlap=overlap, min_frames=min_frames)
 
     global_root = np.zeros((total_frames, 3), dtype=np.float32)
     global_rots = np.zeros((total_frames, num_joints, 3, 3), dtype=np.float32)
@@ -285,19 +301,33 @@ def generate_chained_motion(
     for item in resolved_inbetweens:
         global_user_weights[item["target_f"]] = np.maximum(global_user_weights[item["target_f"]], item["weight_vec"])
 
-    print(f"[Chaining] Total={total_frames}f -> {len(windows)} windows (overlap={overlap}f): {windows}")
-    for win_idx, (win_start, win_end) in enumerate(windows):
-        win_len = win_end - win_start + 1
+    print(f"[Chaining] Total={total_frames}f -> {len(windows)} windows (overlap={overlap}f, lookahead={eff_lookahead}f): {windows}")
+    for win_idx, (win_start, keep_end) in enumerate(windows):
+        is_last = win_idx == (len(windows) - 1)
+        if is_last:
+            gen_end = keep_end
+        else:
+            max_gen_end = min(total_frames - 1, win_start + window_size - 1)
+            gen_end = min(total_frames - 1, keep_end + eff_lookahead)
+            # Extend lookahead slightly (within model window_size) if a user in-between sits just past it,
+            # so this window directly anticipates the upcoming keyframe pose & height before handoff.
+            for item in resolved_inbetweens:
+                gf = int(item["target_f"])
+                if gen_end < gf <= max_gen_end:
+                    gen_end = gf
+        gen_len = gen_end - win_start + 1
+        keep_len = keep_end - win_start + 1
+
         ref_root = start_root if win_idx == 0 else global_root[win_start]
         ref_rots = start_rots if win_idx == 0 else global_rots[win_start]
         xz0, _, rot_y = compute_canonical_transform(
             ref_root, ref_rots, parents, offsets_m, left_hip_idx, right_hip_idx
         )
 
-        keyframe_poses = torch.zeros((1, win_len, feat_dim), device=device)
-        weight_mask = torch.zeros((1, win_len, feat_dim), device=device)
+        keyframe_poses = torch.zeros((1, gen_len, feat_dim), device=device)
+        weight_mask = torch.zeros((1, gen_len, feat_dim), device=device)
 
-        # 1. Start frame (window 0) or 4-frame full-body momentum handoff (window k > 0).
+        # 1. Start frame (window 0) or cruising overlap handoff (window k > 0).
         if win_idx == 0:
             c_root, c_rots = apply_canonical_to_pose(start_root, start_rots, xz0, rot_y)
             feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
@@ -315,22 +345,21 @@ def generate_chained_motion(
                 weight_mask[0, offset, :] = 1.0
             min_inb_global = win_start + overlap
 
-        # 2. Place any user in-between keyframes falling inside this window's editable region.
+        # 2. Place any user in-between keyframes falling inside [min_inb_global, gen_end] (incl. lookahead).
         end_has_user_inb = False
         for item in resolved_inbetweens:
             gf = int(item["target_f"])
-            if min_inb_global <= gf <= win_end:
+            if min_inb_global <= gf <= gen_end:
                 lf = gf - win_start
                 c_root, c_rots = apply_canonical_to_pose(item["world_root"], item["world_rots"], xz0, rot_y)
                 feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
                 keyframe_poses[0, lf] = torch.from_numpy(feat).to(device)
                 weight_mask[0, lf] = torch.from_numpy(item["weight_vec"]).to(device)
-                if lf == win_len - 1:
+                if lf == gen_len - 1:
                     end_has_user_inb = True
 
-        # 3. Window End target: user End Pose on final window, or spline root (+ optional soft yaw) midway.
-        is_last = win_idx == (len(windows) - 1)
-        if is_last:
+        # 3. Window End target: real End Pose if gen_end reaches total_frames - 1, else spline lookahead target.
+        if gen_end == total_frames - 1:
             c_root, c_rots = apply_canonical_to_pose(end_root, end_rots, xz0, rot_y)
             feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
             keyframe_poses[0, -1] = torch.from_numpy(feat).to(device)
@@ -338,35 +367,90 @@ def generate_chained_motion(
         elif not end_has_user_inb:
             # Preserve rig pelvis pitch from start_rots while rotating heading yaw onto the curve tangent.
             guide_rots = start_rots.copy()
-            guide_rots[0] = _yaw_matrix(float(path_yaws[win_end] - start_yaw)) @ start_rots[0]
-            c_root, c_rots = apply_canonical_to_pose(path_roots[win_end], guide_rots, xz0, rot_y)
+            guide_rots[0] = _yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
+            c_root, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
             feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
             keyframe_poses[0, -1] = torch.from_numpy(feat).to(device)
             weight_mask[0, -1, 0:3] = 1.0
             if auto_turn_path:
                 weight_mask[0, -1, 3:9] = 0.45
+        else:
+            # gen_end is a discarded lookahead frame that landed on a user in-between: ALWAYS hard-lock
+            # root XYZ (w == 1.0) so this window never loses its destination when the user softened root_weight.
+            # (The next window will still apply the user's exact soft root_weight at this frame.)
+            if float(weight_mask[0, -1, 0].item()) < 0.1:
+                c_root = ((path_roots[gen_end] - xz0) @ rot_y.T).astype(np.float32)
+                keyframe_poses[0, -1, 0:3] = torch.from_numpy(c_root).to(device)
+            weight_mask[0, -1, 0:3] = 1.0
+            if auto_turn_path and float(weight_mask[0, -1, 3].item()) < 0.45:
+                if float(weight_mask[0, -1, 3].item()) < 0.05:
+                    guide_rots = start_rots.copy()
+                    guide_rots[0] = _yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
+                    _, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
+                    keyframe_poses[0, -1, 3:9] = torch.from_numpy(
+                        mat_to_rot6d(torch.from_numpy(c_rots[0])).numpy().astype(np.float32)
+                    ).to(device)
+                weight_mask[0, -1, 3:9] = 0.45
 
-        # 4. Integrate Flow Matching ODE in this window's canonical frame and map back to world space.
+        # 3b. Build canonical XZ path polyline & soft-waypoint-aware pacing weights for early/mid ODE steps.
+        win_path_world = path_roots[win_start : gen_end + 1].copy()
+        if win_idx > 0:
+            # Smoothly blend out any small overlap-start offset over the first 16 frames (no handoff kink).
+            start_off_xz = global_root[win_start, [0, 2]] - path_roots[win_start, [0, 2]]
+            blend_n = min(16, gen_len)
+            ramp = np.linspace(1.0, 0.0, blend_n, dtype=np.float32)
+            win_path_world[:blend_n, 0] += ramp * start_off_xz[0]
+            win_path_world[:blend_n, 2] += ramp * start_off_xz[1]
+        win_path_arc = float(
+            np.linalg.norm(win_path_world[1:, [0, 2]] - win_path_world[:-1, [0, 2]], axis=-1).sum()
+        ) if gen_len >= 2 else 0.0
+        if win_path_arc > 0.25:
+            canon_path_xyz = ((win_path_world - xz0) @ rot_y.T).astype(np.float32)
+            canon_path_xz_t: Optional[torch.Tensor] = torch.from_numpy(canon_path_xyz[:, [0, 2]]).unsqueeze(0).to(device)
+            # Relax along-path pacing gently around softened user waypoints (0.1 < root_w < 1.0).
+            pace_w_np = np.ones(gen_len, dtype=np.float32)
+            lf_grid = np.arange(gen_len, dtype=np.float32)
+            for item in resolved_inbetweens:
+                gf = int(item["target_f"])
+                rw = float(item["root_weight"])
+                if win_start <= gf <= gen_end and 0.1 < rw < 0.999:
+                    lf_u = float(gf - win_start)
+                    pace_w_np *= 1.0 - (1.0 - rw) * np.exp(-0.5 * ((lf_grid - lf_u) / 12.0) ** 2)
+            pace_weights_t: Optional[torch.Tensor] = torch.from_numpy(pace_w_np).view(1, gen_len, 1).to(device)
+        else:
+            canon_path_xz_t = None
+            pace_weights_t = None
+
+        # 4. Integrate Flow Matching ODE in this window's canonical frame and discard lookahead tail.
         pred_norm = sample_inbetween_clip(
             inbetweener=inbetweener,
             target_poses_norm=(keyframe_poses - mean) / std,
             weight_mask=weight_mask,
-            style_id=style_id,
             cfg_scale=cfg_scale,
             steps=steps,
             seed=seed + win_idx,
+            style_vec=style_vec,
+            style_mask=style_mask,
+            path_xz_m=canon_path_xz_t,
+            mean_xz=mean[[0, 2]],
+            std_xz=std[[0, 2]],
+            corridor_radius_m=0.06,
+            path_guide_strength=0.75,
+            pace_deadzone_m=0.15,
+            pace_guide_strength=0.45,
+            pace_weights=pace_weights_t,
         )
-        pred_clip = (pred_norm * std + mean)[0]
+        pred_clip = (pred_norm * std + mean)[0, :keep_len]
         c_root_out = pred_clip[:, :3].cpu().numpy()
         c_rots_out = rot6d_to_mat(pred_clip[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6)).cpu().numpy()
         w_contacts = pred_clip[:, 3 + 6 * num_joints :].clamp(0.0, 1.0).cpu().numpy()
         w_root, w_rots = uncanonicalize_clip(c_root_out, c_rots_out, xz0, rot_y)
 
-        # 5. Stitch into global timeline with cosine + SLERP cross-fade across the overlap handoff.
+        # 5. Stitch kept segment [win_start, keep_end] with cosine + SLERP cross-fade across overlap.
         if win_idx == 0:
-            global_root[win_start : win_end + 1] = w_root
-            global_rots[win_start : win_end + 1] = w_rots
-            global_contacts[win_start : win_end + 1] = w_contacts
+            global_root[win_start : keep_end + 1] = w_root
+            global_rots[win_start : keep_end + 1] = w_rots
+            global_contacts[win_start : keep_end + 1] = w_contacts
         else:
             for offset in range(overlap):
                 gf = win_start + offset
@@ -377,8 +461,8 @@ def generate_chained_motion(
                     global_rots[gf, joint_idx] = _slerp_rotation_matrix(
                         global_rots[gf, joint_idx], w_rots[offset, joint_idx], alpha
                     )
-            global_root[win_start + overlap : win_end + 1] = w_root[overlap:]
-            global_rots[win_start + overlap : win_end + 1] = w_rots[overlap:]
-            global_contacts[win_start + overlap : win_end + 1] = w_contacts[overlap:]
+            global_root[win_start + overlap : keep_end + 1] = w_root[overlap:]
+            global_rots[win_start + overlap : keep_end + 1] = w_rots[overlap:]
+            global_contacts[win_start + overlap : keep_end + 1] = w_contacts[overlap:]
 
     return global_root, global_rots, global_contacts, global_user_weights, len(windows)
