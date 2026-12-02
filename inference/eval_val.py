@@ -8,7 +8,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.motion_style import aggregate_per_frame_style_features, normalize_style_features
-from core.sampler import (
+from inference.sampler import (
     export_tensor_to_bvh,
     load_inbetweener_from_checkpoint,
     sample_inbetween_clip,

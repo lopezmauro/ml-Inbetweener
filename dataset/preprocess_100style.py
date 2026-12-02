@@ -34,7 +34,7 @@ from core.motion_style import (
     normalize_style_features,
     resolve_skeleton_groups,
 )
-from core.retarget_lafan import (
+from dataset.retarget_lafan import (
     is_lafan_locomotion_file,
     is_lafan_skeleton,
     retarget_lafan_to_100style,

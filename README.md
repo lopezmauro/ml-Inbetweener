@@ -1,13 +1,14 @@
 # ml-Inbetweener
 
-3D character motion in-betweening using a **Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`, `flat_temporal_v2`) trained on 100STYLE BVH data, with native continuous per-bone constraint weights, signed relative temporal attention, smooth boundary easing, anatomical-pole 2-bone leg IK foot locking, and an interactive Blender N-panel UI.
+3D character motion in-betweening using a **Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`, `flat_temporal_v3_fourier`) trained on **100STYLE** (and optional **LAFAN1** retargeted) BVH data, with a continuous 11D Motion Feel style space, native continuous body-group constraint weights, lookahead multi-window chaining, 3-pass Foot-Lock IK, and an interactive Blender N-panel UI.
 
 ## Key Features
-- **Full-Body Temporal Transformer (`[B, N, D]`, `16.48M` params)**: Fuses all 23 joints per frame for coherent whole-body locomotion rhythm, with signed **relative temporal distance bias** (`Δt ∈ [-16, +16]`) and AdaLN-Zero style + progress conditioning.
-- **Native Continuous Per-Bone Weights (`w ∈ [0, 1]`)**: Supports `0` (free), `0 < w < 1` (soft guide trained with calibrated guide noise), and `1.0` (exact hard lock) independently per bone and root position across interior keyframes and optional **End Pose Weights** (25% of training clips use soft/free-leg or partial End Poses).
-- **Modular Losses & Curriculum Augmentation**: Individual weighted loss functions (`core/losses.py`) covering normalized reconstruction, FK position, `t`-scaled velocity/acceleration/rotation-velocity, planted foot skating, and undiluted boundary-snap seam losses, paired with keyframe-gated upper-body pose augmentation (`core/synthetic_data.py`).
-- **Clean Post-Processing**: Raised-cosine **Smooth Boundary Easing** (inertialization) at hard-locked seams plus **velocity-gated 2-bone Foot-Lock IK** with an anatomical knee hinge pole and pull/reach safety clamps.
-- **Interactive Blender UI**: Assign Start, End (with optional body-group weights), and any number of In-Between armatures with per-group or per-bone weight sliders, waypoint-aware Auto Duration + **Timing Scale**, Smooth Boundary Easing, and Foot-Lock IK.
+- **Full-Body Temporal Transformer (`[B, N, D]`, `16.67M` params)**: Fuses all 23 joints per frame with signed **relative temporal distance bias** (`Δt ∈ [-16, +16]`) and AdaLN-Zero **Fourier-encoded continuous style** + progress conditioning.
+- **Continuous 11D Motion Feel Style Space (`core/motion_style.py`)**: Extracts speed-residualized kinematic style axes (pelvis height, spine pitch/lean/sway, head pitch, stride width/size, arm swing/spread, bounce, asymmetry) that can be freely mixed, partially pinned, or left on **Auto** via Classifier-Free Guidance.
+- **Native Continuous Body-Group Weights (`w ∈ [0, 1]`)**: Supports `0` (free), `0 < w < 1` (soft guide trained with calibrated noise), and `1.0` (exact hard lock) across root and body groups on both interior In-Betweens and optional **End Pose Weights**.
+- **Anti-Skating Losses & High-`t` Refinement (`training/losses.py`, `training/synthetic_data.py`)**: Combines normalized reconstruction, leg-weighted FK, `t`-scaled velocity/acceleration/rotation-velocity, Charbonnier+L2 planted-foot skating, floor-height, dedicated contact, and boundary-snap losses, plus high-`t` refinement sampling.
+- **Lookahead Chaining & Clean Post-Processing (`inference/`)**: Multi-window lookahead chaining with early-ODE cross-track XZ corridor and along-path pacing guidance, raised-cosine **Smooth Boundary Easing**, and **3-pass 2-bone Foot-Lock IK** (planted + toe-off locking with smooth pelvis-Y lowering).
+- **Interactive Blender UI (`blender/blender_inbetweener_ui.py`)**: Assign Start, End (with optional body-group weights), and any number of In-Between armatures, pick a style preset or tweak individual Motion Feel sliders / Auto All, and generate directly into the viewport.
 
 ## Architecture & Training Pipeline
 
@@ -32,11 +33,11 @@ pip install torch --index-url https://download.pytorch.org/whl/cu124
 pip install numpy scipy tqdm
 ```
 
-## Dataset (100STYLE)
+## Datasets (100STYLE + Optional LAFAN1)
 Download the **100STYLE** locomotion dataset (BVH files + `Frame_Cuts.csv`) from the official project page:
 - **Official 100STYLE Page & Downloads**: https://www.ianxmason.com/100style/ *(Mason, Starke, & Komura, ACM I3D / PACMCGIT 2022)*
 
-Extract the archive into a `100STYLE/` directory at the repository root so it contains the per-style BVH folders (e.g., `100STYLE/Neutral/Neutral_FW.bvh`) alongside `100STYLE/Frame_Cuts.csv`.
+Extract the archive into a `100STYLE/` directory at the repository root so it contains the per-style BVH folders (e.g., `100STYLE/Neutral/Neutral_FW.bvh`) alongside `100STYLE/Frame_Cuts.csv`. Optionally place **LAFAN1** BVH files under `lafan1/` and pass `--lafan_dir lafan1` during preprocessing to automatically retarget locomotion clips onto the 100STYLE skeleton.
 
 Movement codes in 100STYLE: `FW` (Forward Walk), `FR` (Forward Run), `BW` (Backward Walk), `BR` (Backward Run), `SW` (Sidestep Walk), `SR` (Sidestep Run), `ID` (Idle), `TR1` (Transitions / Turns / Start-Stop).
 
@@ -44,22 +45,31 @@ Movement codes in 100STYLE: `FW` (Forward Walk), `FR` (Forward Run), `BW` (Backw
 
 ```text
 ml-Inbetweener/
-├── core/                         # Core DCC-agnostic library modules
-│   ├── bvh_io.py                 # BVH I/O, 6D rotations, differentiable FK
-│   ├── chaining.py               # Sliding-window chaining, PCHIP path spline & overlap stitching
-│   ├── foot_ik.py                # Velocity-gated analytic 2-bone leg IK with anatomical knee pole
-│   ├── inference.py              # DCC-agnostic inference engine (single-window, chaining, easing, BVH/JSON export)
-│   ├── losses.py                 # Modular weighted reconstruction, kinematic, foot & seam losses
-│   ├── model.py                  # KeyframeInbetweener, StyledTemporalBlock, TemporalSelfAttention
-│   └── synthetic_data.py         # Body groups, continuous mask/weight sampling, pose augmentation
-├── scripts/                      # Runnable ML pipeline entrypoints
-│   ├── preprocess_100style.py    # Trim, downsample (30 fps), canonicalize, compute style stride stats
-│   ├── train.py                  # Flow Matching training, validation & checkpointing loop
-│   ├── sample.py                 # Shared ODE sampler & CLI inference (eval / custom 2-pose & 3-pose)
-│   └── infer_dcc.py              # Thin DCC CLI wrapper (--request / --list_styles) for Blender, Maya, etc.
-├── blender/                      # Blender scripts & UI addon
-│   ├── blender_inbetweener_ui.py # Interactive 3D Viewport N-panel UI (Start, End, N In-Betweens + weights)
-│   └── blender_load_result.py    # Quick loader for CLI outputs/meta.json
+├── core/                         # Shared foundation imported across all stages
+│   ├── bvh_io.py                 # BVH I/O, 6D rotations, FK, canonicalization, foot contacts, yaw/SLERP
+│   ├── motion_style.py           # 11D continuous style feature extraction, normalization & presets
+│   └── model.py                  # KeyframeInbetweener, Fourier style encoder, temporal attention
+│
+├── dataset/                      # Offline dataset creation & diagnostics
+│   ├── retarget_lafan.py         # LAFAN1 -> 100STYLE skeleton retargeting
+│   ├── preprocess_100style.py    # Trim, downsample (30 fps), canonicalize, compute style stats (CLI)
+│   └── audit_style_space.py      # Continuous style-space distribution & preset diagnostics (CLI)
+│
+├── training/                     # Model training & objectives
+│   ├── synthetic_data.py         # Body groups, continuous mask/weight sampling, pose augmentation
+│   ├── losses.py                 # Reconstruction, FK, foot-skating, floor-height, contact & snap losses
+│   └── train.py                  # Flow Matching training, validation & checkpointing loop (CLI)
+│
+├── inference/                    # Generation, post-processing & DCC integration
+│   ├── sampler.py                # Heun ODE sampler, CFG, XZ corridor/pacing guidance, auto-duration
+│   ├── chaining.py               # Multi-window lookahead chaining, PCHIP trajectory & overlap stitching
+│   ├── foot_ik.py                # 3-pass analytic 2-bone Foot-Lock IK + pelvis lowering
+│   ├── pipeline.py               # DCC-agnostic inference engine & CLI (--request / --list_styles)
+│   └── eval_val.py               # Quick validation-clip reconstruction CLI
+│
+├── blender/                      # Blender UI addon
+│   └── blender_inbetweener_ui.py # Interactive 3D Viewport N-panel UI (Start, End, N In-Betweens, Motion Feel)
+│
 ├── docs/                         # Architecture and training pipeline diagrams
 ├── data/                         # Preprocessed .pt datasets
 ├── checkpoints/                  # Saved model checkpoints
@@ -68,26 +78,24 @@ ml-Inbetweener/
 
 ## Quickstart
 
+All CLI entrypoints work either directly (`python <folder>/<file>.py`) or as modules (`python -m <folder>.<file>`).
+
 ```powershell
 # 1. Preprocess dataset
-# Fast single-style Neutral test:
-python scripts/preprocess_100style.py --data_dir 100STYLE --out_pt data/neutral_poc.pt --styles Neutral --movements FW SW TR1 --stride 10
+# Forward-style locomotion subset (default 33 styles):
+python -m dataset.preprocess_100style --data_dir 100STYLE --out_pt data/forward_style_v2.pt --stride 10
 
-# Multistyle subset (default 11 styles):
-python scripts/preprocess_100style.py --data_dir 100STYLE --out_pt data/multistyle_poc.pt --stride 10
+# Full 100STYLE + optional LAFAN1 retargeting:
+python -m dataset.preprocess_100style --data_dir 100STYLE --lafan_dir lafan1 --out_pt data/full_100style_lafan.pt --styles ALL --window 120 --stride 30
 
-# Full 100STYLE (all 100 styles, all 8 movements: FW, FR, BW, BR, SW, SR, ID, TR1):
-python scripts/preprocess_100style.py --data_dir 100STYLE --out_pt data/full_100style.pt --styles ALL --window 120 --stride 30
+# Audit style space & presets in a built dataset:
+python -m dataset.audit_style_space --data_pt data/forward_style_v2.pt
 
-# 2. Train on GPU (~16.48M params; auto-streams datasets > 1 GB from CPU RAM)
-# Multistyle subset:
-python scripts/train.py --data_pt data/multistyle_poc.pt --out_dir checkpoints/multistyle_poc --epochs 300 --batch_size 128 --val_every 10
+# 2. Train on GPU (16.67M params; auto-streams datasets > 1 GB from CPU RAM)
+python -m training.train --data_pt data/forward_style_v2.pt --out_dir checkpoints/forward_style_v2 --epochs 150 --batch_size 128 --val_every 5
 
-# Full 100STYLE (~1.5h on RTX 3080 Ti at --stride 30):
-python scripts/train.py --data_pt data/full_100style.pt --out_dir checkpoints/full_100style --epochs 150 --batch_size 128 --val_every 5
-
-# 3. Sample from CLI
-python scripts/sample.py --data_pt data/full_100style.pt --ckpt checkpoints/full_100style/best.pt --mode custom --style Angry --distance_m 3.0
+# 3. Quick validation-clip eval from CLI
+python -m inference.eval_val --data_pt data/forward_style_v2.pt --ckpt checkpoints/forward_style_v2/best.pt --val_index 0
 
 # 4. Interactive Blender UI
 # Open blender/blender_inbetweener_ui.py in Blender's Scripting tab and click Run Script (or install as Add-on).

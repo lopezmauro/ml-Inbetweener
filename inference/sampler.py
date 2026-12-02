@@ -4,8 +4,8 @@ from typing import Optional, Sequence
 import torch
 
 from core.bvh_io import rot6d_to_mat, write_bvh
-from core.foot_ik import apply_foot_lock_ik
 from core.model import KeyframeInbetweener
+from inference.foot_ik import apply_foot_lock_ik
 
 
 def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:

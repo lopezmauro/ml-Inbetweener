@@ -13,7 +13,7 @@ from core.bvh_io import (
     yaw_matrix,
 )
 from core.model import KeyframeInbetweener
-from core.sampler import sample_inbetween_clip
+from inference.sampler import sample_inbetween_clip
 
 
 def apply_canonical_to_pose(

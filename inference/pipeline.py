@@ -1,20 +1,26 @@
+import argparse
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 from core.bvh_io import slerp_rotation_matrix, write_bvh
-from core.chaining import (
+from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
+from inference.chaining import (
     build_pose_weight_vector,
     generate_chained_motion,
     resolve_inbetween_frames,
 )
-from core.foot_ik import apply_foot_lock_ik
-from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
-from core.sampler import estimate_transition_frames, load_inbetweener_from_checkpoint
+from inference.foot_ik import apply_foot_lock_ik
+from inference.sampler import estimate_transition_frames, load_inbetweener_from_checkpoint
 
 MAX_CHAINED_FRAMES = 1200
 
@@ -322,3 +328,23 @@ def run_inference_from_json(request_path: Path) -> dict:
         response_path.parent.mkdir(parents=True, exist_ok=True)
         response_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
     return resp
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="DCC-agnostic inference CLI for Blender, Maya, etc.")
+    parser.add_argument("--request", type=Path, default=None, help="JSON request exported by a DCC UI")
+    parser.add_argument("--list_styles", action="store_true", help="Print JSON list of styles & joints in --data_pt")
+    parser.add_argument("--data_pt", type=Path, default=None, help="Preprocessed dataset .pt for --list_styles")
+    args = parser.parse_args()
+
+    if args.list_styles:
+        assert args.data_pt is not None, "--data_pt required with --list_styles"
+        print(json.dumps(list_dataset_metadata(args.data_pt)))
+        return
+
+    assert args.request is not None, "Provide --request <path.json>"
+    run_inference_from_json(args.request)
+
+
+if __name__ == "__main__":
+    main()

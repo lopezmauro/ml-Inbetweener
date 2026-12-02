@@ -301,7 +301,7 @@ class INBTW_OT_RefreshStyles(bpy.types.Operator):
         global _STYLE_ITEMS, _STYLE_PRESETS
         s = context.scene.inbetweener_settings
         proj = Path(s.project_dir)
-        script = proj / "scripts" / "infer_dcc.py"
+        script = proj / "inference" / "pipeline.py"
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         if not script.exists() or not data_pt.exists():
             self.report({"ERROR"}, f"Missing script or dataset:\n{script}\n{data_pt}")
@@ -397,7 +397,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         proj = Path(s.project_dir)
-        script = proj / "scripts" / "infer_dcc.py"
+        script = proj / "inference" / "pipeline.py"
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
         out_dir = proj / "outputs"

@@ -10,7 +10,6 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.losses import compute_losses
 from core.model import KeyframeInbetweener
 from core.motion_style import (
     STYLE_AXIS_NAMES,
@@ -19,7 +18,8 @@ from core.motion_style import (
     normalize_style_features,
     sample_per_frame_style_mask,
 )
-from core.synthetic_data import (
+from training.losses import compute_losses
+from training.synthetic_data import (
     augment_clips_with_smooth_pose_edits,
     build_body_group_masks,
     build_flow_matching_inputs,
