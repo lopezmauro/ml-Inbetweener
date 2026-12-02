@@ -3,48 +3,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 from scipy.interpolate import PchipInterpolator
-from scipy.spatial.transform import Rotation
 
-from core.bvh_io import forward_kinematics, mat_to_rot6d, rot6d_to_mat
+from core.bvh_io import (
+    compute_canonical_transform,
+    forward_kinematics,
+    mat_to_rot6d,
+    rot6d_to_mat,
+    slerp_rotation_matrix,
+    yaw_matrix,
+)
 from core.model import KeyframeInbetweener
 from core.sampler import sample_inbetween_clip
-
-
-def _yaw_matrix(yaw_rad: float) -> np.ndarray:
-    """Right-handed Y-up rotation matrix turning +Z toward +X by yaw_rad."""
-    cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
-    return np.array([[cos_y, 0.0, sin_y], [0.0, 1.0, 0.0], [-sin_y, 0.0, cos_y]], dtype=np.float32)
-
-
-def compute_canonical_transform(
-    root_pos_m: np.ndarray,      # (3,)
-    local_rots: np.ndarray,      # (J, 3, 3)
-    parents: List[int],
-    offsets_m: torch.Tensor,
-    left_hip_idx: Optional[int],
-    right_hip_idx: Optional[int],
-) -> Tuple[np.ndarray, float, np.ndarray]:
-    """Computes (xz0, yaw_rad, rot_y) moving reference root XZ to (0, 0) and facing yaw to +Z."""
-    with torch.no_grad():
-        world_pos_m, _ = forward_kinematics(
-            torch.from_numpy(root_pos_m[None]),
-            torch.from_numpy(local_rots[None]),
-            parents,
-            offsets_m,
-        )
-    world_pos = world_pos_m[0].numpy()
-    if left_hip_idx is not None and right_hip_idx is not None:
-        hip_across = world_pos[left_hip_idx] - world_pos[right_hip_idx]
-        forward = np.cross(hip_across, np.array([0.0, 1.0, 0.0], dtype=np.float32))
-    else:
-        forward = local_rots[0] @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
-
-    forward[1] = 0.0
-    norm = float(np.linalg.norm(forward))
-    yaw_rad = float(np.arctan2(forward[0], forward[2])) if norm > 1e-5 else 0.0
-    rot_y = _yaw_matrix(-yaw_rad)
-    xz0 = np.array([root_pos_m[0], 0.0, root_pos_m[2]], dtype=np.float32)
-    return xz0, yaw_rad, rot_y
 
 
 def apply_canonical_to_pose(
@@ -228,12 +197,6 @@ def build_global_path_spline(
     return path_roots.astype(np.float32), yaws
 
 
-def _slerp_rotation_matrix(rot_a: np.ndarray, rot_b: np.ndarray, alpha: float) -> np.ndarray:
-    """Shortest-arc SLERP between two 3x3 rotation matrices."""
-    rel_vec = Rotation.from_matrix(rot_a.T @ rot_b).as_rotvec()
-    return (rot_a @ Rotation.from_rotvec(alpha * rel_vec).as_matrix()).astype(np.float32)
-
-
 def generate_chained_motion(
     inbetweener: KeyframeInbetweener,
     start_root: np.ndarray,
@@ -367,7 +330,7 @@ def generate_chained_motion(
         elif not end_has_user_inb:
             # Preserve rig pelvis pitch from start_rots while rotating heading yaw onto the curve tangent.
             guide_rots = start_rots.copy()
-            guide_rots[0] = _yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
+            guide_rots[0] = yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
             c_root, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
             feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
             keyframe_poses[0, -1] = torch.from_numpy(feat).to(device)
@@ -385,7 +348,7 @@ def generate_chained_motion(
             if auto_turn_path and float(weight_mask[0, -1, 3].item()) < 0.45:
                 if float(weight_mask[0, -1, 3].item()) < 0.05:
                     guide_rots = start_rots.copy()
-                    guide_rots[0] = _yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
+                    guide_rots[0] = yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
                     _, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
                     keyframe_poses[0, -1, 3:9] = torch.from_numpy(
                         mat_to_rot6d(torch.from_numpy(c_rots[0])).numpy().astype(np.float32)
@@ -458,7 +421,7 @@ def generate_chained_motion(
                 global_root[gf] = (1.0 - alpha) * global_root[gf] + alpha * w_root[offset]
                 global_contacts[gf] = (1.0 - alpha) * global_contacts[gf] + alpha * w_contacts[offset]
                 for joint_idx in range(num_joints):
-                    global_rots[gf, joint_idx] = _slerp_rotation_matrix(
+                    global_rots[gf, joint_idx] = slerp_rotation_matrix(
                         global_rots[gf, joint_idx], w_rots[offset, joint_idx], alpha
                     )
             global_root[win_start + overlap : keep_end + 1] = w_root[overlap:]

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
+import math
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -188,3 +189,82 @@ def forward_kinematics(
             world_rot.append(torch.matmul(world_rot[parent_idx], local_rot[..., joint_idx, :, :]))
 
     return torch.stack(world_pos, dim=-2), torch.stack(world_rot, dim=-3)
+
+
+# --- Shared Canonicalization, Rotation & Foot Contact Helpers ---
+
+def yaw_matrix(yaw_rad: float) -> np.ndarray:
+    """Right-handed Y-up rotation matrix turning +Z toward +X by yaw_rad."""
+    cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+    return np.array([[cos_y, 0.0, sin_y], [0.0, 1.0, 0.0], [-sin_y, 0.0, cos_y]], dtype=np.float32)
+
+
+def slerp_rotation_matrix(rot_a: np.ndarray, rot_b: np.ndarray, alpha: float) -> np.ndarray:
+    """Shortest-arc SLERP between two 3x3 rotation matrices."""
+    rel_vec = Rotation.from_matrix(rot_a.T @ rot_b).as_rotvec()
+    return (rot_a @ Rotation.from_rotvec(alpha * rel_vec).as_matrix()).astype(np.float32)
+
+
+def _facing_yaw_from_frame(
+    world_pos_frame: np.ndarray,   # (J, 3)
+    root_rot: np.ndarray,          # (3, 3)
+    left_hip_idx: Optional[int],
+    right_hip_idx: Optional[int],
+) -> float:
+    if left_hip_idx is not None and right_hip_idx is not None:
+        forward = np.cross(world_pos_frame[left_hip_idx] - world_pos_frame[right_hip_idx], np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    else:
+        forward = root_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    forward[1] = 0.0
+    return float(np.arctan2(forward[0], forward[2])) if float(np.linalg.norm(forward)) > 1e-5 else 0.0
+
+
+def compute_canonical_transform(
+    root_pos_m: np.ndarray,        # (3,)
+    local_rots: np.ndarray,        # (J, 3, 3)
+    parents: List[int],
+    offsets_m: torch.Tensor,
+    left_hip_idx: Optional[int],
+    right_hip_idx: Optional[int],
+) -> Tuple[np.ndarray, float, np.ndarray]:
+    """Computes (xz0, yaw_rad, rot_y) moving reference root XZ to (0, 0) and facing yaw to +Z."""
+    with torch.no_grad():
+        world_pos_m, _ = forward_kinematics(
+            torch.from_numpy(root_pos_m[None]), torch.from_numpy(local_rots[None]), parents, offsets_m
+        )
+    yaw_rad = _facing_yaw_from_frame(world_pos_m[0].numpy(), local_rots[0], left_hip_idx, right_hip_idx)
+    xz0 = np.array([root_pos_m[0], 0.0, root_pos_m[2]], dtype=np.float32)
+    return xz0, yaw_rad, yaw_matrix(-yaw_rad)
+
+
+def canonicalize_clip(
+    root_pos_m: np.ndarray,        # (N, 3) meters, Y-up
+    local_rots: np.ndarray,        # (N, J, 3, 3)
+    world_pos_m: np.ndarray,       # (N, J, 3) meters
+    left_hip_idx: Optional[int],
+    right_hip_idx: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Moves frame-0 root XZ to (0, 0) and rotates yaw so frame-0 faces +Z."""
+    yaw_rad = _facing_yaw_from_frame(world_pos_m[0], local_rots[0, 0], left_hip_idx, right_hip_idx)
+    rot_y = yaw_matrix(-yaw_rad)
+    xz0 = np.array([root_pos_m[0, 0], 0.0, root_pos_m[0, 2]], dtype=np.float32)
+    canon_root = (root_pos_m - xz0) @ rot_y.T
+    canon_rots = local_rots.copy()
+    canon_rots[:, 0] = np.einsum("ij,njk->nik", rot_y, local_rots[:, 0])
+    return canon_root.astype(np.float32), canon_rots.astype(np.float32)
+
+
+def compute_foot_contacts(
+    world_pos_m: np.ndarray,       # (N, J, 3)
+    foot_indices: List[int],
+    fps: float = 30.0,
+    vel_thresh: float = 0.15,
+    height_margin: float = 0.06,
+) -> np.ndarray:
+    """Returns binary foot contact flags (N, len(foot_indices))."""
+    foot_pos = world_pos_m[:, foot_indices, :]
+    floor_y = np.percentile(foot_pos[:, :, 1], 2.0, axis=0, keepdims=True)
+    horiz_speed = np.zeros_like(foot_pos[:, :, 0])
+    horiz_speed[1:] = np.linalg.norm(foot_pos[1:, :, [0, 2]] - foot_pos[:-1, :, [0, 2]], axis=-1) * fps
+    horiz_speed[0] = horiz_speed[1]
+    return ((horiz_speed < vel_thresh) & ((foot_pos[:, :, 1] - floor_y) < height_margin)).astype(np.float32)

@@ -221,63 +221,41 @@ def _sample_interior_keyframe_weights(
     group_masks: torch.Tensor,
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Samples interior keyframe slot weights (35% none, 20% full, 30% partial, 15% root-only)."""
+    """Samples interior keyframe slot weights (35% none, 25% full, 25% partial body-group, 15% root-only)."""
     mode_roll = torch.rand(batch_size, device=device)
-    is_full_mid = (mode_roll >= 0.35) & (mode_roll < 0.55)
-    is_partial_mid = (mode_roll >= 0.55) & (mode_roll < 0.85)
-    is_root_mid = mode_roll >= 0.85
+    is_full = (mode_roll >= 0.35) & (mode_roll < 0.60)
+    is_partial = (mode_roll >= 0.60) & (mode_roll < 0.85)
+    is_root = mode_roll >= 0.85
 
     num_kfs = torch.zeros(batch_size, dtype=torch.long, device=device)
-    num_kfs = torch.where(is_full_mid | is_partial_mid, torch.randint(1, 4, (batch_size,), device=device), num_kfs)
-    num_kfs = torch.where(is_root_mid, torch.randint(2, 5, (batch_size,), device=device), num_kfs)
+    num_kfs = torch.where(is_full | is_partial, torch.randint(1, 4, (batch_size,), device=device), num_kfs)
+    num_kfs = torch.where(is_root, torch.randint(2, 5, (batch_size,), device=device), num_kfs)
     slot_active = torch.arange(max_slots, device=device).unsqueeze(0) < num_kfs.unsqueeze(1)
 
-    # Mode 1: Full-body interior keyframes (55% hard lock, 45% uniform soft weight).
-    full_hard = torch.rand((batch_size, max_slots), device=device) < 0.55
-    full_w = torch.where(
-        full_hard,
-        torch.ones((batch_size, max_slots), device=device),
-        torch.empty((batch_size, max_slots), device=device).uniform_(0.25, 0.92),
-    )
-    full_rot_w = full_w.unsqueeze(-1).expand(batch_size, max_slots, num_joints)
+    # Full-body & root-only weights (mix of hard lock 1.0 and soft uniform [0.25, 0.92]).
+    full_w = _sample_continuous_weights((batch_size, max_slots), device, free_prob=0.0, hard_prob=0.55)
+    root_only_w = _sample_continuous_weights((batch_size, max_slots), device, free_prob=0.0, hard_prob=0.60)
 
-    # Mode 2: Partial-body interior keyframes (75% per UI body group, 25% per individual bone).
-    per_bone_w = _sample_continuous_weights((batch_size, max_slots, num_joints), device, free_prob=0.40, hard_prob=0.30)
+    # Partial body-group weights matching the 6 Blender UI sliders + root slider.
     per_group_w = _sample_continuous_weights((batch_size, max_slots, 6), device, free_prob=0.35, hard_prob=0.30)
-    group_bone_w = (per_group_w.unsqueeze(-1) * group_masks.float()[None, None, :, :]).max(dim=2).values
-    part_rot_w = torch.where(torch.rand((batch_size, max_slots, 1), device=device) < 0.25, per_bone_w, group_bone_w)
+    part_rot_w = (per_group_w.unsqueeze(-1) * group_masks.float()[None, None, :, :]).max(dim=2).values
     part_root_w = _sample_continuous_weights((batch_size, max_slots), device, free_prob=0.30, hard_prob=0.35)
-
-    # Guarantee at least one active body group or root handle on every partial keyframe.
     empty_kf = (part_rot_w.amax(dim=-1) < 0.05) & (part_root_w < 0.05)
     fallback_group = group_masks[torch.randint(0, 6, (batch_size, max_slots), device=device)]
     part_rot_w = torch.where(empty_kf.unsqueeze(-1) & fallback_group, torch.ones_like(part_rot_w), part_rot_w)
-    part_contact_w = ((part_root_w >= 0.999) & (part_rot_w.amin(dim=-1) >= 0.999)).float()
-
-    # Mode 3: Sparse root-XYZ trajectory handles.
-    root_hard = torch.rand((batch_size, max_slots), device=device) < 0.60
-    root_only_w = torch.where(
-        root_hard,
-        torch.ones((batch_size, max_slots), device=device),
-        torch.empty((batch_size, max_slots), device=device).uniform_(0.30, 0.90),
-    )
 
     rot_w = torch.zeros((batch_size, max_slots, num_joints), device=device)
-    rot_w = torch.where(is_full_mid[:, None, None], full_rot_w, rot_w)
-    rot_w = torch.where(is_partial_mid[:, None, None], part_rot_w, rot_w)
+    rot_w = torch.where(is_full[:, None, None], full_w.unsqueeze(-1).expand(-1, -1, num_joints), rot_w)
+    rot_w = torch.where(is_partial[:, None, None], part_rot_w, rot_w)
 
     root_w = torch.zeros((batch_size, max_slots), device=device)
-    root_w = torch.where(is_full_mid[:, None], full_w, root_w)
-    root_w = torch.where(is_partial_mid[:, None], part_root_w, root_w)
-    root_w = torch.where(is_root_mid[:, None], root_only_w, root_w)
+    root_w = torch.where(is_full[:, None], full_w, root_w)
+    root_w = torch.where(is_partial[:, None], part_root_w, root_w)
+    root_w = torch.where(is_root[:, None], root_only_w, root_w)
 
-    contact_w = torch.zeros((batch_size, max_slots), device=device)
-    contact_w = torch.where(is_full_mid[:, None], full_hard.float(), contact_w)
-    contact_w = torch.where(is_partial_mid[:, None], part_contact_w, contact_w)
-
+    contact_w = ((root_w >= 0.999) & (rot_w.amin(dim=-1) >= 0.999)).float()
     cand_weights = _pack_channel_weights(root_w, rot_w, contact_w, feat_dim) * slot_active.unsqueeze(-1).float()
-    has_pose_mid = is_full_mid | is_partial_mid
-    return cand_weights, has_pose_mid
+    return cand_weights, (is_full | is_partial)
 
 
 def sample_training_masks_and_weights(

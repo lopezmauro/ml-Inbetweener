@@ -24,6 +24,7 @@ training crops [0 : clip_length] aggregate exact sub-clip statistics on GPU.
 
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
+from scipy.spatial.transform import Rotation
 import torch
 import torch.nn.functional as F
 
@@ -175,50 +176,37 @@ def resolve_skeleton_groups(joint_names: Sequence[str]) -> Dict[str, object]:
     }
 
 
-def compute_rest_leg_length(parents: Sequence[int], offsets_m: np.ndarray, joint_names: Sequence[str]) -> float:
+def compute_rest_leg_length(
+    parents: Sequence[int],
+    offsets_m: np.ndarray,
+    joint_names: Sequence[str],
+    include_toe: bool = True,
+) -> float:
     """Computes approximate standing pelvis-to-floor leg length (m) from skeleton rest offsets."""
-    groups = resolve_skeleton_groups(joint_names)
-    ankle_idx = int(groups["left_ankle"])
+    ankle_idx = int(resolve_skeleton_groups(joint_names)["left_ankle"])
     leg_len = 0.0
     cur = ankle_idx
     while cur > 0 and parents[cur] >= 0:
         leg_len += float(np.linalg.norm(offsets_m[cur]))
         cur = int(parents[cur])
-    # Include ankle-to-toe vertical drop if a toe child exists below ankle.
-    for j, p in enumerate(parents):
-        if int(p) == ankle_idx and "toe" in joint_names[j].lower():
-            leg_len += abs(float(offsets_m[j, 1]))
-            break
-    return max(leg_len, 0.5)
+    if include_toe:
+        for j, p in enumerate(parents):
+            if int(p) == ankle_idx and "toe" in joint_names[j].lower():
+                leg_len += abs(float(offsets_m[j, 1]))
+                break
+    return max(leg_len, 0.4)
 
 
 def _rotation_angular_vectors(local_rots: np.ndarray, fps: float) -> Tuple[np.ndarray, np.ndarray]:
-    """Computes per-frame 3D angular velocity (rad/s) and angular acceleration (rad/s^2) on SO(3).
-
-    local_rots: (F, J, 3, 3) -> returns (omega_vec, alpha_vec) each (F, J, 3).
-    """
+    """Computes per-frame 3D angular velocity (rad/s) and angular acceleration (rad/s^2) on SO(3)."""
     num_frames, num_joints = local_rots.shape[0], local_rots.shape[1]
     omega = np.zeros((num_frames, num_joints, 3), dtype=np.float32)
     if num_frames >= 2:
-        r_rel = np.einsum("fjki,fjkq->fjiq", local_rots[:-1], local_rots[1:])  # R_{t-1}^T @ R_t
-        trace = np.clip(r_rel[..., 0, 0] + r_rel[..., 1, 1] + r_rel[..., 2, 2], -1.0, 3.0)
-        cos_theta = np.clip(0.5 * (trace - 1.0), -1.0, 1.0)
-        theta = np.arccos(cos_theta)  # (F-1, J)
-
-        skew_vec = np.stack(
-            [
-                r_rel[..., 2, 1] - r_rel[..., 1, 2],
-                r_rel[..., 0, 2] - r_rel[..., 2, 0],
-                r_rel[..., 1, 0] - r_rel[..., 0, 1],
-            ],
-            axis=-1,
-        )  # = 2 * sin(theta) * axis
-        sin_theta = np.sin(theta)
-        # Safe scale: theta / (2 * sin(theta)) -> 0.5 as theta -> 0.
-        scale = np.where(sin_theta > 1e-4, theta / np.maximum(2.0 * sin_theta, 1e-6), 0.5)
-        omega[1:] = (skew_vec * scale[..., None] * fps).astype(np.float32)
+        r_rel = np.einsum("fjki,fjkq->fjiq", local_rots[:-1], local_rots[1:])
+        omega[1:] = (
+            Rotation.from_matrix(r_rel.reshape(-1, 3, 3)).as_rotvec().reshape(num_frames - 1, num_joints, 3) * fps
+        ).astype(np.float32)
         omega[0] = omega[1]
-
     alpha = np.zeros_like(omega)
     if num_frames >= 2:
         alpha[1:] = (omega[1:] - omega[:-1]) * fps
@@ -505,7 +493,6 @@ def fit_style_norm_stats(
         # Local-linear regression (LOESS) at each speed knot removes boundary slope bias cleanly.
         for k_idx, knot_v in enumerate(speed_knots):
             dv = spds - knot_v
-            # Adaptive bandwidth expansion only if a tail knot has few nearby samples.
             sigma = kernel_sigma_mps
             w = np.exp(-0.5 * (dv / sigma) ** 2)
             while float(w.sum()) < 25.0 and sigma < 1.0:
@@ -513,28 +500,18 @@ def fit_style_norm_stats(
                 w = np.exp(-0.5 * (dv / sigma) ** 2)
 
             s0 = float(w.sum())
-            s1 = float(np.sum(w * dv))
-            s2 = float(np.sum(w * dv * dv))
-            t0 = float(np.sum(w * vals))
-            t1 = float(np.sum(w * dv * vals))
-            det = s0 * s2 - s1 * s1
-            if det > 1e-8 and s0 > 1e-6:
-                intercept = (s2 * t0 - s1 * t1) / det
-                slope = (-s1 * t0 + s0 * t1) / det
+            if s0 > 1e-6 and float(np.sum(w * dv * dv)) > 1e-8:
+                slope, intercept = np.polyfit(dv, vals, deg=1, w=np.sqrt(w))
                 resid = vals - (intercept + slope * dv)
             elif s0 > 1e-6:
-                intercept = t0 / s0
+                intercept = float(np.sum(w * vals)) / s0
                 resid = vals - intercept
             else:
-                intercept = g_med
-                resid = vals - g_med
+                intercept, resid = g_med, vals - g_med
 
-            w_norm = w / max(s0, 1e-8)
-            local_var = float(np.sum(w_norm * (resid ** 2)))
-            # Blend toward global std floor so sparse speed tails never blow up z-scores.
-            sd = max(float(np.sqrt(max(local_var, 0.0))), 0.25 * g_sd, 1e-4)
+            local_var = float(np.sum((w / max(s0, 1e-8)) * (resid ** 2)))
             baseline_mean[k_idx, axis_idx] = intercept
-            baseline_std[k_idx, axis_idx] = sd
+            baseline_std[k_idx, axis_idx] = max(float(np.sqrt(max(local_var, 0.0))), 0.25 * g_sd, 1e-4)
 
     return {
         "axis_names": list(STYLE_AXIS_NAMES),

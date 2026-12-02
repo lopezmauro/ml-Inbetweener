@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from core.bvh_io import BVHData, forward_kinematics
+from core.motion_style import compute_rest_leg_length
 
 # Locomotion-focused LAFAN1 action prefixes (walks, runs, sprints, crouches/obstacles, jumps, aiming, transitions).
 LAFAN_LOCOMOTION_PREFIXES: Tuple[str, ...] = (
@@ -131,16 +132,6 @@ def _build_lafan_basis_offsets(target_bvh: BVHData) -> Dict[str, np.ndarray]:
     return q_map
 
 
-def _leg_length_m(bvh: BVHData, ankle_name: str, scale_to_m: float) -> float:
-    idx = bvh.joint_names.index(ankle_name)
-    total = 0.0
-    cur = idx
-    while cur > 0 and bvh.parents[cur] >= 0:
-        total += float(np.linalg.norm(bvh.offsets[cur] * scale_to_m))
-        cur = int(bvh.parents[cur])
-    return max(total, 0.4)
-
-
 def _trim_tpose_margins(
     world_pos_m: np.ndarray,
     joint_names: Sequence[str],
@@ -227,8 +218,8 @@ def retarget_lafan_to_100style(
             )
 
     # 3. Scale root trajectory by leg-length ratio and align ground floor cleanly to 100STYLE feet.
-    src_leg = _leg_length_m(src_bvh, "LeftFoot", scale_to_m)
-    tgt_leg = _leg_length_m(target_bvh, "LeftAnkle", scale_to_m)
+    src_leg = compute_rest_leg_length(src_bvh.parents.tolist(), src_bvh.offsets * scale_to_m, src_bvh.joint_names, include_toe=False)
+    tgt_leg = compute_rest_leg_length(target_bvh.parents.tolist(), target_bvh.offsets * scale_to_m, target_bvh.joint_names, include_toe=False)
     leg_scale = tgt_leg / src_leg
     tgt_root_m = (src_root_m * leg_scale).astype(np.float32)
 

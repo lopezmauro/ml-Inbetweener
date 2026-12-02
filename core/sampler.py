@@ -50,31 +50,21 @@ def estimate_transition_frames(
     style_stats = dataset_pkg.get("style_stats", {})
     neutral_key = next((k for k in style_stats if k.lower() == "neutral"), None)
     if style_name and style_name in style_stats:
-        stats = style_stats[style_name]
+        speed_mps = max(float(style_stats[style_name]["avg_speed_mps"]), 0.20)
         resolved_label = style_name
     elif neutral_key is not None:
-        stats = style_stats[neutral_key]
+        # Floor unconditional Neutral to 1.15 m/s (100STYLE's Neutral_FW median of 0.75 m/s is slowed by its 3x4m room).
+        speed_mps = max(float(style_stats[neutral_key]["avg_speed_mps"]), 1.15)
         resolved_label = f"Uncond->{neutral_key}"
     else:
-        stats = {"avg_stride_length_m": 1.30, "avg_stride_frames": 31.0, "avg_speed_mps": 1.25}
+        speed_mps = 1.20
         resolved_label = "Default"
 
-    avg_stride_m = max(float(stats["avg_stride_length_m"]), 0.25)
-    avg_stride_frames = max(float(stats["avg_stride_frames"]), 10.0)
-    avg_speed_mps = max(float(stats["avg_speed_mps"]), 0.20)
-    stride_speed_mps = avg_stride_m / (avg_stride_frames / fps)
-
-    # Prefer arc-length moving speed over chord-based stride speed; floor unconditional Neutral
-    # to 1.15 m/s since 100STYLE's Neutral_FW median (0.75 m/s) is slowed by its 3x4m capture room.
-    eff_speed_mps = max(avg_speed_mps, stride_speed_mps)
-    if style_name is None:
-        eff_speed_mps = max(eff_speed_mps, 1.15)
-
-    raw_frames = int(round((dist_m / eff_speed_mps) * fps * duration_buffer))
+    raw_frames = int(round((dist_m / speed_mps) * fps * duration_buffer))
     chosen_frames = max(min_frames, raw_frames) if max_frames is None else max(min_frames, min(max_frames, raw_frames))
     print(
         f"[Duration Est] Style='{resolved_label}' | path_dist={dist_m:.2f}m | "
-        f"speed={eff_speed_mps:.2f} m/s ({int(round((duration_buffer - 1.0) * 100)):+d}%) "
+        f"speed={speed_mps:.2f} m/s ({int(round((duration_buffer - 1.0) * 100)):+d}%) "
         f"-> {chosen_frames} frames ({chosen_frames / fps:.2f}s)"
     )
     return chosen_frames

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from core.bvh_io import write_bvh
+from core.bvh_io import slerp_rotation_matrix, write_bvh
 from core.chaining import (
     build_pose_weight_vector,
     generate_chained_motion,
@@ -31,12 +31,6 @@ def pose_dict_to_arrays(
         if name in bone_mats:
             local_rots[joint_idx] = np.array(bone_mats[name], dtype=np.float32)
     return root_pos_m, local_rots
-
-
-def _geodesic_midpoint(rot_a: np.ndarray, rot_b: np.ndarray) -> np.ndarray:
-    """Computes the exact SLERP midpoint between two 3x3 rotation matrices."""
-    rel_vec = Rotation.from_matrix(rot_a.T @ rot_b).as_rotvec()
-    return (rot_a @ Rotation.from_rotvec(0.5 * rel_vec).as_matrix()).astype(np.float32)
 
 
 def apply_smooth_boundary_easing(
@@ -96,7 +90,7 @@ def apply_smooth_boundary_easing(
             elif lock_f == num_frames - 1:
                 est_rot = world_rots[num_frames - 2, joint_idx]
             else:
-                est_rot = _geodesic_midpoint(world_rots[lock_f - 1, joint_idx], world_rots[lock_f + 1, joint_idx])
+                est_rot = slerp_rotation_matrix(world_rots[lock_f - 1, joint_idx], world_rots[lock_f + 1, joint_idx], 0.5)
 
             delta_rotvec = Rotation.from_matrix(world_rots[lock_f, joint_idx] @ est_rot.T).as_rotvec().astype(np.float32)
             if float(np.linalg.norm(delta_rotvec)) < 1e-4:
@@ -122,27 +116,6 @@ def apply_smooth_boundary_easing(
     return out_root.astype(np.float32), out_rots.astype(np.float32)
 
 
-def export_animation_json(
-    out_path: Path,
-    joint_names: List[str],
-    root_pos_m: np.ndarray,      # (N, 3) Y-up meters
-    local_rots: np.ndarray,      # (N, J, 3, 3) parent-relative matrices
-    fps: float,
-) -> None:
-    """Exports DCC-neutral per-frame root positions and local XYZW quaternions for direct key baking."""
-    num_frames, num_joints = local_rots.shape[0], local_rots.shape[1]
-    quats = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(num_frames, num_joints, 4)
-    payload = {
-        "fps": float(fps),
-        "frames": int(num_frames),
-        "joint_names": joint_names,
-        "root_pos_m": np.round(root_pos_m, 6).tolist(),
-        "local_quats_xyzw": np.round(quats, 6).tolist(),
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload), encoding="utf-8")
-
-
 def list_dataset_metadata(data_pt: Path) -> dict:
     """Returns sorted preset names, joint names, and continuous style metadata from a dataset .pt."""
     pkg = torch.load(data_pt, weights_only=False)
@@ -150,18 +123,16 @@ def list_dataset_metadata(data_pt: Path) -> dict:
     return {
         "styles": ["None"] + sorted(style_presets.keys()),
         "joint_names": pkg["joint_names"],
-        "has_continuous_style": True,
         "style_axis_names": list(pkg.get("style_axis_names", STYLE_AXIS_NAMES)),
         "style_presets": style_presets,
     }
 
 
 def run_inference_request(req: dict) -> dict:
-    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH/JSON."""
+    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH."""
     data_pt = Path(req["data_pt"])
     ckpt_pt = Path(req["ckpt_pt"])
     out_bvh = Path(req["out_bvh"]) if req.get("out_bvh") else None
-    out_anim_json = Path(req["out_anim_json"]) if req.get("out_anim_json") else None
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dataset_pkg = torch.load(data_pt, weights_only=False)
@@ -318,25 +289,21 @@ def run_inference_request(req: dict) -> dict:
             fps=fps,
         )
 
-    # 7. Export BVH and/or DCC-neutral animation JSON (for direct keyframe baking in Maya, etc.).
+    # 7. Export BVH.
     if out_bvh is not None:
-        root_pos_raw = world_root_m / float(dataset_pkg["scale_to_m"])
         write_bvh(
             out_bvh,
             dataset_pkg["header_text"],
             dataset_pkg["channels"],
             dataset_pkg["rot_orders"],
-            root_pos_raw,
+            world_root_m / float(dataset_pkg["scale_to_m"]),
             world_rots,
             frame_time=1.0 / fps,
         )
-    if out_anim_json is not None:
-        export_animation_json(out_anim_json, joint_names, world_root_m, world_rots, fps=fps)
 
     resp = {
         "status": "ok",
         "out_bvh": str(out_bvh.resolve()) if out_bvh is not None else None,
-        "out_anim_json": str(out_anim_json.resolve()) if out_anim_json is not None else None,
         "frames": num_frames,
         "num_windows": num_windows,
         "style": style_summary,

@@ -11,7 +11,16 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.bvh_io import BVHData, forward_kinematics, mat_to_rot6d, read_bvh, rot6d_to_mat, write_bvh
+from core.bvh_io import (
+    BVHData,
+    canonicalize_clip,
+    compute_foot_contacts,
+    forward_kinematics,
+    mat_to_rot6d,
+    read_bvh,
+    rot6d_to_mat,
+    write_bvh,
+)
 from core.motion_style import (
     FAST_FORWARD_STYLES,
     FRAME_SIGNAL_NAMES,
@@ -89,53 +98,6 @@ def find_joint_indices(joint_names: List[str], keywords: Tuple[str, ...]) -> Lis
     ]
 
 
-def canonicalize_window(
-    root_pos_m: np.ndarray,      # (N, 3) meters, Y-up
-    local_rots: np.ndarray,      # (N, J, 3, 3)
-    world_pos_m: np.ndarray,     # (N, J, 3) meters
-    left_hip_idx: Optional[int],
-    right_hip_idx: Optional[int],
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Moves frame-0 root XZ to (0, 0) and rotates yaw so frame-0 faces +Z."""
-    # Compute horizontal forward vector at frame 0 (Y-up right-handed: cross(left_vec, up) = +Z)
-    if left_hip_idx is not None and right_hip_idx is not None:
-        hip_across_vec = world_pos_m[0, left_hip_idx] - world_pos_m[0, right_hip_idx]
-        forward_vec = np.cross(hip_across_vec, np.array([0.0, 1.0, 0.0], dtype=np.float32))
-    else:
-        forward_vec = local_rots[0, 0] @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
-
-    forward_vec[1] = 0.0
-    forward_norm = np.linalg.norm(forward_vec)
-    yaw_rad = float(np.arctan2(forward_vec[0], forward_vec[2])) if forward_norm > 1e-5 else 0.0
-
-    # Rotation by -yaw around Y maps (fx, 0, fz) -> (0, 0, +r)
-    cos_yaw, sin_yaw = np.cos(-yaw_rad), np.sin(-yaw_rad)
-    rot_y = np.array([[cos_yaw, 0.0, sin_yaw], [0.0, 1.0, 0.0], [-sin_yaw, 0.0, cos_yaw]], dtype=np.float32)
-
-    frame0_root_xz = np.array([root_pos_m[0, 0], 0.0, root_pos_m[0, 2]], dtype=np.float32)
-    canonical_root_pos = (root_pos_m - frame0_root_xz) @ rot_y.T
-    canonical_local_rots = local_rots.copy()
-    canonical_local_rots[:, 0] = np.einsum("ij,njk->nik", rot_y, local_rots[:, 0])
-    return canonical_root_pos.astype(np.float32), canonical_local_rots.astype(np.float32)
-
-
-def compute_foot_contacts(
-    world_pos_m: np.ndarray,   # (N, J, 3)
-    foot_indices: List[int],
-    fps: float = 30.0,
-    vel_thresh: float = 0.15,  # m/s horizontal speed
-    height_margin: float = 0.06,  # meters above per-clip minimum foot height
-) -> np.ndarray:
-    """Returns binary foot contact flags (N, len(foot_indices))."""
-    foot_pos = world_pos_m[:, foot_indices, :]  # (N, C, 3)
-    floor_height_y = np.percentile(foot_pos[:, :, 1], 2.0, axis=0, keepdims=True)  # robust ground floor
-    horiz_speed_xz = np.zeros_like(foot_pos[:, :, 0])
-    horiz_speed_xz[1:] = np.linalg.norm(foot_pos[1:, :, [0, 2]] - foot_pos[:-1, :, [0, 2]], axis=-1) * fps
-    horiz_speed_xz[0] = horiz_speed_xz[1]
-    contacts = (horiz_speed_xz < vel_thresh) & ((foot_pos[:, :, 1] - floor_height_y) < height_margin)
-    return contacts.astype(np.float32)
-
-
 def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path) -> None:
     """Phase 1 Verification: checks 6D->Mat->FK accuracy and BVH export round-trip."""
     sample_root_pos_m = torch.from_numpy(bvh.root_pos[:60] * scale_to_m)
@@ -173,52 +135,6 @@ def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path)
     bvh_err_mm = (world_pos_ref - world_pos_bvh).abs().max().item() * 1000.0
     print(f"[Phase 1 Check] BVH write/read round-trip max FK error: {bvh_err_mm:.4f} mm -> saved {debug_out}")
     assert bvh_err_mm < 1.0, f"BVH round-trip error too high: {bvh_err_mm} mm"
-
-
-def estimate_clip_stride_metrics(
-    root_pos_m: np.ndarray,      # (F, 3)
-    contacts: np.ndarray,        # (F, C)
-    joint_names: List[str],
-    foot_indices: List[int],
-    fps: float = 30.0,
-) -> Tuple[List[float], List[float], List[float]]:
-    """Extracts moving root speeds (m/s), stride lengths (m), and stride durations (frames)."""
-    # Horizontal root speed across actively moving frames (ignore idle/standing pauses).
-    root_disp_xz = np.linalg.norm(root_pos_m[1:, [0, 2]] - root_pos_m[:-1, [0, 2]], axis=-1)
-    root_speeds = root_disp_xz * fps
-    moving_speeds = root_speeds[root_speeds > 0.25].tolist()
-
-    stride_lengths: List[float] = []
-    stride_frames: List[float] = []
-
-    # Measure full stride cycles (consecutive touchdowns of the same ankle/foot).
-    ankle_cols = [
-        col_idx
-        for col_idx, joint_idx in enumerate(foot_indices)
-        if "ankle" in joint_names[joint_idx].lower() or "foot" in joint_names[joint_idx].lower()
-    ]
-    if not ankle_cols:
-        ankle_cols = list(range(contacts.shape[1]))
-
-    for col_idx in ankle_cols:
-        planted = contacts[:, col_idx] > 0.5
-        # Rising edges (0 -> 1) mark heel-strike / foot touchdown frames.
-        touchdowns = np.where(planted[1:] & (~planted[:-1]))[0] + 1
-        # Filter out rapid flicker touchdowns (< 0.35s apart).
-        clean_td: List[int] = []
-        for frame_idx in touchdowns:
-            if not clean_td or (frame_idx - clean_td[-1]) >= int(0.35 * fps):
-                clean_td.append(int(frame_idx))
-        for prev_td, next_td in zip(clean_td[:-1], clean_td[1:]):
-            dt_frames = next_td - prev_td
-            # Plausible human locomotion stride lasts 0.4s to 2.2s.
-            if int(0.4 * fps) <= dt_frames <= int(2.2 * fps):
-                dist_m = float(np.linalg.norm(root_pos_m[next_td, [0, 2]] - root_pos_m[prev_td, [0, 2]]))
-                if 0.3 <= dist_m <= 4.0:
-                    stride_lengths.append(dist_m)
-                    stride_frames.append(float(dt_frames))
-
-    return moving_speeds, stride_lengths, stride_frames
 
 
 def main():
@@ -326,12 +242,6 @@ def main():
     }
     rest_leg_length = compute_rest_leg_length(parents, offsets_m.numpy(), ref_bvh.joint_names)
     print(f"[MotionStyle] Rest leg length: {rest_leg_length:.3f} m | Movements: {movement_to_id}")
-    raw_style_metrics: Dict[str, Dict[str, List[float]]] = {
-        style: {"speeds": [], "stride_lengths": [], "stride_frames": []} for style in style_to_id
-    }
-    fw_style_metrics: Dict[str, Dict[str, List[float]]] = {
-        style: {"speeds": [], "stride_lengths": [], "stride_frames": []} for style in style_to_id
-    }
     windows_list: List[np.ndarray] = []
     frame_signals_list: List[np.ndarray] = []
     style_ids: List[int] = []
@@ -381,18 +291,6 @@ def main():
             fps=30.0,
         )
 
-        # Track FW (forward walk) stride stats separately so slower SW sideways steps don't skew estimates.
-        speeds, s_lens, s_frames = estimate_clip_stride_metrics(
-            root_pos_m, contacts, ref_bvh.joint_names, foot_indices, fps=30.0
-        )
-        raw_style_metrics[style_name]["speeds"].extend(speeds)
-        raw_style_metrics[style_name]["stride_lengths"].extend(s_lens)
-        raw_style_metrics[style_name]["stride_frames"].extend(s_frames)
-        if movement == "FW":
-            fw_style_metrics[style_name]["speeds"].extend(speeds)
-            fw_style_metrics[style_name]["stride_lengths"].extend(s_lens)
-            fw_style_metrics[style_name]["stride_frames"].extend(s_frames)
-
         window_starts = list(range(0, len(root_pos_m) - args.window + 1, args.stride))
         valid_starts: List[int] = []
         for win_start in window_starts:
@@ -404,8 +302,7 @@ def main():
                 if float(win_y.min()) < 0.42 or float(win_y.max()) > 1.35:
                     lafan_skipped_windows += 1
                     continue
-                win_foot_y = world_pos_np[win_start:win_end, foot_indices, 1].min(axis=-1)  # (N,)
-                # Check 4 equal slices (~1s each): every slice must touch flat ground (< 0.15m).
+                win_foot_y = world_pos_np[win_start:win_end, foot_indices, 1].min(axis=-1)
                 slice_mins = [float(s.min()) for s in np.array_split(win_foot_y, 4)]
                 if max(slice_mins) > 0.15:
                     lafan_skipped_windows += 1
@@ -418,7 +315,7 @@ def main():
 
         for win_idx, win_start in enumerate(valid_starts):
             win_end = win_start + args.window
-            canon_root_pos, canon_local_rots = canonicalize_window(
+            canon_root_pos, canon_local_rots = canonicalize_clip(
                 root_pos_m[win_start:win_end],
                 local_rots[win_start:win_end],
                 world_pos_np[win_start:win_end],
@@ -426,7 +323,7 @@ def main():
                 right_hip_idx,
             )
             rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_local_rots)).numpy().reshape(args.window, -1)
-            window_features = np.concatenate([canon_root_pos, rot6d_flat, contacts[win_start:win_end]], axis=-1)  # (N, 3 + 6J + C)
+            window_features = np.concatenate([canon_root_pos, rot6d_flat, contacts[win_start:win_end]], axis=-1)
             windows_list.append(window_features)
             frame_signals_list.append(clip_frame_signals[win_start:win_end].astype(np.float16))
             style_ids.append(style_to_id[style_name])
@@ -434,25 +331,7 @@ def main():
             val_mask.append(win_idx >= val_split_idx)
 
     if lafan_skipped_windows > 0:
-        print(f"[LAFAN1 Filter] Skipped {lafan_skipped_windows} elevated-platform / floor-crawl windows (kept HipY in [0.42, 1.45]m).")
-
-    # Summarize per-style average stride length, cadence, and speed (preferring FW clips if present).
-    style_stats: Dict[str, Dict[str, float]] = {}
-    for style_name, all_m in raw_style_metrics.items():
-        fw_m = fw_style_metrics[style_name]
-        src = fw_m if fw_m["stride_lengths"] else all_m
-        avg_speed = float(np.median(src["speeds"])) if src["speeds"] else 1.25
-        avg_stride_m = float(np.median(src["stride_lengths"])) if src["stride_lengths"] else 1.30
-        avg_stride_f = float(np.median(src["stride_frames"])) if src["stride_frames"] else (avg_stride_m / max(avg_speed, 0.2)) * 30.0
-        style_stats[style_name] = {
-            "avg_speed_mps": avg_speed,
-            "avg_stride_length_m": avg_stride_m,
-            "avg_stride_frames": avg_stride_f,
-        }
-        print(
-            f"[Style Stats] {style_name}: speed={avg_speed:.2f} m/s | "
-            f"stride={avg_stride_m:.2f} m ({avg_stride_f:.1f} frames)"
-        )
+        print(f"[LAFAN1 Filter] Skipped {lafan_skipped_windows} elevated-platform / floor-crawl windows (kept HipY in [0.42, 1.35]m).")
 
     motions = torch.from_numpy(np.stack(windows_list, axis=0))  # (M, N, D)
     frame_style_signals = torch.from_numpy(np.stack(frame_signals_list, axis=0))  # (M, N, S) float16
@@ -460,8 +339,7 @@ def main():
     movement_ids_tensor = torch.tensor(movement_ids, dtype=torch.long)
     is_val = torch.tensor(val_mask, dtype=torch.bool)
 
-    # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames
-    # (batched + subsampled to <= 60k frames so full 100STYLE + LAFAN1 fits in < 2 seconds).
+    # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames.
     train_sig_all = frame_style_signals[~is_val]
     fit_raw_chunks: List[torch.Tensor] = []
     fit_val_chunks: List[torch.Tensor] = []
@@ -470,7 +348,6 @@ def main():
     with torch.no_grad():
         for i in range(0, len(train_sig_all), 512):
             rf_b, vm_b, sp_b = aggregate_per_frame_style_features(train_sig_all[i : i + 512], fps=30.0)
-            # Sample every 15th frame (0.5s) across windows to capture transitions cleanly without redundancy.
             fit_raw_chunks.append(rf_b[:, ::15].reshape(-1, rf_b.shape[-1])[::sample_step])
             fit_val_chunks.append(vm_b[:, ::15].reshape(-1, vm_b.shape[-1])[::sample_step])
             fit_spd_chunks.append(sp_b[:, ::15].reshape(-1)[::sample_step])
@@ -499,6 +376,19 @@ def main():
     style_presets = compute_style_presets(
         window_style_vecs[~is_val], window_style_valid[~is_val], style_ids_tensor[~is_val], style_to_id
     )
+
+    # Compute per-style median moving speed directly from window_speeds (preferring FW walk clips if present).
+    fw_id = movement_to_id.get("FW", -1)
+    speeds_np = window_speeds.numpy()
+    sids_np, mids_np = style_ids_tensor.numpy(), movement_ids_tensor.numpy()
+    style_stats: Dict[str, Dict[str, float]] = {}
+    for style_name, sid in sorted(style_to_id.items()):
+        moving = (sids_np == sid) & (speeds_np > 0.25)
+        fw_moving = moving & (mids_np == fw_id)
+        sel = fw_moving if np.any(fw_moving) else moving
+        avg_speed = float(np.median(speeds_np[sel])) if np.any(sel) else 1.15
+        style_stats[style_name] = {"avg_speed_mps": avg_speed}
+        print(f"[Style Stats] {style_name}: speed={avg_speed:.2f} m/s")
 
     train_motions = motions[~is_val]
     mean = train_motions.mean(dim=(0, 1))
