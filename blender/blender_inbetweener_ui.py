@@ -229,11 +229,13 @@ def _find_scene_fcurve(scene, data_path: str):
     return action.fcurves.find(data_path)
 
 
-def _sample_progress_fcurve(scene, settings):
+def _sample_progress_fcurve(scene, settings, frame_start=None, frame_end=None):
     """Evaluates keyframed path_progress F-Curve (or returns None for constant arc-length speed)."""
     fc = _find_scene_fcurve(scene, "inbetweener_settings.path_progress")
     if fc is None or len(fc.keyframe_points) < 2:
         return None
+    if frame_start is not None and frame_end is not None:
+        return [round(float(fc.evaluate(f)), 5) for f in range(int(frame_start), int(frame_end) + 1)]
     if not settings.auto_duration:
         return [round(float(fc.evaluate(f)), 5) for f in range(1, int(settings.frames) + 1)]
     t0, t1 = fc.range()
@@ -242,11 +244,11 @@ def _sample_progress_fcurve(scene, settings):
     return [round(float(fc.evaluate(t0 + (t1 - t0) * i / 127.0)), 5) for i in range(128)]
 
 
-def _sample_scene_fcurve(scene, prop_name: str, eval_frames: int):
+def _sample_scene_fcurve(scene, prop_name: str, frame_start: int, frame_end: int):
     fc = _find_scene_fcurve(scene, f"inbetweener_settings.{prop_name}")
     if fc is None or len(fc.keyframe_points) < 2:
         return None
-    return [round(float(fc.evaluate(f)), 4) for f in range(1, eval_frames + 1)]
+    return [round(float(fc.evaluate(f)), 4) for f in range(int(frame_start), int(frame_end) + 1)]
 
 
 def _count_style_fcurves(scene) -> int:
@@ -259,17 +261,19 @@ def _count_style_fcurves(scene) -> int:
     )
 
 
-def _build_style_controls_payload(scene, settings) -> dict:
+def _build_style_controls_payload(scene, settings, frame_start=None, frame_end=None) -> dict:
     """Packs current Motion Feel sliders plus any keyframed per-frame F-Curves."""
-    if not settings.auto_duration:
-        eval_frames = int(settings.frames)
+    if frame_start is not None and frame_end is not None:
+        f0, f1 = int(frame_start), int(frame_end)
+    elif not settings.auto_duration:
+        f0, f1 = 1, int(settings.frames)
     else:
         max_key = 0
         for p in [k for k, _, _ in ALL_SLIDER_AXES] + [f"use_{k}" for k, _, _ in ALL_SLIDER_AXES] + ["step_size"]:
             fc = _find_scene_fcurve(scene, f"inbetweener_settings.{p}")
             if fc is not None and len(fc.keyframe_points) >= 2:
                 max_key = max(max_key, int(fc.range()[1]) + 1)
-        eval_frames = min(1200, max(int(scene.frame_end), max_key, 300))
+        f0, f1 = 1, min(1200, max(int(scene.frame_end), max_key, 300))
 
     controls = {}
     for axis_key, _, _ in ALL_SLIDER_AXES:
@@ -277,8 +281,8 @@ def _build_style_controls_payload(scene, settings) -> dict:
             "enabled": bool(getattr(settings, f"use_{axis_key}")),
             "value": float(getattr(settings, axis_key)),
         }
-        val_curve = _sample_scene_fcurve(scene, axis_key, eval_frames)
-        en_curve = _sample_scene_fcurve(scene, f"use_{axis_key}", eval_frames)
+        val_curve = _sample_scene_fcurve(scene, axis_key, f0, f1)
+        en_curve = _sample_scene_fcurve(scene, f"use_{axis_key}", f0, f1)
         if val_curve is not None:
             entry["values"] = val_curve
         if en_curve is not None:
@@ -286,7 +290,7 @@ def _build_style_controls_payload(scene, settings) -> dict:
         controls[axis_key] = entry
 
     if settings.step_mode == "SIZE":
-        step_curve = _sample_scene_fcurve(scene, "step_size", eval_frames)
+        step_curve = _sample_scene_fcurve(scene, "step_size", f0, f1)
         if step_curve is not None:
             controls["step_size"] = {
                 "enabled": True,
@@ -413,11 +417,15 @@ def extract_armature_pose_bvh(context, arm_obj) -> dict:
     }
 
 
-def _get_or_reset_action_fcurves(arm_obj, action_name: str):
-    """Creates or clears an Action's F-Curves, supporting both Blender 3.6-4.3 and 4.4+/5.0 Slotted Actions."""
+def _get_action_fcurves(arm_obj, action_name: str, clear: bool = True):
+    """Gets (and optionally clears) an Action's F-Curves across Blender 3.6-4.3 and 4.4+/5.0 Slotted Actions."""
     if arm_obj.animation_data is None:
         arm_obj.animation_data_create()
-    action = bpy.data.actions.get(action_name)
+    action = (
+        arm_obj.animation_data.action
+        if (not clear and arm_obj.animation_data.action is not None)
+        else bpy.data.actions.get(action_name)
+    )
     if action is None:
         action = bpy.data.actions.new(action_name)
     arm_obj.animation_data.action = action
@@ -433,12 +441,14 @@ def _get_or_reset_action_fcurves(arm_obj, action_name: str):
         layer = action.layers[0] if len(action.layers) > 0 else action.layers.new("Layer")
         strip = layer.strips[0] if len(layer.strips) > 0 else layer.strips.new(type="KEYFRAME")
         cbag = strip.channelbag(slot, ensure=True)
-        cbag.fcurves.clear()
+        if clear:
+            cbag.fcurves.clear()
         return cbag.fcurves
 
     # Classic Blender 3.6 - 4.3 Actions API.
-    for fc in list(action.fcurves):
-        action.fcurves.remove(fc)
+    if clear:
+        for fc in list(action.fcurves):
+            action.fcurves.remove(fc)
     return action.fcurves
 
 
@@ -449,11 +459,53 @@ def _can_reuse_armature(arm_obj, joint_names) -> bool:
     return all(name in pose_bones for name in joint_names)
 
 
-def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
-    """Directly bakes BVH-space root positions and local WXYZ quaternions into Blender F-Curves.
+def _get_armature_frame_range(arm_obj, fallback_start: int, fallback_end: int):
+    fcurves = _get_action_fcurves(arm_obj, f"{arm_obj.name}_Action", clear=False)
+    fc = next((c for c in fcurves if len(c.keyframe_points) >= 2), None)
+    if fc is not None:
+        r0, r1 = fc.range()
+        return int(round(r0)), int(round(r1))
+    return int(fallback_start), int(fallback_end)
 
-    Exact closed-form inverse of extract_armature_pose_bvh(), preserving object references,
-    parented meshes, modifiers, and viewport settings without deleting or re-importing BVH.
+
+def _splice_fcurve_range(fc, keep_start: int, keep_end: int, new_values, negate_after: bool = False) -> None:
+    """Replaces keys inside [keep_start, keep_end] while preserving outside keys cleanly."""
+    n_old = len(fc.keyframe_points)
+    kept_pairs = []
+    if n_old > 0:
+        old_co = [0.0] * (2 * n_old)
+        fc.keyframe_points.foreach_get("co", old_co)
+        for i in range(n_old):
+            x, y = old_co[2 * i], old_co[2 * i + 1]
+            if x < keep_start - 0.5:
+                kept_pairs.append((x, y))
+            elif x > keep_end + 0.5:
+                kept_pairs.append((x, -y if negate_after else y))
+
+    new_pairs = [(float(keep_start + idx), float(val)) for idx, val in enumerate(new_values)]
+    merged = sorted(kept_pairs + new_pairs, key=lambda p: p[0])
+    fc.keyframe_points.clear()
+    fc.keyframe_points.add(len(merged))
+    flat = [0.0] * (2 * len(merged))
+    flat[0::2] = [p[0] for p in merged]
+    flat[1::2] = [p[1] for p in merged]
+    fc.keyframe_points.foreach_set("co", flat)
+    fc.update()
+
+
+def bake_motion_to_armature(
+    context,
+    arm_obj,
+    motion_data: dict,
+    span_start: int = 1,
+    keep_start: int = None,
+    keep_end: int = None,
+) -> None:
+    """Bakes or splices BVH-space root positions and local WXYZ quaternions into Blender F-Curves.
+
+    When keep_start/keep_end are omitted, resets the Action and bakes frames 1..N.
+    When keep_start/keep_end are provided, splices only [keep_start, keep_end] in-place while
+    preserving quaternion hemisphere continuity at both seams.
     """
     joint_names = motion_data["joint_names"]
     root_pos_list = motion_data["root_pos_m"]
@@ -462,7 +514,17 @@ def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
     if num_frames == 0:
         return
 
-    fcurves = _get_or_reset_action_fcurves(arm_obj, f"{arm_obj.name}_Action")
+    is_splice = keep_start is not None and keep_end is not None
+    if not is_splice:
+        keep_start = span_start
+        keep_end = span_start + num_frames - 1
+    slice_lo = max(0, int(keep_start) - int(span_start))
+    slice_hi = min(num_frames, int(keep_end) - int(span_start) + 1)
+    keep_len = slice_hi - slice_lo
+    if keep_len <= 0:
+        return
+
+    fcurves = _get_action_fcurves(arm_obj, f"{arm_obj.name}_Action", clear=not is_splice)
 
     arm_mat_world = arm_obj.matrix_world.copy()
     arm_mat_inv = arm_mat_world.inverted()
@@ -471,16 +533,20 @@ def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
     max_z = max(abs(b.head_local.z) for b in arm_obj.data.bones)
     arm_local_is_yup = max_y >= max_z
 
-    frames_1based = [float(f + 1) for f in range(num_frames)]
-    coords_buf = [0.0] * (2 * num_frames)
+    frames_1based = [float(keep_start + f) for f in range(keep_len)]
+    coords_buf = [0.0] * (2 * keep_len)
     coords_buf[0::2] = frames_1based
 
-    def _write_fcurve(data_path: str, idx: int, values) -> None:
-        fc = fcurves.new(data_path=data_path, index=idx)
-        fc.keyframe_points.add(num_frames)
-        coords_buf[1::2] = values
-        fc.keyframe_points.foreach_set("co", coords_buf)
-        fc.update()
+    def _write_or_splice(data_path: str, idx: int, values, negate_after: bool = False) -> None:
+        if is_splice:
+            fc = fcurves.find(data_path, index=idx) or fcurves.new(data_path=data_path, index=idx)
+            _splice_fcurve_range(fc, int(keep_start), int(keep_end), values, negate_after=negate_after)
+        else:
+            fc = fcurves.new(data_path=data_path, index=idx)
+            fc.keyframe_points.add(keep_len)
+            coords_buf[1::2] = values
+            fc.keyframe_points.foreach_set("co", coords_buf)
+            fc.update()
 
     # Precompute constant left/right conjugation quaternions per bone for exact, zero-matrix frame baking.
     for j_idx, bone_name in enumerate(joint_names):
@@ -493,16 +559,16 @@ def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
 
         if pb.parent is None:
             rest_head = pb.bone.head_local.copy()
-            loc_x, loc_y, loc_z = [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames
-            for f in range(num_frames):
+            loc_x, loc_y, loc_z = [0.0] * keep_len, [0.0] * keep_len, [0.0] * keep_len
+            for k, f in enumerate(range(slice_lo, slice_hi)):
                 rp = root_pos_list[f]
                 arm_pos = arm_mat_inv @ (M_BVH_TO_BL @ Vector((rp[0], rp[1], rp[2])))
                 pb_loc = rest_rot_T @ (arm_pos - rest_head)
-                loc_x[f], loc_y[f], loc_z[f] = pb_loc.x, pb_loc.y, pb_loc.z
+                loc_x[k], loc_y[k], loc_z[k] = pb_loc.x, pb_loc.y, pb_loc.z
             loc_path = f'pose.bones["{bone_name}"].location'
-            _write_fcurve(loc_path, 0, loc_x)
-            _write_fcurve(loc_path, 1, loc_y)
-            _write_fcurve(loc_path, 2, loc_z)
+            _write_or_splice(loc_path, 0, loc_x)
+            _write_or_splice(loc_path, 1, loc_y)
+            _write_or_splice(loc_path, 2, loc_z)
 
             left_m = rest_rot_T @ arm_rot_bl_T @ M_BVH_TO_BL
             right_m = rest_rot if arm_local_is_yup else (M_BL_TO_BVH @ rest_rot)
@@ -513,21 +579,32 @@ def bake_motion_to_armature(context, arm_obj, motion_data: dict) -> None:
         q_left = left_m.to_quaternion()
         q_right = right_m.to_quaternion()
 
-        qw, qx, qy, qz = [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames, [0.0] * num_frames
+        rot_path = f'pose.bones["{bone_name}"].rotation_quaternion'
         prev_q = None
-        for f in range(num_frames):
+        rot_fcs = [fcurves.find(rot_path, index=i) for i in range(4)] if is_splice else []
+        if is_splice and all(fc is not None and len(fc.keyframe_points) > 0 for fc in rot_fcs):
+            if keep_start > int(round(rot_fcs[0].range()[0])):
+                prev_q = Quaternion([fc.evaluate(keep_start - 1) for fc in rot_fcs])
+
+        qw, qx, qy, qz = [0.0] * keep_len, [0.0] * keep_len, [0.0] * keep_len, [0.0] * keep_len
+        for k, f in enumerate(range(slice_lo, slice_hi)):
             q_bvh = Quaternion(local_quats_list[f][j_idx])
             q = q_left @ q_bvh @ q_right
             if prev_q is not None and q.dot(prev_q) < 0.0:
                 q.negate()
             prev_q = q
-            qw[f], qx[f], qy[f], qz[f] = q.w, q.x, q.y, q.z
+            qw[k], qx[k], qy[k], qz[k] = q.w, q.x, q.y, q.z
 
-        rot_path = f'pose.bones["{bone_name}"].rotation_quaternion'
-        _write_fcurve(rot_path, 0, qw)
-        _write_fcurve(rot_path, 1, qx)
-        _write_fcurve(rot_path, 2, qy)
-        _write_fcurve(rot_path, 3, qz)
+        negate_after = False
+        if is_splice and prev_q is not None and all(fc is not None and len(fc.keyframe_points) > 0 for fc in rot_fcs):
+            if keep_end < int(round(rot_fcs[0].range()[1])):
+                q_after = Quaternion([fc.evaluate(keep_end + 1) for fc in rot_fcs])
+                negate_after = prev_q.dot(q_after) < 0.0
+
+        _write_or_splice(rot_path, 0, qw, negate_after=negate_after)
+        _write_or_splice(rot_path, 1, qx, negate_after=negate_after)
+        _write_or_splice(rot_path, 2, qy, negate_after=negate_after)
+        _write_or_splice(rot_path, 3, qz, negate_after=negate_after)
 
     arm_obj.update_tag()
 
@@ -898,6 +975,68 @@ class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _build_inference_request(
+    context,
+    s,
+    data_pt: Path,
+    ckpt_pt: Path,
+    out_bvh: Path,
+    write_bvh: bool,
+    start_pose: dict,
+    end_pose: dict,
+    end_root_weight: float,
+    end_bone_weights,
+    inbetween_payload: list,
+    style_controls: dict,
+    frames_override: int = None,
+    curve_frame_range=None,
+) -> dict:
+    request_data = {
+        "data_pt": str(data_pt),
+        "ckpt_pt": str(ckpt_pt),
+        "out_bvh": str(out_bvh),
+        "write_bvh": bool(write_bvh),
+        "return_motion_data": True,
+        "device": s.worker_device.lower(),
+        "style": s.style,
+        "style_controls": style_controls,
+        "step_mode": s.step_mode.lower(),
+        "step_size": float(s.step_size),
+        "target_steps": int(s.target_steps),
+        "frames": int(frames_override) if frames_override is not None else (0 if s.auto_duration else int(s.frames)),
+        "duration_scale": float(s.duration_scale),
+        "enable_chaining": bool(s.enable_chaining),
+        "chain_overlap": int(s.chain_overlap),
+        "auto_turn_path": bool(s.auto_turn_path),
+        "cfg": float(s.style_scale),
+        "steps": int(s.steps),
+        "seed": int(s.seed),
+        "boundary_ease": bool(s.boundary_ease),
+        "ease_frames": int(s.ease_frames),
+        "foot_ik": bool(s.foot_ik),
+        "start_pose": start_pose,
+        "end_pose": end_pose,
+        "end_root_weight": float(end_root_weight),
+        "end_bone_weights": end_bone_weights,
+        "inbetweens": inbetween_payload,
+    }
+    if s.path_curve is not None and s.path_strength > 0.0:
+        curve_payload = sample_blender_curve_bvh(context, s.path_curve)
+        if len(curve_payload["points_xz_m"]) >= 2:
+            curve_payload["strength"] = float(s.path_strength)
+            if curve_frame_range is not None:
+                span_s, span_e, act_s, act_e = curve_frame_range
+                denom = max(act_e - act_s, 1)
+                curve_payload["u_range"] = [(span_s - act_s) / denom, (span_e - act_s) / denom]
+                prog = _sample_progress_fcurve(context.scene, s, frame_start=span_s, frame_end=span_e)
+            else:
+                prog = _sample_progress_fcurve(context.scene, s)
+            if prog is not None:
+                curve_payload["progress"] = prog
+            request_data["path_curve"] = curve_payload
+    return request_data
+
+
 class INBTW_OT_Generate(bpy.types.Operator):
     bl_idname = "inbetweener.generate"
     bl_label = "Generate In-Between Motion"
@@ -942,43 +1081,20 @@ class INBTW_OT_Generate(bpy.types.Operator):
         existing_obj = bpy.data.objects.get("Generated_Motion")
         reuse_existing = _can_reuse_armature(existing_obj, start_pose["local_rots"].keys())
 
-        request_data = {
-            "data_pt": str(data_pt),
-            "ckpt_pt": str(ckpt_pt),
-            "out_bvh": str(out_bvh),
-            "write_bvh": bool(s.save_bvh or not reuse_existing),
-            "return_motion_data": True,
-            "device": s.worker_device.lower(),
-            "style": s.style,
-            "style_controls": style_controls,
-            "step_mode": s.step_mode.lower(),
-            "step_size": float(s.step_size),
-            "target_steps": int(s.target_steps),
-            "frames": 0 if s.auto_duration else int(s.frames),
-            "duration_scale": float(s.duration_scale),
-            "enable_chaining": bool(s.enable_chaining),
-            "chain_overlap": int(s.chain_overlap),
-            "auto_turn_path": bool(s.auto_turn_path),
-            "cfg": float(s.style_scale),
-            "steps": int(s.steps),
-            "seed": int(s.seed),
-            "boundary_ease": bool(s.boundary_ease),
-            "ease_frames": int(s.ease_frames),
-            "foot_ik": bool(s.foot_ik),
-            "start_pose": start_pose,
-            "end_pose": end_pose,
-            "end_root_weight": float(s.end_root_weight) if s.use_end_weights else 1.0,
-            "end_bone_weights": end_bone_weights,
-            "inbetweens": inbetween_payload,
-        }
-        if s.path_curve is not None and s.path_strength > 0.0:
-            curve_payload = sample_blender_curve_bvh(context, s.path_curve)
-            if len(curve_payload["points_xz_m"]) >= 2:
-                curve_payload["strength"] = float(s.path_strength)
-                prog = _sample_progress_fcurve(context.scene, s)
-                if prog is not None:
-                    curve_payload["progress"] = prog
-                request_data["path_curve"] = curve_payload
+        request_data = _build_inference_request(
+            context=context,
+            s=s,
+            data_pt=data_pt,
+            ckpt_pt=ckpt_pt,
+            out_bvh=out_bvh,
+            write_bvh=bool(s.save_bvh or not reuse_existing),
+            start_pose=start_pose,
+            end_pose=end_pose,
+            end_root_weight=float(s.end_root_weight) if s.use_end_weights else 1.0,
+            end_bone_weights=end_bone_weights,
+            inbetween_payload=inbetween_payload,
+            style_controls=style_controls,
+        )
 
         try:
             resp = _WORKER.request(
@@ -1014,6 +1130,133 @@ class INBTW_OT_Generate(bpy.types.Operator):
         elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
         win_suffix = f", {gen_windows}w" if gen_windows > 1 else ""
         s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s ({resp.get('style', s.style)}{win_suffix})"
+        self.report({"INFO"}, s.last_status)
+        return {"FINISHED"}
+
+
+class INBTW_OT_RegenRange(bpy.types.Operator):
+    bl_idname = "inbetweener.regen_range"
+    bl_label = "Re-Gen Preview Range"
+    bl_description = "Locally regenerate only the Timeline Preview Range on Generated_Motion using hard overlap locks"
+
+    increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+
+    def execute(self, context):
+        scene = context.scene
+        s = scene.inbetweener_settings
+        gen_obj = bpy.data.objects.get("Generated_Motion")
+        if gen_obj is None or gen_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Generate motion first before locally regenerating a range.")
+            return {"CANCELLED"}
+        if not scene.use_preview_range:
+            self.report({"ERROR"}, "Enable Timeline Preview Range (press P in Timeline) first.")
+            return {"CANCELLED"}
+
+        data_pt = _resolve_path(s.project_dir, s.data_pt)
+        ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
+        out_bvh = Path(s.project_dir) / "outputs" / "pred_blender.bvh"
+        if not data_pt.exists() or not ckpt_pt.exists():
+            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
+            return {"CANCELLED"}
+
+        act_start, act_end = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
+        p_start = max(act_start, min(act_end, int(scene.frame_preview_start)))
+        p_end = max(act_start, min(act_end, int(scene.frame_preview_end)))
+        if p_end <= p_start:
+            self.report({"ERROR"}, f"Invalid Preview Range F{p_start}-F{p_end}.")
+            return {"CANCELLED"}
+
+        overlap_pad = max(4, int(s.chain_overlap))
+        pad_pre = min(overlap_pad, p_start - act_start)
+        pad_post = min(overlap_pad, act_end - p_end)
+        while (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and (
+            pad_pre < p_start - act_start or pad_post < act_end - p_end
+        ):
+            if pad_pre < p_start - act_start:
+                pad_pre += 1
+            if (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and pad_post < act_end - p_end:
+                pad_post += 1
+
+        span_start = p_start - pad_pre
+        span_end = p_end + pad_post
+        span_len = span_end - span_start + 1
+
+        orig_frame = int(scene.frame_current)
+        inbetween_payload = []
+        try:
+            scene.frame_set(span_start)
+            start_pose = extract_armature_pose_bvh(context, gen_obj)
+            scene.frame_set(span_end)
+            end_pose = extract_armature_pose_bvh(context, gen_obj)
+
+            lock_frames = list(range(span_start + 1, p_start)) + list(range(p_end + 1, span_end))
+            for lf_global in lock_frames:
+                scene.frame_set(lf_global)
+                inbetween_payload.append({
+                    "pose": extract_armature_pose_bvh(context, gen_obj),
+                    "auto_frame": False,
+                    "frame": lf_global - span_start + 1,
+                    "root_weight": 1.0,
+                    "bone_weights": None,
+                })
+        finally:
+            scene.frame_set(orig_frame)
+
+        for item in s.inbetweens:
+            if item.armature is not None and (not item.auto_frame) and (p_start <= int(item.frame) <= p_end):
+                pose_data = extract_armature_pose_bvh(context, item.armature)
+                inbetween_payload.append({
+                    "pose": pose_data,
+                    "auto_frame": False,
+                    "frame": int(item.frame) - span_start + 1,
+                    "root_weight": float(item.root_weight),
+                    "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
+                })
+
+        if self.increment_seed:
+            s.seed = (int(s.seed) + 1) % 1000000
+
+        style_controls = _build_style_controls_payload(scene, s, frame_start=span_start, frame_end=span_end)
+        request_data = _build_inference_request(
+            context=context,
+            s=s,
+            data_pt=data_pt,
+            ckpt_pt=ckpt_pt,
+            out_bvh=out_bvh,
+            write_bvh=False,
+            start_pose=start_pose,
+            end_pose=end_pose,
+            end_root_weight=1.0,
+            end_bone_weights=None,
+            inbetween_payload=inbetween_payload,
+            style_controls=style_controls,
+            frames_override=span_len,
+            curve_frame_range=(span_start, span_end, act_start, act_end),
+        )
+
+        try:
+            resp = _WORKER.request(
+                s.python_exe,
+                s.project_dir,
+                {"cmd": "infer", "request": request_data},
+            )
+        except Exception as exc:
+            s.last_status = "Error (see System Console)"
+            self.report({"ERROR"}, f"Range re-gen failed: {str(exc)[:220]}")
+            return {"CANCELLED"}
+
+        motion_data = resp.get("motion")
+        if motion_data is None:
+            self.report({"ERROR"}, "Worker did not return motion payload.")
+            return {"CANCELLED"}
+
+        bake_motion_to_armature(
+            context, gen_obj, motion_data, span_start=span_start, keep_start=p_start, keep_end=p_end
+        )
+        scene.frame_set(orig_frame)
+
+        elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
+        s.last_status = f"Spliced F{p_start}-F{p_end} ({span_len}f ctx) in {elapsed_s:.2f}s"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
 
@@ -1149,6 +1392,20 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         row.scale_y = 1.5
         row.operator("inbetweener.generate", icon="PLAY")
         row.operator("inbetweener.next_variation", text="", icon="FILE_REFRESH")
+
+        if bpy.data.objects.get("Generated_Motion") is not None:
+            scene = context.scene
+            rrow = layout.row(align=True)
+            if scene.use_preview_range:
+                p_s, p_e = int(scene.frame_preview_start), int(scene.frame_preview_end)
+                op = rrow.operator("inbetweener.regen_range", text=f"Re-Gen F{p_s}-F{p_e}", icon="PREVIEW_RANGE")
+                op.increment_seed = False
+                op_next = rrow.operator("inbetweener.regen_range", text="", icon="FILE_REFRESH")
+                op_next.increment_seed = True
+            else:
+                rrow.enabled = False
+                rrow.operator("inbetweener.regen_range", text="Set Preview Range (P) to Re-Gen", icon="PREVIEW_RANGE")
+
         layout.label(text=s.last_status, icon="INFO")
 
 
@@ -1167,6 +1424,7 @@ CLASSES = (
     INBTW_OT_RemoveInbetween,
     INBTW_OT_SpawnPathCurve,
     INBTW_OT_Generate,
+    INBTW_OT_RegenRange,
     INBTW_PT_MainPanel,
 )
 

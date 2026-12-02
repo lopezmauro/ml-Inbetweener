@@ -274,6 +274,7 @@ def resample_path_curve(
         radii_raw = np.ones(len(pts_xz), dtype=np.float64)
 
     cum_s, total_s = compute_polyline_arc_length(pts_xz)
+    u0, u1 = path_curve.get("u_range", (0.0, 1.0))
     prog_raw = np.asarray(path_curve.get("progress", ()), dtype=np.float64)
     if len(prog_raw) >= 2:
         u = np.interp(
@@ -282,7 +283,7 @@ def resample_path_curve(
             np.clip(prog_raw, 0.0, 1.0),
         )
     else:
-        u = np.linspace(0.0, 1.0, total_frames)
+        u = np.linspace(float(u0), float(u1), total_frames)
 
     if total_s > 1e-6:
         s_query = u * total_s
