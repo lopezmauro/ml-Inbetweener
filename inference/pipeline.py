@@ -17,6 +17,7 @@ from core.bvh_io import EFFECTOR_NAMES, slerp_rotation_matrix, write_bvh
 from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
 from inference.chaining import (
     build_pose_weight_vector,
+    compute_polyline_arc_length,
     generate_chained_motion,
     resolve_inbetween_frames,
 )
@@ -276,7 +277,23 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         if root_w > 0.1:
             waypoint_roots.append(torch.from_numpy(inb_root))
 
-    # 2. Determine total clip length (uncapped up to MAX_CHAINED_FRAMES when chaining is enabled).
+    # 2. Parse optional floor path curve and determine total clip length.
+    raw_path_curve = req.get("path_curve")
+    path_curve = (
+        raw_path_curve
+        if (
+            isinstance(raw_path_curve, dict)
+            and len(raw_path_curve.get("points_xz_m", ())) >= 2
+            and float(raw_path_curve.get("strength", 0.75)) > 1e-4
+        )
+        else None
+    )
+    curve_dist_m = (
+        compute_polyline_arc_length(np.asarray(path_curve["points_xz_m"], dtype=np.float64))[1]
+        if path_curve is not None
+        else None
+    )
+
     style_name = req.get("style", "None")
     resolved_style = style_name if style_name in dataset_pkg.get("style_stats", {}) else None
     enable_chaining = bool(req.get("enable_chaining", True))
@@ -297,12 +314,15 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             fps=fps,
             duration_buffer=duration_scale,
             waypoint_poses=waypoint_roots,
+            path_dist_override_m=curve_dist_m,
         )
 
     # 3. Resolve continuous masked motion style conditioning.
     path_points = [start_root] + [w.numpy() for w in waypoint_roots] + [end_root]
-    path_dist_m = sum(
-        math.hypot(float(b[0] - a[0]), float(b[2] - a[2])) for a, b in zip(path_points[:-1], path_points[1:])
+    path_dist_m = (
+        float(curve_dist_m)
+        if curve_dist_m is not None
+        else sum(math.hypot(float(b[0] - a[0]), float(b[2] - a[2])) for a, b in zip(path_points[:-1], path_points[1:]))
     )
     axis_names = checkpoint.get("style_axis_names", dataset_pkg.get("style_axis_names", STYLE_AXIS_NAMES))
     norm_stats = checkpoint.get("style_norm_stats") or dataset_pkg.get("style_norm_stats")
@@ -318,12 +338,13 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         target_steps=int(req.get("target_steps", 0)),
         path_dist_m=path_dist_m,
         duration_sec=float(num_frames) / fps,
+        num_frames=num_frames,
         device=device,
     )
     print(f"[DCC MotionStyle] {style_summary}")
 
     # 4. Resolve arc-length in-between frames and track hard-locked keyframes for Foot-Lock IK.
-    resolved_frames = resolve_inbetween_frames(start_root, end_root, parsed_inbetweens, num_frames)
+    resolved_frames = resolve_inbetween_frames(start_root, end_root, parsed_inbetweens, num_frames, path_curve=path_curve)
     hard_locked_frames = [0]
     if end_all_hard:
         hard_locked_frames.append(num_frames - 1)
@@ -384,6 +405,7 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         style_vec=style_vec,
         style_mask=style_mask,
         resolved_handles=resolved_handles,
+        path_curve=path_curve,
     )
 
     # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.

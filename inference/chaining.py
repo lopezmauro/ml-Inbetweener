@@ -132,16 +132,62 @@ def plan_chaining_windows(
     return windows
 
 
+def _project_point_onto_polyline_arc(
+    point_xz: np.ndarray,
+    poly_xz: np.ndarray,
+    cum_s: np.ndarray,
+) -> float:
+    """Projects one XZ point onto a polyline and returns its cumulative arc-length position."""
+    best_dist2 = float("inf")
+    best_s = 0.0
+    for idx in range(len(poly_xz) - 1):
+        seg = poly_xz[idx + 1] - poly_xz[idx]
+        seg_len2 = float(np.dot(seg, seg))
+        if seg_len2 <= 1e-10:
+            t = 0.0
+            proj = poly_xz[idx]
+        else:
+            t = float(np.clip(np.dot(point_xz - poly_xz[idx], seg) / seg_len2, 0.0, 1.0))
+            proj = poly_xz[idx] + t * seg
+        d2 = float(np.sum((point_xz - proj) ** 2))
+        if d2 < best_dist2:
+            best_dist2 = d2
+            best_s = float(cum_s[idx] + t * (cum_s[idx + 1] - cum_s[idx]))
+    return best_s
+
+
+def compute_polyline_arc_length(points_xz: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Computes cumulative XZ arc length along a (M, 2) polyline."""
+    if len(points_xz) < 2:
+        return np.zeros(len(points_xz), dtype=np.float64), 0.0
+    segs = np.linalg.norm(points_xz[1:] - points_xz[:-1], axis=-1)
+    cum_s = np.concatenate([[0.0], np.cumsum(segs)])
+    return cum_s, float(cum_s[-1])
+
+
 def resolve_inbetween_frames(
     start_root: np.ndarray,
     end_root: np.ndarray,
     inbetween_items: Sequence[dict],
     total_frames: int,
+    path_curve: Optional[dict] = None,
 ) -> List[int]:
-    """Places auto_frame in-betweens proportionally by cumulative XZ arc length along the path."""
+    """Places auto_frame in-betweens proportionally by cumulative XZ arc length along the path or curve."""
     num_inb = len(inbetween_items)
     if num_inb == 0:
         return []
+
+    curve_pts = (
+        np.asarray(path_curve["points_xz_m"], dtype=np.float64)
+        if (path_curve and len(path_curve.get("points_xz_m", ())) >= 2)
+        else None
+    )
+    if curve_pts is not None:
+        cum_s, total_s = compute_polyline_arc_length(curve_pts)
+        prog_raw = np.asarray(path_curve.get("progress", ()), dtype=np.float64)
+    else:
+        total_s = 0.0
+        prog_raw = np.empty(0, dtype=np.float64)
 
     path_roots = [start_root] + [item["world_root"] for item in inbetween_items] + [end_root]
     cum_dist = [0.0]
@@ -152,13 +198,36 @@ def resolve_inbetween_frames(
     resolved: List[int] = []
     for idx, item in enumerate(inbetween_items):
         if item.get("auto_frame", False) or int(item.get("frame", -1)) < 0:
-            frac = (cum_dist[idx + 1] / total_dist) if total_dist > 0.1 else ((idx + 1) / float(num_inb + 1))
+            if curve_pts is not None and total_s > 0.1:
+                s_proj = _project_point_onto_polyline_arc(item["world_root"][[0, 2]].astype(np.float64), curve_pts, cum_s)
+                u_arc = float(np.clip(s_proj / total_s, 0.0, 1.0))
+                if len(prog_raw) >= 2:
+                    prog_u = np.clip(prog_raw, 0.0, 1.0)
+                    hit = np.where(prog_u >= u_arc)[0]
+                    frac = float(hit[0]) / float(len(prog_u) - 1) if len(hit) > 0 else 1.0
+                else:
+                    frac = u_arc
+            else:
+                frac = (cum_dist[idx + 1] / total_dist) if total_dist > 0.1 else ((idx + 1) / float(num_inb + 1))
             target_f = int(round(frac * (total_frames - 1)))
         else:
             # Blender frames are 1-based; map cleanly into [1, total_frames - 2].
             target_f = int(item["frame"]) - 1
         resolved.append(max(1, min(total_frames - 2, target_f)))
     return resolved
+
+
+def _tangents_to_yaws(path_roots: np.ndarray, fallback_yaw: float) -> np.ndarray:
+    """Computes smooth horizontal heading yaws along path tangents, holding last valid yaw when stationary."""
+    tangents = np.gradient(path_roots, axis=0)
+    yaws = np.full(len(path_roots), fallback_yaw, dtype=np.float32)
+    last_yaw = fallback_yaw
+    for f in range(len(path_roots)):
+        dx, dz = float(tangents[f, 0]), float(tangents[f, 2])
+        if math.hypot(dx, dz) > 1e-4:
+            last_yaw = float(math.atan2(dx, dz))
+        yaws[f] = last_yaw
+    return yaws
 
 
 def build_global_path_spline(
@@ -185,16 +254,60 @@ def build_global_path_spline(
         frac = (grid / max(total_frames - 1, 1))[:, None]
         path_roots = (1.0 - frac) * ys[0:1] + frac * ys[-1:]
 
-    # Estimate smooth heading yaw along the spline tangent (hold last valid yaw when stationary).
-    tangents = np.gradient(path_roots, axis=0)
-    yaws = np.full(total_frames, fallback_yaw, dtype=np.float32)
-    last_yaw = fallback_yaw
-    for f in range(total_frames):
-        dx, dz = float(tangents[f, 0]), float(tangents[f, 2])
-        if math.hypot(dx, dz) > 1e-4:
-            last_yaw = float(math.atan2(dx, dz))
-        yaws[f] = last_yaw
-    return path_roots.astype(np.float32), yaws
+    return path_roots.astype(np.float32), _tangents_to_yaws(path_roots, fallback_yaw)
+
+
+def resample_path_curve(
+    start_root: np.ndarray,
+    end_root: np.ndarray,
+    waypoints: Sequence[Tuple[int, np.ndarray]],
+    path_curve: dict,
+    total_frames: int,
+    fallback_yaw: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resamples a Blender XZ curve + radii + optional progress F-Curve onto [0, total_frames - 1]."""
+    path_roots, _ = build_global_path_spline(start_root, end_root, waypoints, total_frames, fallback_yaw)
+
+    pts_xz = np.asarray(path_curve["points_xz_m"], dtype=np.float64)
+    radii_raw = np.asarray(path_curve.get("radii", np.ones(len(pts_xz))), dtype=np.float64)
+    if len(radii_raw) != len(pts_xz):
+        radii_raw = np.ones(len(pts_xz), dtype=np.float64)
+
+    cum_s, total_s = compute_polyline_arc_length(pts_xz)
+    prog_raw = np.asarray(path_curve.get("progress", ()), dtype=np.float64)
+    if len(prog_raw) >= 2:
+        u = np.interp(
+            np.linspace(0.0, 1.0, total_frames),
+            np.linspace(0.0, 1.0, len(prog_raw)),
+            np.clip(prog_raw, 0.0, 1.0),
+        )
+    else:
+        u = np.linspace(0.0, 1.0, total_frames)
+
+    if total_s > 1e-6:
+        s_query = u * total_s
+        curve_x = np.interp(s_query, cum_s, pts_xz[:, 0])
+        curve_z = np.interp(s_query, cum_s, pts_xz[:, 1])
+        curve_r = np.interp(s_query, cum_s, radii_raw)
+    else:
+        curve_x = np.full(total_frames, float(pts_xz[0, 0]), dtype=np.float64)
+        curve_z = np.full(total_frames, float(pts_xz[0, 1]), dtype=np.float64)
+        curve_r = np.full(total_frames, float(radii_raw[0]), dtype=np.float64)
+
+    # Blend out any small Start/End endpoint mismatch smoothly so hard-locked boundary poses never pop.
+    blend_n = min(8, max(1, total_frames // 4))
+    if total_frames >= 2:
+        ramp_s = 0.5 * (1.0 + np.cos(math.pi * np.arange(blend_n, dtype=np.float64) / float(blend_n)))
+        off_s_x, off_s_z = float(start_root[0]) - curve_x[0], float(start_root[2]) - curve_z[0]
+        off_e_x, off_e_z = float(end_root[0]) - curve_x[-1], float(end_root[2]) - curve_z[-1]
+        curve_x[:blend_n] += ramp_s * off_s_x
+        curve_z[:blend_n] += ramp_s * off_s_z
+        curve_x[-blend_n:] += ramp_s[::-1] * off_e_x
+        curve_z[-blend_n:] += ramp_s[::-1] * off_e_z
+
+    path_roots[:, 0] = curve_x.astype(np.float32)
+    path_roots[:, 2] = curve_z.astype(np.float32)
+    return path_roots, _tangents_to_yaws(path_roots, fallback_yaw), np.clip(curve_r, 0.1, 10.0).astype(np.float32)
 
 
 def generate_chained_motion(
@@ -224,6 +337,7 @@ def generate_chained_motion(
     style_vec: Optional[torch.Tensor] = None,
     style_mask: Optional[torch.Tensor] = None,
     resolved_handles: Optional[Sequence[dict]] = None,
+    path_curve: Optional[dict] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows.
 
@@ -244,7 +358,17 @@ def generate_chained_motion(
         for item in resolved_inbetweens
         if float(item["root_weight"]) > 0.1
     ]
-    path_roots, path_yaws = build_global_path_spline(start_root, end_root, waypoints, total_frames, start_yaw)
+    if path_curve is not None and len(path_curve.get("points_xz_m", ())) >= 2:
+        path_roots, path_yaws, path_radii = resample_path_curve(
+            start_root, end_root, waypoints, path_curve, total_frames, start_yaw
+        )
+        path_strength = float(np.clip(path_curve.get("strength", 0.75), 0.0, 1.0))
+        has_progress = len(path_curve.get("progress", ())) >= 2
+    else:
+        path_roots, path_yaws = build_global_path_spline(start_root, end_root, waypoints, total_frames, start_yaw)
+        path_radii = None
+        path_strength = 0.0
+        has_progress = False
 
     # Reserve `lookahead` frames inside the model's max window_size when chaining (>1 window).
     if total_frames <= window_size:
@@ -360,7 +484,7 @@ def generate_chained_motion(
                     ).to(device)
                 weight_mask[0, -1, 3:9] = 0.45
 
-        # 3b. Build canonical XZ path polyline & soft-waypoint-aware pacing weights for early/mid ODE steps.
+        # 3b. Build canonical XZ path polyline, native Floor Path-XZ weights, and pacing weights.
         win_path_world = path_roots[win_start : gen_end + 1].copy()
         if win_idx > 0:
             # Smoothly blend out any small overlap-start offset over the first 16 frames (no handoff kink).
@@ -372,9 +496,38 @@ def generate_chained_motion(
         win_path_arc = float(
             np.linalg.norm(win_path_world[1:, [0, 2]] - win_path_world[:-1, [0, 2]], axis=-1).sum()
         ) if gen_len >= 2 else 0.0
-        if win_path_arc > 0.25:
+
+        use_curve = path_radii is not None and path_strength > 1e-4
+        if use_curve or win_path_arc > 0.25:
             canon_path_xyz = ((win_path_world - xz0) @ rot_y.T).astype(np.float32)
             canon_path_xz_t: Optional[torch.Tensor] = torch.from_numpy(canon_path_xyz[:, [0, 2]]).unsqueeze(0).to(device)
+
+            # Native Floor Path-XZ conditioning (channels 0 & 2 only; Root Y stays free for crouch/bounce).
+            if use_curve:
+                lf_start = 1 if win_idx == 0 else overlap
+                for lf in range(lf_start, gen_len - 1):
+                    if (win_start + lf) % 4 != 0:
+                        continue
+                    if float(weight_mask[0, lf, 0]) > 0.05 or float(weight_mask[0, lf, 2]) > 0.05:
+                        continue
+                    w_xz = float(np.clip(0.85 * path_strength / max(float(path_radii[win_start + lf]), 0.5), 0.0, 0.90))
+                    if w_xz > 0.05:
+                        keyframe_poses[0, lf, 0] = float(canon_path_xyz[lf, 0])
+                        keyframe_poses[0, lf, 2] = float(canon_path_xyz[lf, 2])
+                        weight_mask[0, lf, 0] = w_xz
+                        weight_mask[0, lf, 2] = w_xz
+
+                win_r = np.clip(0.06 * path_radii[win_start : gen_end + 1] / max(path_strength, 0.25), 0.015, 0.60)
+                corridor_r_arg = torch.from_numpy(win_r.astype(np.float32)).view(1, gen_len, 1).to(device)
+                path_guide_str = 0.75 * path_strength
+                pace_deadzone = 0.08 if has_progress else 0.15
+                pace_guide_str = (0.75 if has_progress else 0.45) * path_strength
+            else:
+                corridor_r_arg = 0.06
+                path_guide_str = 0.75
+                pace_deadzone = 0.15
+                pace_guide_str = 0.45
+
             # Relax along-path pacing gently around softened user waypoints (0.1 < root_w < 1.0).
             pace_w_np = np.ones(gen_len, dtype=np.float32)
             lf_grid = np.arange(gen_len, dtype=np.float32)
@@ -388,6 +541,10 @@ def generate_chained_motion(
         else:
             canon_path_xz_t = None
             pace_weights_t = None
+            corridor_r_arg = 0.06
+            path_guide_str = 0.75
+            pace_deadzone = 0.15
+            pace_guide_str = 0.45
 
         # 3c. Pack canonical 3D end-effector handles and slice per-frame style curves for this window.
         win_eff_targets: Optional[torch.Tensor] = None
@@ -441,10 +598,10 @@ def generate_chained_motion(
             path_xz_m=canon_path_xz_t,
             mean_xz=mean[[0, 2]],
             std_xz=std[[0, 2]],
-            corridor_radius_m=0.06,
-            path_guide_strength=0.75,
-            pace_deadzone_m=0.15,
-            pace_guide_strength=0.45,
+            corridor_radius_m=corridor_r_arg,
+            path_guide_strength=path_guide_str,
+            pace_deadzone_m=pace_deadzone,
+            pace_guide_strength=pace_guide_str,
             pace_weights=pace_weights_t,
         )
         pred_clip = (pred_norm * std + mean)[0, :keep_len]

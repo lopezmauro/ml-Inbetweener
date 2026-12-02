@@ -13,7 +13,7 @@ import json
 import subprocess
 from pathlib import Path
 import bpy
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector, geometry
 
 # Default workspace paths (editable in the UI panel).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
@@ -205,6 +205,136 @@ def _on_style_preset_update(self, context):
 
 def _is_armature(self, obj):
     return obj is not None and obj.type == "ARMATURE"
+
+
+def _is_curve(self, obj):
+    return obj is not None and obj.type == "CURVE"
+
+
+def _find_scene_fcurve(scene, data_path: str):
+    """Finds a Scene F-Curve by data_path across Blender 3.6-4.3 and 4.4+/5.0 Slotted Actions."""
+    ad = scene.animation_data
+    if ad is None or ad.action is None:
+        return None
+    action = ad.action
+    if hasattr(action, "layers") and hasattr(action, "slots"):
+        slot = getattr(ad, "action_slot", None) or next(
+            (sl for sl in action.slots if sl.target_id_type == "SCENE"), None
+        )
+        if slot is not None and len(action.layers) > 0 and len(action.layers[0].strips) > 0:
+            cbag = action.layers[0].strips[0].channelbag(slot)
+            if cbag is not None:
+                return cbag.fcurves.find(data_path)
+        return None
+    return action.fcurves.find(data_path)
+
+
+def _sample_progress_fcurve(scene, settings):
+    """Evaluates keyframed path_progress F-Curve (or returns None for constant arc-length speed)."""
+    fc = _find_scene_fcurve(scene, "inbetweener_settings.path_progress")
+    if fc is None or len(fc.keyframe_points) < 2:
+        return None
+    if not settings.auto_duration:
+        return [round(float(fc.evaluate(f)), 5) for f in range(1, int(settings.frames) + 1)]
+    t0, t1 = fc.range()
+    if t1 <= t0:
+        return None
+    return [round(float(fc.evaluate(t0 + (t1 - t0) * i / 127.0)), 5) for i in range(128)]
+
+
+def _sample_scene_fcurve(scene, prop_name: str, eval_frames: int):
+    fc = _find_scene_fcurve(scene, f"inbetweener_settings.{prop_name}")
+    if fc is None or len(fc.keyframe_points) < 2:
+        return None
+    return [round(float(fc.evaluate(f)), 4) for f in range(1, eval_frames + 1)]
+
+
+def _count_style_fcurves(scene) -> int:
+    props = [k for k, _, _ in ALL_SLIDER_AXES] + ["step_size"]
+    return sum(
+        1
+        for p in props
+        if (fc := _find_scene_fcurve(scene, f"inbetweener_settings.{p}")) is not None
+        and len(fc.keyframe_points) >= 2
+    )
+
+
+def _build_style_controls_payload(scene, settings) -> dict:
+    """Packs current Motion Feel sliders plus any keyframed per-frame F-Curves."""
+    if not settings.auto_duration:
+        eval_frames = int(settings.frames)
+    else:
+        max_key = 0
+        for p in [k for k, _, _ in ALL_SLIDER_AXES] + [f"use_{k}" for k, _, _ in ALL_SLIDER_AXES] + ["step_size"]:
+            fc = _find_scene_fcurve(scene, f"inbetweener_settings.{p}")
+            if fc is not None and len(fc.keyframe_points) >= 2:
+                max_key = max(max_key, int(fc.range()[1]) + 1)
+        eval_frames = min(1200, max(int(scene.frame_end), max_key, 300))
+
+    controls = {}
+    for axis_key, _, _ in ALL_SLIDER_AXES:
+        entry = {
+            "enabled": bool(getattr(settings, f"use_{axis_key}")),
+            "value": float(getattr(settings, axis_key)),
+        }
+        val_curve = _sample_scene_fcurve(scene, axis_key, eval_frames)
+        en_curve = _sample_scene_fcurve(scene, f"use_{axis_key}", eval_frames)
+        if val_curve is not None:
+            entry["values"] = val_curve
+        if en_curve is not None:
+            entry["enabled_values"] = [1 if v >= 0.5 else 0 for v in en_curve]
+        controls[axis_key] = entry
+
+    if settings.step_mode == "SIZE":
+        step_curve = _sample_scene_fcurve(scene, "step_size", eval_frames)
+        if step_curve is not None:
+            controls["step_size"] = {
+                "enabled": True,
+                "value": float(settings.step_size),
+                "values": step_curve,
+            }
+    return controls
+
+
+def sample_blender_curve_bvh(context, curve_obj) -> dict:
+    """Samples a Blender Curve's world XZ path (BVH Y-up meters) and per-point radius."""
+    curve_eval = curve_obj.evaluated_get(context.evaluated_depsgraph_get())
+    mat = curve_eval.matrix_world
+    splines = curve_eval.data.splines
+    if len(splines) == 0:
+        return {"points_xz_m": [], "radii": []}
+
+    spline = splines.active or splines[0]
+    world_pts = []
+    radii = []
+
+    if spline.type == "BEZIER" and len(spline.bezier_points) >= 2:
+        bpts = spline.bezier_points
+        res = max(2, int(spline.resolution_u))
+        pairs = [(bpts[i], bpts[i + 1]) for i in range(len(bpts) - 1)]
+        if spline.use_cyclic_u:
+            pairs.append((bpts[-1], bpts[0]))
+        for seg_idx, (p0, p1) in enumerate(pairs):
+            seg = geometry.interpolate_bezier(p0.co, p0.handle_right, p1.handle_left, p1.co, res + 1)
+            r0, r1 = float(p0.radius), float(p1.radius)
+            start_k = 0 if seg_idx == 0 else 1
+            for k in range(start_k, len(seg)):
+                alpha = k / float(res)
+                world_pts.append(mat @ seg[k])
+                radii.append(r0 + alpha * (r1 - r0))
+    else:
+        mesh = curve_eval.to_mesh()
+        try:
+            world_pts = [mat @ v.co for v in mesh.vertices]
+            radii = [1.0] * len(world_pts)
+        finally:
+            curve_eval.to_mesh_clear()
+
+    points_xz_m = []
+    for wp in world_pts:
+        bvh_p = M_BL_TO_BVH @ wp
+        points_xz_m.append([round(float(bvh_p.x), 5), round(float(bvh_p.z), 5)])
+    return {"points_xz_m": points_xz_m, "radii": [round(r, 4) for r in radii]}
 
 
 def _resolve_path(project_dir: str, rel_or_abs: str) -> Path:
@@ -467,6 +597,24 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     inbetweens: bpy.props.CollectionProperty(type=INBTW_InbetweenPose)
     active_inbetween_idx: bpy.props.IntProperty(name="Active In-Between", default=0)
 
+    path_curve: bpy.props.PointerProperty(name="Path Curve", type=bpy.types.Object, poll=_is_curve)
+    path_strength: bpy.props.FloatProperty(
+        name="Path Follow",
+        default=0.75,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="How tightly the root follows the floor Bézier curve",
+    )
+    path_progress: bpy.props.FloatProperty(
+        name="Progress",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="Optional curve pacing (keyframe in Graph Editor for pauses or speed-ups)",
+    )
+
     style: bpy.props.EnumProperty(name="Preset", items=_get_style_items, update=_on_style_preset_update)
     step_mode: bpy.props.EnumProperty(
         name="Steps",
@@ -618,6 +766,37 @@ class INBTW_OT_ResetAutoMotion(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class INBTW_OT_KeyframeStyle(bpy.types.Operator):
+    bl_idname = "inbetweener.keyframe_style"
+    bl_label = "Keyframe Style"
+    bl_description = "Insert keyframes at the current frame for active Motion Feel sliders and pins"
+
+    def execute(self, context):
+        scene = context.scene
+        s = scene.inbetweener_settings
+        frame = int(scene.frame_current)
+        keyed = 0
+
+        for axis_key, _, _ in ALL_SLIDER_AXES:
+            pinned = bool(getattr(s, f"use_{axis_key}"))
+            has_fc = _find_scene_fcurve(scene, f"inbetweener_settings.{axis_key}") is not None
+            if pinned or has_fc:
+                scene.keyframe_insert(data_path=f"inbetweener_settings.{axis_key}", frame=frame)
+                scene.keyframe_insert(data_path=f"inbetweener_settings.use_{axis_key}", frame=frame)
+                keyed += 1
+
+        if s.step_mode == "SIZE" or _find_scene_fcurve(scene, "inbetweener_settings.step_size") is not None:
+            scene.keyframe_insert(data_path="inbetweener_settings.step_size", frame=frame)
+            keyed += 1
+
+        if keyed == 0:
+            self.report({"WARNING"}, "Pin at least one Motion Feel slider (or select a Preset) first.")
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"Keyframed {keyed} Motion Feel control(s) at frame {frame}.")
+        return {"FINISHED"}
+
+
 class INBTW_OT_SpawnPoseRig(bpy.types.Operator):
     bl_idname = "inbetweener.spawn_pose_rig"
     bl_label = "Spawn Reference Pose Rig"
@@ -668,6 +847,57 @@ class INBTW_OT_RemoveInbetween(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
+    bl_idname = "inbetweener.spawn_path_curve"
+    bl_label = "Spawn Path Curve"
+    bl_description = "Create an editable 3D Bézier floor curve connecting Start, In-Betweens, and End"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        def _pelvis_xy(arm_obj):
+            if arm_obj is None:
+                return Vector((0.0, 0.0, 0.0))
+            root_pb = next((pb for pb in arm_obj.pose.bones if pb.parent is None), None)
+            return (arm_obj.matrix_world @ root_pb.head) if root_pb else arm_obj.matrix_world.translation.copy()
+
+        if s.start_armature and s.end_armature:
+            floor_z = 0.5 * (
+                s.start_armature.matrix_world.translation.z + s.end_armature.matrix_world.translation.z
+            )
+            anchors = [_pelvis_xy(s.start_armature)]
+            anchors.extend(_pelvis_xy(item.armature) for item in s.inbetweens if item.armature is not None)
+            anchors.append(_pelvis_xy(s.end_armature))
+            if len(anchors) == 2:
+                anchors.insert(1, 0.5 * (anchors[0] + anchors[1]))
+        else:
+            floor_z = 0.0
+            anchors = [Vector((0.0, 0.0, 0.0)), Vector((0.0, -1.5, 0.0)), Vector((0.0, -3.0, 0.0))]
+
+        curve_data = bpy.data.curves.new("Motion_Path", type="CURVE")
+        curve_data.dimensions = "3D"
+        curve_data.resolution_u = 16
+        spline = curve_data.splines.new("BEZIER")
+        spline.bezier_points.add(len(anchors) - 1)
+        for idx, pt in enumerate(anchors):
+            bp = spline.bezier_points[idx]
+            bp.co = Vector((pt.x, pt.y, floor_z))
+            bp.handle_left_type = "AUTO"
+            bp.handle_right_type = "AUTO"
+
+        curve_obj = bpy.data.objects.new("Motion_Path", curve_data)
+        curve_obj.show_in_front = True
+        context.collection.objects.link(curve_obj)
+        s.path_curve = curve_obj
+        bpy.ops.object.select_all(action="DESELECT")
+        curve_obj.select_set(True)
+        context.view_layer.objects.active = curve_obj
+        self.report({"INFO"}, f"Spawned '{curve_obj.name}'. Press Tab to edit control points.")
+        return {"FINISHED"}
+
+
 class INBTW_OT_Generate(bpy.types.Operator):
     bl_idname = "inbetweener.generate"
     bl_label = "Generate In-Between Motion"
@@ -707,10 +937,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             if s.use_end_weights
             else None
         )
-        style_controls = {
-            axis_key: {"enabled": bool(getattr(s, f"use_{axis_key}")), "value": float(getattr(s, axis_key))}
-            for axis_key, _, _ in ALL_SLIDER_AXES
-        }
+        style_controls = _build_style_controls_payload(context.scene, s)
 
         existing_obj = bpy.data.objects.get("Generated_Motion")
         reuse_existing = _can_reuse_armature(existing_obj, start_pose["local_rots"].keys())
@@ -744,6 +971,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "end_bone_weights": end_bone_weights,
             "inbetweens": inbetween_payload,
         }
+        if s.path_curve is not None and s.path_strength > 0.0:
+            curve_payload = sample_blender_curve_bvh(context, s.path_curve)
+            if len(curve_payload["points_xz_m"]) >= 2:
+                curve_payload["strength"] = float(s.path_strength)
+                prog = _sample_progress_fcurve(context.scene, s)
+                if prog is not None:
+                    curve_payload["progress"] = prog
+                request_data["path_curve"] = curve_payload
 
         try:
             resp = _WORKER.request(
@@ -847,11 +1082,30 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
             sub.label(text="Constraint Weights (0 = free, 0.5 = soft, 1 = lock):", icon="MOD_ARMATURE")
             _draw_body_weights(sub, item)
 
+        # 3b. Floor Path Curve.
+        box = layout.box()
+        hdr = box.row(align=True)
+        hdr.label(text="Floor Path Curve", icon="CURVE_BEZCURVE")
+        hdr.operator("inbetweener.spawn_path_curve", text="Spawn", icon="ADD")
+        box.prop(s, "path_curve")
+        if s.path_curve is not None:
+            box.prop(s, "path_strength", slider=True)
+            prow = box.row(align=True)
+            prow.prop(s, "path_progress", slider=True)
+            has_prog = _find_scene_fcurve(context.scene, "inbetweener_settings.path_progress")
+            prow.label(text="Keyframed" if (has_prog and len(has_prog.keyframe_points) >= 2) else "Constant")
+            box.label(text="Tab to shape path; Alt+S scales corridor width.", icon="INFO")
+
         # 4. Motion Feel.
         box = layout.box()
         hdr = box.row(align=True)
         hdr.label(text="Motion Feel", icon="FORCE_HARMONIC")
+        hdr.operator("inbetweener.keyframe_style", text="Key", icon="KEY_HLT")
         hdr.operator("inbetweener.reset_auto_motion", text="Auto All", icon="LOOP_BACK")
+
+        curve_count = _count_style_fcurves(context.scene)
+        if curve_count > 0:
+            box.label(text=f"Time-Varying: {curve_count} axis curve(s) active", icon="IPO_BEZIER")
 
         srow = box.row(align=True)
         srow.prop(s, "style")
@@ -907,9 +1161,11 @@ CLASSES = (
     INBTW_OT_StopWorker,
     INBTW_OT_NextVariation,
     INBTW_OT_ResetAutoMotion,
+    INBTW_OT_KeyframeStyle,
     INBTW_OT_SpawnPoseRig,
     INBTW_OT_AddInbetween,
     INBTW_OT_RemoveInbetween,
+    INBTW_OT_SpawnPathCurve,
     INBTW_OT_Generate,
     INBTW_PT_MainPanel,
 )

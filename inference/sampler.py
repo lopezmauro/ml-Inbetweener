@@ -1,6 +1,6 @@
 import math
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 import torch
 
 from core.bvh_io import rot6d_to_mat, write_bvh
@@ -40,13 +40,17 @@ def estimate_transition_frames(
     fps: float = 30.0,
     duration_buffer: float = 1.00,
     waypoint_poses: Optional[Sequence[torch.Tensor]] = None,
+    path_dist_override_m: Optional[float] = None,
 ) -> int:
     """Estimates natural frame count from total XZ path length (including waypoints) and style speed."""
-    path_points = [pose_a] + list(waypoint_poses or []) + [pose_b]
-    dist_m = sum(
-        math.hypot(float(b[0].item() - a[0].item()), float(b[2].item() - a[2].item()))
-        for a, b in zip(path_points[:-1], path_points[1:])
-    )
+    if path_dist_override_m is not None:
+        dist_m = float(path_dist_override_m)
+    else:
+        path_points = [pose_a] + list(waypoint_poses or []) + [pose_b]
+        dist_m = sum(
+            math.hypot(float(b[0].item() - a[0].item()), float(b[2].item() - a[2].item()))
+            for a, b in zip(path_points[:-1], path_points[1:])
+        )
 
     style_stats = dataset_pkg.get("style_stats", {})
     neutral_key = next((k for k in style_stats if k.lower() == "neutral"), None)
@@ -107,7 +111,7 @@ def sample_inbetween_clip(
     path_xz_m: Optional[torch.Tensor] = None,   # (1, M, 2) canonical planned root XZ path in meters
     mean_xz: Optional[torch.Tensor] = None,     # (2,) root [X, Z] normalization mean
     std_xz: Optional[torch.Tensor] = None,      # (2,) root [X, Z] normalization std
-    corridor_radius_m: float = 0.06,
+    corridor_radius_m: Union[float, torch.Tensor] = 0.06,
     path_guide_strength: float = 0.75,
     pace_deadzone_m: float = 0.15,
     pace_guide_strength: float = 0.45,
@@ -141,13 +145,19 @@ def sample_inbetween_clip(
         path_xz_t = path_xz_m.to(device=device, dtype=target_poses_norm.dtype)
         mean_xz_t = mean_xz.to(device=device, dtype=target_poses_norm.dtype).view(1, 1, 2)
         std_xz_t = std_xz.to(device=device, dtype=target_poses_norm.dtype).view(1, 1, 2)
+        corridor_r_t = (
+            corridor_radius_m.to(device=device, dtype=target_poses_norm.dtype)
+            if isinstance(corridor_radius_m, torch.Tensor)
+            else torch.full((1, 1, 1), float(corridor_radius_m), device=device, dtype=target_poses_norm.dtype)
+        )
         tan_raw = torch.zeros_like(path_xz_t)
         if path_xz_t.shape[1] >= 2:
             tan_raw[:, 1:-1] = path_xz_t[:, 2:] - path_xz_t[:, :-2]
             tan_raw[:, 0] = path_xz_t[:, 1] - path_xz_t[:, 0]
             tan_raw[:, -1] = path_xz_t[:, -1] - path_xz_t[:, -2]
         tan_norm = torch.linalg.norm(tan_raw, dim=-1, keepdim=True)
-        path_tan_t = torch.where(tan_norm > 1e-5, tan_raw / tan_norm.clamp(min=1e-5), torch.zeros_like(tan_raw))
+        is_moving = tan_norm > 1e-5
+        path_tan_t = torch.where(is_moving, tan_raw / tan_norm.clamp(min=1e-5), torch.zeros_like(tan_raw))
         use_along_pace = pace_guide_strength > 0.0 and path_xz_t.shape[1] == target_poses_norm.shape[1]
         pace_w_t = (
             pace_weights.to(device=device, dtype=target_poses_norm.dtype)
@@ -202,15 +212,24 @@ def sample_inbetween_clip(
             closest_xz_m = _project_xz_onto_polyline(pred_xz_m, path_xz_t)
             err_vec = pred_xz_m - closest_xz_m
             err_dist = torch.linalg.norm(err_vec, dim=-1, keepdim=True)
-            excess = (err_dist - corridor_radius_m).clamp(min=0.0)
+            excess = (err_dist - corridor_r_t).clamp(min=0.0)
             clamped_xz_m = pred_xz_m - err_vec * (excess / err_dist.clamp(min=1e-6))
             guided_xz_m = pred_xz_m + guide_alpha * (clamped_xz_m - pred_xz_m)
 
             if use_along_pace and progress_scalar < 0.65:
                 pace_alpha = pace_guide_strength if progress_scalar < 0.45 else pace_guide_strength * ((0.65 - progress_scalar) / 0.20)
+                # Along-tangent pacing when moving; radial pull toward path_xz_t when paused (tan_norm <= 1e-5).
                 along_signed = ((guided_xz_m - path_xz_t) * path_tan_t).sum(dim=-1, keepdim=True)
                 along_excess = (along_signed.abs() - pace_deadzone_m).clamp(min=0.0)
-                guided_xz_m = guided_xz_m - (pace_alpha * pace_w_t) * torch.sign(along_signed) * along_excess * path_tan_t
+                along_corr = torch.sign(along_signed) * along_excess * path_tan_t
+
+                pause_delta = guided_xz_m - path_xz_t
+                pause_dist = torch.linalg.norm(pause_delta, dim=-1, keepdim=True)
+                pause_excess = (pause_dist - pace_deadzone_m).clamp(min=0.0)
+                pause_corr = pause_delta * (pause_excess / pause_dist.clamp(min=1e-6))
+
+                pace_corr = torch.where(is_moving, along_corr, pause_corr)
+                guided_xz_m = guided_xz_m - (pace_alpha * pace_w_t) * pace_corr
 
             guided_xz_norm = (guided_xz_m - mean_xz_t) / std_xz_t
             pred_clean = pred_clean.clone()

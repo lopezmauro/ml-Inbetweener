@@ -666,6 +666,15 @@ def sample_per_frame_style_mask(
     return axis_mask.unsqueeze(1) * valid_mask.float()
 
 
+def _fit_curve_length(values: Sequence[float], target_len: int) -> np.ndarray:
+    """Slices or edge-pads a 1D per-frame curve to match `target_len` frames."""
+    arr = np.asarray(values, dtype=np.float32).reshape(-1)
+    if len(arr) >= target_len:
+        return arr[:target_len]
+    pad = np.full(target_len - len(arr), float(arr[-1]), dtype=np.float32)
+    return np.concatenate([arr, pad], axis=0)
+
+
 def build_style_tensors_from_controls(
     axis_names: Sequence[str],
     norm_stats: Optional[Dict[str, object]],
@@ -677,12 +686,14 @@ def build_style_tensors_from_controls(
     target_steps: int = 0,
     path_dist_m: float = 0.0,
     duration_sec: float = 1.0,
+    num_frames: int = 0,
     device: Optional[torch.device] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, str]:
-    """Builds (style_vec (1, K), style_mask (1, K), summary_str) from preset + per-axis overrides.
+    """Builds (style_vec, style_mask, summary_str) as (1, K) or time-varying (1, N, K).
 
     Precedence:
-      1. If style_controls is provided (e.g. from Blender UI), each axis's {enabled, value} is read directly.
+      1. If style_controls is provided (e.g. from Blender UI), each axis's {enabled, value}
+         and optional per-frame {values, enabled_values} curves are read directly.
       2. Otherwise, if preset_name matches a known preset, all axes load that preset's coordinates.
       3. Explicit step_mode ('auto' | 'size' | 'count') overrides the step_size axis cleanly.
     """
@@ -690,14 +701,25 @@ def build_style_tensors_from_controls(
     clip_z = float(norm_stats.get("clip_z", STYLE_CLIP_Z)) if norm_stats else float(STYLE_CLIP_Z)
     vec = np.zeros(num_axes, dtype=np.float32)
     mask = np.zeros(num_axes, dtype=np.float32)
+    curve_vecs: Dict[int, np.ndarray] = {}
+    curve_masks: Dict[int, np.ndarray] = {}
 
     resolved_preset: Optional[str] = None
     if style_controls is not None:
         for idx, name in enumerate(axis_names):
             ctrl = style_controls.get(name)
-            if isinstance(ctrl, dict) and bool(ctrl.get("enabled", False)):
-                vec[idx] = float(np.clip(float(ctrl.get("value", 0.0)), -clip_z, clip_z))
-                mask[idx] = 1.0
+            if not isinstance(ctrl, dict):
+                continue
+            has_en_curve = num_frames > 0 and isinstance(ctrl.get("enabled_values"), (list, tuple)) and len(ctrl["enabled_values"]) >= 2
+            enabled = bool(ctrl.get("enabled", False))
+            if not enabled and not has_en_curve:
+                continue
+            vec[idx] = float(np.clip(float(ctrl.get("value", 0.0)), -clip_z, clip_z))
+            mask[idx] = 1.0
+            if num_frames > 0 and isinstance(ctrl.get("values"), (list, tuple)) and len(ctrl["values"]) >= 2:
+                curve_vecs[idx] = np.clip(_fit_curve_length(ctrl["values"], num_frames), -clip_z, clip_z)
+            if has_en_curve:
+                curve_masks[idx] = (np.asarray(_fit_curve_length(ctrl["enabled_values"], num_frames)) > 0.5).astype(np.float32)
     elif preset_name and preset_name.lower() not in ("none", "auto", "custom"):
         preset_map = presets or {}
         # Case-insensitive lookup for convenience.
@@ -717,9 +739,14 @@ def build_style_tensors_from_controls(
         if mode_low == "auto" and style_controls is not None:
             vec[step_idx] = 0.0
             mask[step_idx] = 0.0
+            curve_vecs.pop(step_idx, None)
+            curve_masks.pop(step_idx, None)
         elif mode_low == "size":
             vec[step_idx] = float(np.clip(float(step_size_val), -clip_z, clip_z))
             mask[step_idx] = 1.0
+            step_ctrl = style_controls.get("step_size") if isinstance(style_controls, dict) else None
+            if num_frames > 0 and isinstance(step_ctrl, dict) and isinstance(step_ctrl.get("values"), (list, tuple)) and len(step_ctrl["values"]) >= 2:
+                curve_vecs[step_idx] = np.clip(_fit_curve_length(step_ctrl["values"], num_frames), -clip_z, clip_z)
         elif mode_low == "count" and target_steps > 0 and norm_stats is not None:
             vec[step_idx] = target_steps_to_step_size_z(
                 target_steps=float(target_steps),
@@ -728,6 +755,30 @@ def build_style_tensors_from_controls(
                 norm_stats=norm_stats,
             )
             mask[step_idx] = 1.0
+            curve_vecs.pop(step_idx, None)
+            curve_masks.pop(step_idx, None)
+
+    is_time_varying = num_frames > 0 and (bool(curve_vecs) or bool(curve_masks))
+    if is_time_varying:
+        vec_seq = np.repeat(vec[None, :], num_frames, axis=0)
+        mask_seq = np.repeat(mask[None, :], num_frames, axis=0)
+        for idx, arr in curve_vecs.items():
+            vec_seq[:, idx] = arr
+        for idx, arr in curve_masks.items():
+            mask_seq[:, idx] = arr
+        vec_t = torch.from_numpy(vec_seq).unsqueeze(0).to(device=device)
+        mask_t = torch.from_numpy(mask_seq).unsqueeze(0).to(device=device)
+        active_axes = [
+            f"{name}{'*' if (i in curve_vecs or i in curve_masks) else ''}"
+            for i, name in enumerate(axis_names)
+            if mask_seq[:, i].max() > 0.5
+        ]
+        summary = (
+            "Auto (unconditional)"
+            if not active_axes
+            else f"Curves: {', '.join(active_axes[:4])}" + (f" (+{len(active_axes) - 4})" if len(active_axes) > 4 else "")
+        )
+        return vec_t, mask_t, summary
 
     active_parts = [f"{name}={vec[i]:+.2f}" for i, name in enumerate(axis_names) if mask[i] > 0.5]
     if not active_parts:
