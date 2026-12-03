@@ -16,10 +16,10 @@ from pathlib import Path
 import bpy
 from mathutils import Matrix, Quaternion, Vector, geometry
 
-# Default workspace paths (editable in the UI panel).
+# Default workspace paths (editable in Settings tab).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
-DEFAULT_DATA_PT = r"data\forward_style_v2.pt"
-DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan_v4_handles\best.pt"
+DEFAULT_DATA_PT = r"data\full_100style_lafan.pt"
+DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan\best.pt"
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -75,10 +75,38 @@ ADVANCED_MOTION_AXES = (
 )
 ALL_SLIDER_AXES = PRIMARY_MOTION_AXES + ADVANCED_MOTION_AXES
 
-# Dynamic EnumProperty items & presets (populated from Dataset .pt via Refresh Styles).
-_STYLE_ITEMS = [("None", "Auto (None)", "Unpin all axes — let keyframes and speed drive locomotion")]
-_STYLE_PRESETS = {}
+# Curated generic Motion Feel presets backed by high-SNR clusters in the 11D style space.
+# Only each preset's defining axes are pinned; all other axes stay on Auto.
+CURATED_FEEL_PRESETS = (
+    ("None", "Auto (None)", "Unpin all axes — let keyframes and speed drive locomotion", {}),
+    ("HappySkip", "Happy / Skip", "Light, buoyant skipping feel", {"bounce": 2.2, "foot_lift": 2.1, "crouch": 1.3, "arm_energy": 1.5}),
+    ("Marching", "Marching", "Crisp, high-arm upright march", {"arm_energy": 2.5, "body_energy": 2.1, "foot_lift": 1.8, "torso_lean": -0.8}),
+    ("HighKnees", "High Knees", "Exaggerated playful knee lift", {"foot_lift": 2.5, "body_energy": 2.3, "crouch": 0.9}),
+    ("HopBouncy", "Hop / Bouncy", "Springy, high-bounce short hops", {"bounce": 2.5, "body_energy": 1.8, "stiffness": 1.4, "step_size": -1.4}),
+    ("ProudStrut", "Proud / Strut", "Chest-up, fluid confident strut", {"torso_lean": -1.4, "stiffness": -0.9, "arm_energy": 0.6, "sway": 0.6}),
+    ("SwaggerLoose", "Swagger / Loose", "Loose shoulder roll and relaxed flow", {"sway": 2.2, "stiffness": -1.2, "torso_lean": -0.6, "step_size": 0.6}),
+    ("AngryDrive", "Angry / Heavy Drive", "Aggressive arm drive and heavy planted feet", {"arm_energy": 2.2, "body_energy": 0.8, "foot_lift": -0.5, "bounce": -0.3}),
+    ("Depressed", "Depressed / Slumped", "Low energy, flat heavy shuffle", {"body_energy": -0.8, "arm_energy": -0.8, "bounce": -0.5, "foot_lift": -0.5, "torso_lean": 0.6}),
+    ("OldHunched", "Old / Hunched", "Forward hunch with short careful steps", {"torso_lean": 2.5, "step_size": -0.7, "arm_energy": -0.6, "stance_width": -0.6}),
+    ("SneakyCrouch", "Sneaky / Crouched", "Low crouched hips and forward stealth lean", {"crouch": -1.8, "torso_lean": 2.2, "arm_energy": -0.7, "body_energy": -0.5}),
+    ("TiptoeLight", "Tiptoe / Light", "Tall on-toes balance with quiet arms", {"crouch": 1.5, "stiffness": 0.5, "arm_energy": -0.5, "step_size": -0.3}),
+    ("RoboticStiff", "Robotic / Stiff", "Rigid, short clipped mechanical steps", {"stiffness": 0.9, "step_size": -1.3, "body_energy": -0.6, "foot_lift": -0.6, "bounce": -0.5}),
+    ("WideHeavy", "Wide / Heavy Stance", "Broad, grounded wide-legged gait", {"stance_width": 2.5, "stiffness": 0.8, "arm_energy": -0.5, "body_energy": -0.5}),
+    ("BigStrides", "Big Strides", "Long, deep lunging strides", {"step_size": 1.0, "crouch": -1.3, "bounce": 1.0}),
+    ("LimpLeft", "Limp (Favor Left)", "Asymmetric gait favoring the left leg", {"asymmetry": -1.2, "stiffness": 0.8, "foot_lift": -0.5, "body_energy": -0.5}),
+    ("LimpRight", "Limp (Favor Right)", "Asymmetric gait favoring the right leg", {"asymmetry": 1.2, "stiffness": 0.8, "foot_lift": -0.5, "body_energy": -0.5}),
+)
+FEEL_ENUM_ITEMS = [(key, label, desc) for key, label, desc, _ in CURATED_FEEL_PRESETS]
+FEEL_PRESET_MAP = {key: coords for key, _, _, coords in CURATED_FEEL_PRESETS}
 _UPDATING_PRESET = False
+
+UI_TAB_ITEMS = [
+    ("POSES", "Poses", "Start, End, and In-Between pose armatures"),
+    ("GUIDES", "Guides", "3D Effector Handles and Floor Path Curve"),
+    ("FEEL", "Feel", "Curated Motion Feel presets and continuous sliders"),
+    ("MAPPING", "Mapping", "Custom rig control mapping (retargeting scaffold)"),
+    ("SETTINGS", "Settings", "Timing, sampling, model paths, and worker control"),
+]
 
 
 class _WarmWorkerClient:
@@ -173,8 +201,37 @@ _WORKER = _WarmWorkerClient()
 atexit.register(_WORKER.stop)
 
 
-def _get_style_items(self, context):
-    return _STYLE_ITEMS
+def _ensure_worker_warm(s) -> bool:
+    """Starts the persistent worker (if idle) and preloads dataset metadata + checkpoint once."""
+    if _WORKER.is_alive():
+        return True
+    data_pt = _resolve_path(s.project_dir, s.data_pt)
+    ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
+    if not data_pt.exists() or not ckpt_pt.exists():
+        s.last_status = "Set valid Dataset & Checkpoint in Settings"
+        return False
+    try:
+        resp = _WORKER.request(
+            s.python_exe,
+            s.project_dir,
+            {
+                "cmd": "preload",
+                "data_pt": str(data_pt),
+                "ckpt_pt": str(ckpt_pt),
+                "device": s.worker_device.lower(),
+            },
+        )
+        s.last_status = f"Worker warm on {str(resp.get('device', '')).upper()} ({resp.get('elapsed_ms', 0):.0f}ms)"
+        return True
+    except Exception as exc:
+        s.last_status = f"Worker error: {str(exc)[:100]}"
+        return False
+
+
+def _on_ui_tab_update(self, context):
+    """Auto-warms the background worker as soon as the user switches to the Feel tab."""
+    if self.ui_tab == "FEEL" and not _WORKER.is_alive():
+        _ensure_worker_warm(self)
 
 
 def _make_auto_pin_cb(pin_prop_name: str):
@@ -185,36 +242,26 @@ def _make_auto_pin_cb(pin_prop_name: str):
     return _cb
 
 
-def _apply_preset_to_settings(settings, preset_name: str) -> None:
-    """Populates continuous motion sliders from a preset centroid (or unpins all on 'None')."""
+def _apply_preset_to_settings(settings, preset_key: str) -> None:
+    """Applies a curated Motion Feel preset, pinning only its defining axes and leaving others Auto."""
     global _UPDATING_PRESET
     _UPDATING_PRESET = True
     try:
-        if preset_name.lower() in ("none", "auto"):
-            for axis_key, _, _ in ALL_SLIDER_AXES:
-                setattr(settings, f"use_{axis_key}", False)
+        coords = FEEL_PRESET_MAP.get(preset_key, {})
+        for axis_key, _, _ in ALL_SLIDER_AXES:
+            if axis_key in coords:
+                setattr(settings, axis_key, max(-2.5, min(2.5, float(coords[axis_key]))))
+                setattr(settings, f"use_{axis_key}", True)
+            else:
                 setattr(settings, axis_key, 0.0)
-            settings.step_mode = "AUTO"
+                setattr(settings, f"use_{axis_key}", False)
+
+        if "step_size" in coords:
+            settings.step_size = max(-2.5, min(2.5, float(coords["step_size"])))
+            settings.step_mode = "SIZE"
+        else:
             settings.step_size = 0.0
-            return
-
-        coords = _STYLE_PRESETS.get(preset_name)
-        if not coords:
-            return
-
-        for axis_key, _, _ in PRIMARY_MOTION_AXES:
-            val = float(coords.get(axis_key, 0.0))
-            setattr(settings, axis_key, max(-2.5, min(2.5, val)))
-            setattr(settings, f"use_{axis_key}", True)
-
-        for axis_key, _, _ in ADVANCED_MOTION_AXES:
-            val = float(coords.get(axis_key, 0.0))
-            setattr(settings, axis_key, max(-2.5, min(2.5, val)))
-            setattr(settings, f"use_{axis_key}", abs(val) >= 0.75)
-
-        step_val = float(coords.get("step_size", 0.0))
-        settings.step_size = max(-2.5, min(2.5, step_val))
-        settings.step_mode = "SIZE" if abs(step_val) >= 0.85 else "AUTO"
+            settings.step_mode = "AUTO"
     finally:
         _UPDATING_PRESET = False
 
@@ -705,6 +752,21 @@ class INBTW_EffectorHandle(bpy.types.PropertyGroup):
     weight: bpy.props.FloatProperty(name="Weight", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
 
 
+class INBTW_RigMappingItem(bpy.types.PropertyGroup):
+    """Maps one canonical model bone or effector to a bone/control on an arbitrary target rig."""
+
+    canonical_bone: bpy.props.StringProperty(name="Model Bone", default="")
+    target_bone: bpy.props.StringProperty(name="Target Control", default="")
+    drive_mode: bpy.props.EnumProperty(
+        name="Drive",
+        items=[
+            ("FK", "FK Rotation", "Retarget local bone rotation onto the target rig bone"),
+            ("IK", "IK Target", "Drive a world-space IK controller with the effector position"),
+        ],
+        default="FK",
+    )
+
+
 def _on_regen_start_update(self, context):
     if self.regen_start >= self.regen_end:
         self.regen_end = min(1200, self.regen_start + 1)
@@ -716,7 +778,12 @@ def _on_regen_end_update(self, context):
 
 
 class INBTW_Settings(bpy.types.PropertyGroup):
-    show_paths: bpy.props.BoolProperty(name="Paths & Model Setup", default=False)
+    ui_tab: bpy.props.EnumProperty(
+        name="Tab",
+        items=UI_TAB_ITEMS,
+        default="POSES",
+        update=_on_ui_tab_update,
+    )
     python_exe: bpy.props.StringProperty(
         name="Python",
         default=r"C:\Users\vince\AppData\Local\Microsoft\WindowsApps\python.exe",
@@ -768,7 +835,7 @@ class INBTW_Settings(bpy.types.PropertyGroup):
         description="Optional curve pacing (keyframe in Graph Editor for pauses or speed-ups)",
     )
 
-    style: bpy.props.EnumProperty(name="Preset", items=_get_style_items, update=_on_style_preset_update)
+    style: bpy.props.EnumProperty(name="Preset", items=FEEL_ENUM_ITEMS, default="None", update=_on_style_preset_update)
     step_mode: bpy.props.EnumProperty(
         name="Steps",
         items=[
@@ -782,6 +849,21 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     target_steps: bpy.props.IntProperty(name="Target Steps", default=4, min=1, max=40)
     show_advanced_motion: bpy.props.BoolProperty(name="Advanced Motion", default=False)
 
+    # Future rig retargeting / control mapping state.
+    use_rig_mapping: bpy.props.BoolProperty(
+        name="Enable Target Rig Mapping",
+        default=False,
+        description="Retarget generated motion onto a custom rig instead of the canonical skeleton",
+    )
+    target_rig: bpy.props.PointerProperty(
+        name="Target Rig",
+        type=bpy.types.Object,
+        poll=_is_armature,
+        description="Custom character armature to map model joints/effectors onto",
+    )
+    rig_mappings: bpy.props.CollectionProperty(type=INBTW_RigMappingItem)
+    active_mapping_idx: bpy.props.IntProperty(name="Active Mapping", default=0)
+
     auto_duration: bpy.props.BoolProperty(name="Auto Duration", default=True)
     duration_scale: bpy.props.FloatProperty(name="Timing Scale", default=1.0, min=0.5, max=1.5)
     frames: bpy.props.IntProperty(name="Frames", default=72, min=16, max=1200)
@@ -794,6 +876,11 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     boundary_ease: bpy.props.BoolProperty(name="Smooth Boundary Easing", default=True)
     ease_frames: bpy.props.IntProperty(name="Ease Frames", default=6, min=2, max=16)
     foot_ik: bpy.props.BoolProperty(name="Foot-Lock IK", default=True)
+    use_regen_range: bpy.props.BoolProperty(
+        name="Range",
+        default=False,
+        description="Regenerate only the Start-End frame range on Generated_Motion instead of the full clip",
+    )
     regen_start: bpy.props.IntProperty(
         name="Start", default=16, min=1, max=1199, update=_on_regen_start_update,
         description="First frame to locally regenerate on Generated_Motion",
@@ -837,76 +924,10 @@ class INBTW_UL_Handles(bpy.types.UIList):
         row.label(text=f"{eff_lbl}: {tgt_name} [{span_txt}{ease_txt}, {item.weight:.2f}]", icon="EMPTY_DATA")
 
 
-class INBTW_OT_RefreshStyles(bpy.types.Operator):
-    bl_idname = "inbetweener.refresh_styles"
-    bl_label = "Refresh Styles"
-    bl_description = "Load available continuous style presets from Dataset (.pt) via warm worker"
-
-    def execute(self, context):
-        global _STYLE_ITEMS, _STYLE_PRESETS
-        s = context.scene.inbetweener_settings
-        data_pt = _resolve_path(s.project_dir, s.data_pt)
-        if not data_pt.exists():
-            self.report({"ERROR"}, f"Missing dataset:\n{data_pt}")
-            return {"CANCELLED"}
-
-        try:
-            info = _WORKER.request(
-                s.python_exe,
-                s.project_dir,
-                {"cmd": "list_styles", "data_pt": str(data_pt)},
-            )
-        except Exception as exc:
-            self.report({"ERROR"}, f"Style load failed: {str(exc)[:220]}")
-            return {"CANCELLED"}
-
-        styles = info.get("styles", ["None"])
-        _STYLE_ITEMS = [(st, "Auto (None)" if st == "None" else st, f"{st} preset") for st in styles]
-        _STYLE_PRESETS = info.get("style_presets", {})
-        s.last_status = f"Loaded {len(styles) - 1} presets ({_WORKER.status})"
-        self.report({"INFO"}, s.last_status)
-        return {"FINISHED"}
-
-
-class INBTW_OT_WarmWorker(bpy.types.Operator):
-    bl_idname = "inbetweener.warm_worker"
-    bl_label = "Warm Up Worker"
-    bl_description = "Preload dataset metadata and checkpoint weights into the persistent background worker"
-
-    def execute(self, context):
-        s = context.scene.inbetweener_settings
-        data_pt = _resolve_path(s.project_dir, s.data_pt)
-        ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
-        if not data_pt.exists() or not ckpt_pt.exists():
-            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
-            return {"CANCELLED"}
-
-        try:
-            resp = _WORKER.request(
-                s.python_exe,
-                s.project_dir,
-                {
-                    "cmd": "preload",
-                    "data_pt": str(data_pt),
-                    "ckpt_pt": str(ckpt_pt),
-                    "device": s.worker_device.lower(),
-                },
-            )
-        except Exception as exc:
-            self.report({"ERROR"}, f"Worker preload failed: {str(exc)[:220]}")
-            return {"CANCELLED"}
-
-        eff_n = int(resp.get("num_effectors", 0))
-        eff_tag = f", {eff_n} handles" if eff_n > 0 else ""
-        s.last_status = f"Worker warm on {str(resp.get('device', '')).upper()} ({resp.get('elapsed_ms', 0):.0f}ms{eff_tag})"
-        self.report({"INFO"}, s.last_status)
-        return {"FINISHED"}
-
-
 class INBTW_OT_StopWorker(bpy.types.Operator):
     bl_idname = "inbetweener.stop_worker"
-    bl_label = "Stop Worker"
-    bl_description = "Shut down the background inference worker and release RAM/VRAM"
+    bl_label = "Stop Worker (Free VRAM)"
+    bl_description = "Shut down the background inference worker and release RAM/VRAM (auto-restarts on next Generate)"
 
     def execute(self, context):
         _WORKER.stop()
@@ -915,15 +936,21 @@ class INBTW_OT_StopWorker(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class INBTW_OT_NextVariation(bpy.types.Operator):
-    bl_idname = "inbetweener.next_variation"
-    bl_label = "Next Seed"
-    bl_description = "Increment RandomSeed by 1 and regenerate immediately"
+class INBTW_OT_SyncPreviewRange(bpy.types.Operator):
+    bl_idname = "inbetweener.sync_preview_range"
+    bl_label = "Sync Range"
+    bl_description = "Copy Blender's timeline preview range (or scene range) into Start/End"
 
     def execute(self, context):
-        s = context.scene.inbetweener_settings
-        s.seed = (int(s.seed) + 1) % 1000000
-        return bpy.ops.inbetweener.generate()
+        scene = context.scene
+        s = scene.inbetweener_settings
+        if scene.use_preview_range:
+            r0, r1 = int(scene.frame_preview_start), int(scene.frame_preview_end)
+        else:
+            r0, r1 = int(scene.frame_start), int(scene.frame_end)
+        s.regen_start = max(1, min(1199, r0))
+        s.regen_end = max(s.regen_start + 1, min(1200, r1))
+        return {"FINISHED"}
 
 
 class INBTW_OT_ResetAutoMotion(bpy.types.Operator):
@@ -1309,7 +1336,7 @@ def _build_inference_request(
         "write_bvh": bool(write_bvh),
         "return_motion_data": True,
         "device": s.worker_device.lower(),
-        "style": s.style,
+        "style": "None",
         "style_controls": style_controls,
         "step_mode": s.step_mode.lower(),
         "step_size": float(s.step_size),
@@ -1353,14 +1380,119 @@ def _build_inference_request(
 
 class INBTW_OT_Generate(bpy.types.Operator):
     bl_idname = "inbetweener.generate"
-    bl_label = "Generate In-Between Motion"
+    bl_label = "Generate Motion"
+    bl_description = "Generate full clip or locally regenerate the selected Start-End frame range (auto-warms worker)"
+
+    increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+
+    def _run_range_regen(self, context, s, data_pt: Path, ckpt_pt: Path, out_bvh: Path):
+        scene = context.scene
+        gen_obj = bpy.data.objects.get("Generated_Motion")
+        if gen_obj is None or gen_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "Generate a full clip first before using Range mode.")
+            return {"CANCELLED"}
+
+        act_start, act_end = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
+        if act_end <= act_start:
+            self.report({"ERROR"}, f"Generated_Motion has invalid frame range F{act_start}-F{act_end}.")
+            return {"CANCELLED"}
+        p_start = max(act_start, min(act_end - 1, int(s.regen_start)))
+        p_end = max(p_start + 1, min(act_end, int(s.regen_end)))
+
+        overlap_pad = max(4, int(s.chain_overlap))
+        pad_pre = min(overlap_pad, p_start - act_start)
+        pad_post = min(overlap_pad, act_end - p_end)
+        while (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and (
+            pad_pre < p_start - act_start or pad_post < act_end - p_end
+        ):
+            if pad_pre < p_start - act_start:
+                pad_pre += 1
+            if (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and pad_post < act_end - p_end:
+                pad_post += 1
+
+        span_start = p_start - pad_pre
+        span_end = p_end + pad_post
+        span_len = span_end - span_start + 1
+
+        orig_frame = int(scene.frame_current)
+        inbetween_payload = []
+        try:
+            scene.frame_set(span_start)
+            start_pose = extract_armature_pose_bvh(context, gen_obj)
+            scene.frame_set(span_end)
+            end_pose = extract_armature_pose_bvh(context, gen_obj)
+
+            lock_frames = list(range(span_start + 1, p_start)) + list(range(p_end + 1, span_end))
+            for lf_global in lock_frames:
+                scene.frame_set(lf_global)
+                inbetween_payload.append({
+                    "pose": extract_armature_pose_bvh(context, gen_obj),
+                    "auto_frame": False,
+                    "frame": lf_global - span_start + 1,
+                    "root_weight": 1.0,
+                    "bone_weights": None,
+                })
+        finally:
+            scene.frame_set(orig_frame)
+
+        for item in s.inbetweens:
+            if item.armature is not None and (not item.auto_frame) and (p_start <= int(item.frame) <= p_end):
+                pose_data = extract_armature_pose_bvh(context, item.armature)
+                inbetween_payload.append({
+                    "pose": pose_data,
+                    "auto_frame": False,
+                    "frame": int(item.frame) - span_start + 1,
+                    "root_weight": float(item.root_weight),
+                    "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
+                })
+
+        style_controls = _build_style_controls_payload(scene, s, frame_start=span_start, frame_end=span_end)
+        request_data = _build_inference_request(
+            context=context,
+            s=s,
+            data_pt=data_pt,
+            ckpt_pt=ckpt_pt,
+            out_bvh=out_bvh,
+            write_bvh=False,
+            start_pose=start_pose,
+            end_pose=end_pose,
+            end_root_weight=1.0,
+            end_bone_weights=None,
+            inbetween_payload=inbetween_payload,
+            style_controls=style_controls,
+            frames_override=span_len,
+            curve_frame_range=(span_start, span_end, act_start, act_end),
+            handle_range=(p_start, p_end, span_start),
+        )
+
+        try:
+            resp = _WORKER.request(
+                s.python_exe,
+                s.project_dir,
+                {"cmd": "infer", "request": request_data},
+            )
+        except Exception as exc:
+            s.last_status = "Error (see System Console)"
+            self.report({"ERROR"}, f"Range re-gen failed: {str(exc)[:220]}")
+            return {"CANCELLED"}
+
+        motion_data = resp.get("motion")
+        if motion_data is None:
+            self.report({"ERROR"}, "Worker did not return motion payload.")
+            return {"CANCELLED"}
+
+        bake_motion_to_armature(
+            context, gen_obj, motion_data, span_start=span_start, keep_start=p_start, keep_end=p_end
+        )
+        scene.frame_set(orig_frame)
+
+        elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
+        s.last_status = f"Spliced F{p_start}-F{p_end} ({span_len}f ctx) in {elapsed_s:.2f}s"
+        self.report({"INFO"}, s.last_status)
+        return {"FINISHED"}
 
     def execute(self, context):
         s = context.scene.inbetweener_settings
-        if s.start_armature is None or s.end_armature is None:
-            self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons.")
-            return {"CANCELLED"}
-
         proj = Path(s.project_dir)
         data_pt = _resolve_path(s.project_dir, s.data_pt)
         ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
@@ -1370,6 +1502,21 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         if not data_pt.exists() or not ckpt_pt.exists():
             self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
+            return {"CANCELLED"}
+
+        if self.increment_seed:
+            s.seed = (int(s.seed) + 1) % 1000000
+
+        # Auto-warm the background worker on first press if it isn't alive yet.
+        if not _WORKER.is_alive() and not _ensure_worker_warm(s):
+            self.report({"ERROR"}, s.last_status)
+            return {"CANCELLED"}
+
+        if s.use_regen_range:
+            return self._run_range_regen(context, s, data_pt, ckpt_pt, out_bvh)
+
+        if s.start_armature is None or s.end_armature is None:
+            self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons in the Poses tab.")
             return {"CANCELLED"}
 
         start_pose = extract_armature_pose_bvh(context, s.start_armature)
@@ -1446,137 +1593,194 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
         win_suffix = f", {gen_windows}w" if gen_windows > 1 else ""
-        s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s ({resp.get('style', s.style)}{win_suffix})"
+        s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s{win_suffix}"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
 
 
-class INBTW_OT_RegenRange(bpy.types.Operator):
-    bl_idname = "inbetweener.regen_range"
-    bl_label = "Re-Gen Range"
-    bl_description = "Locally regenerate only the Start-End frame range on Generated_Motion using hard overlap locks"
+# --- Main Sidebar Panel (Tabbed Layout) ---
 
-    increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+def _draw_tab_poses(layout, s):
+    """Tab 1: Boundary poses, pose rig spawner, and weighted In-Between poses."""
+    box = layout.box()
+    hdr = box.row(align=True)
+    hdr.label(text="Boundary Poses", icon="KEYFRAME_HLT")
+    hdr.operator("inbetweener.spawn_pose_rig", text="Spawn Rig", icon="OUTLINER_OB_ARMATURE")
+    box.prop(s, "start_armature")
+    box.prop(s, "end_armature")
+    box.prop(s, "use_end_weights")
+    if s.use_end_weights:
+        _draw_body_weights(box.box(), s, prefix="end_")
 
-    def execute(self, context):
-        scene = context.scene
-        s = scene.inbetweener_settings
-        gen_obj = bpy.data.objects.get("Generated_Motion")
-        if gen_obj is None or gen_obj.type != "ARMATURE":
-            self.report({"ERROR"}, "Generate motion first before locally regenerating a range.")
-            return {"CANCELLED"}
-
-        data_pt = _resolve_path(s.project_dir, s.data_pt)
-        ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
-        out_bvh = Path(s.project_dir) / "outputs" / "pred_blender.bvh"
-        if not data_pt.exists() or not ckpt_pt.exists():
-            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
-            return {"CANCELLED"}
-
-        act_start, act_end = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
-        if act_end <= act_start:
-            self.report({"ERROR"}, f"Generated_Motion has invalid frame range F{act_start}-F{act_end}.")
-            return {"CANCELLED"}
-        p_start = max(act_start, min(act_end - 1, int(s.regen_start)))
-        p_end = max(p_start + 1, min(act_end, int(s.regen_end)))
-
-        overlap_pad = max(4, int(s.chain_overlap))
-        pad_pre = min(overlap_pad, p_start - act_start)
-        pad_post = min(overlap_pad, act_end - p_end)
-        while (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and (
-            pad_pre < p_start - act_start or pad_post < act_end - p_end
-        ):
-            if pad_pre < p_start - act_start:
-                pad_pre += 1
-            if (p_end + pad_post) - (p_start - pad_pre) + 1 < 24 and pad_post < act_end - p_end:
-                pad_post += 1
-
-        span_start = p_start - pad_pre
-        span_end = p_end + pad_post
-        span_len = span_end - span_start + 1
-
-        orig_frame = int(scene.frame_current)
-        inbetween_payload = []
-        try:
-            scene.frame_set(span_start)
-            start_pose = extract_armature_pose_bvh(context, gen_obj)
-            scene.frame_set(span_end)
-            end_pose = extract_armature_pose_bvh(context, gen_obj)
-
-            lock_frames = list(range(span_start + 1, p_start)) + list(range(p_end + 1, span_end))
-            for lf_global in lock_frames:
-                scene.frame_set(lf_global)
-                inbetween_payload.append({
-                    "pose": extract_armature_pose_bvh(context, gen_obj),
-                    "auto_frame": False,
-                    "frame": lf_global - span_start + 1,
-                    "root_weight": 1.0,
-                    "bone_weights": None,
-                })
-        finally:
-            scene.frame_set(orig_frame)
-
-        for item in s.inbetweens:
-            if item.armature is not None and (not item.auto_frame) and (p_start <= int(item.frame) <= p_end):
-                pose_data = extract_armature_pose_bvh(context, item.armature)
-                inbetween_payload.append({
-                    "pose": pose_data,
-                    "auto_frame": False,
-                    "frame": int(item.frame) - span_start + 1,
-                    "root_weight": float(item.root_weight),
-                    "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
-                })
-
-        if self.increment_seed:
-            s.seed = (int(s.seed) + 1) % 1000000
-
-        style_controls = _build_style_controls_payload(scene, s, frame_start=span_start, frame_end=span_end)
-        request_data = _build_inference_request(
-            context=context,
-            s=s,
-            data_pt=data_pt,
-            ckpt_pt=ckpt_pt,
-            out_bvh=out_bvh,
-            write_bvh=False,
-            start_pose=start_pose,
-            end_pose=end_pose,
-            end_root_weight=1.0,
-            end_bone_weights=None,
-            inbetween_payload=inbetween_payload,
-            style_controls=style_controls,
-            frames_override=span_len,
-            curve_frame_range=(span_start, span_end, act_start, act_end),
-            handle_range=(p_start, p_end, span_start),
-        )
-
-        try:
-            resp = _WORKER.request(
-                s.python_exe,
-                s.project_dir,
-                {"cmd": "infer", "request": request_data},
-            )
-        except Exception as exc:
-            s.last_status = "Error (see System Console)"
-            self.report({"ERROR"}, f"Range re-gen failed: {str(exc)[:220]}")
-            return {"CANCELLED"}
-
-        motion_data = resp.get("motion")
-        if motion_data is None:
-            self.report({"ERROR"}, "Worker did not return motion payload.")
-            return {"CANCELLED"}
-
-        bake_motion_to_armature(
-            context, gen_obj, motion_data, span_start=span_start, keep_start=p_start, keep_end=p_end
-        )
-        scene.frame_set(orig_frame)
-
-        elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
-        s.last_status = f"Spliced F{p_start}-F{p_end} ({span_len}f ctx) in {elapsed_s:.2f}s"
-        self.report({"INFO"}, s.last_status)
-        return {"FINISHED"}
+    box = layout.box()
+    box.label(text="In-Between Poses", icon="KEYFRAME")
+    row = box.row()
+    row.template_list("INBTW_UL_Inbetweens", "", s, "inbetweens", s, "active_inbetween_idx", rows=3)
+    col = row.column(align=True)
+    col.operator("inbetweener.add_inbetween", icon="ADD", text="")
+    col.operator("inbetweener.remove_inbetween", icon="REMOVE", text="")
+    if 0 <= s.active_inbetween_idx < len(s.inbetweens):
+        item = s.inbetweens[s.active_inbetween_idx]
+        sub = box.box()
+        sub.prop(item, "armature")
+        frow = sub.row(align=True)
+        frow.prop(item, "auto_frame")
+        if not item.auto_frame:
+            frow.prop(item, "frame")
+        sub.label(text="Constraint Weights (0 = free, 0.5 = soft, 1 = lock):", icon="MOD_ARMATURE")
+        _draw_body_weights(sub, item)
 
 
-# --- Main Sidebar Panel ---
+def _draw_tab_guides(layout, context, s):
+    """Tab 2: 3D Effector Handles (with Start/End + Ease In/Out curves) and Floor Path Curve."""
+    box = layout.box()
+    box.label(text="3D Effector Handles", icon="OUTLINER_OB_EMPTY")
+    row = box.row()
+    row.template_list("INBTW_UL_Handles", "", s, "handles", s, "active_handle_idx", rows=3)
+    col = row.column(align=True)
+    col.operator("inbetweener.add_handle", icon="ADD", text="")
+    col.operator("inbetweener.remove_handle", icon="REMOVE", text="")
+    if 0 <= s.active_handle_idx < len(s.handles):
+        hdl = s.handles[s.active_handle_idx]
+        sub = box.box()
+        erow = sub.row(align=True)
+        erow.prop(hdl, "effector", text="")
+        erow.prop(hdl, "mode", text="")
+        trow = sub.row(align=True)
+        trow.prop(hdl, "target", text="")
+        trow.operator("inbetweener.snap_handle", text="Snap", icon="SNAP_ON")
+        frow = sub.row(align=True)
+        frow.prop(hdl, "frame_start", text="Start")
+        frow.prop(hdl, "frame_end", text="End")
+        ezrow = sub.row(align=True)
+        ezrow.prop(hdl, "ease_in", text="Ease In")
+        ezrow.prop(hdl, "ease_out", text="Ease Out")
+        crow = sub.row(align=True)
+        crow.prop(hdl, "ease_curve", text="")
+        crow.prop(hdl, "weight", slider=True)
+
+    box = layout.box()
+    hdr = box.row(align=True)
+    hdr.label(text="Floor Path Curve", icon="CURVE_BEZCURVE")
+    hdr.operator("inbetweener.spawn_path_curve", text="Spawn", icon="ADD")
+    box.prop(s, "path_curve")
+    if s.path_curve is not None:
+        box.prop(s, "path_strength", slider=True)
+        prow = box.row(align=True)
+        prow.prop(s, "path_progress", slider=True)
+        has_prog = _find_scene_fcurve(context.scene, "inbetweener_settings.path_progress")
+        prow.label(text="Keyframed" if (has_prog and len(has_prog.keyframe_points) >= 2) else "Constant")
+        box.label(text="Tab to shape path; Alt+S scales corridor width.", icon="INFO")
+
+
+def _draw_tab_feel(layout, context, s):
+    """Tab 3: Curated Motion Feel presets, continuous sliders, and step cadence."""
+    box = layout.box()
+    hdr = box.row(align=True)
+    hdr.label(text="Motion Feel", icon="FORCE_HARMONIC")
+    hdr.operator("inbetweener.keyframe_style", text="Key", icon="KEY_HLT")
+    hdr.operator("inbetweener.reset_auto_motion", text="Auto All", icon="LOOP_BACK")
+
+    curve_count = _count_style_fcurves(context.scene)
+    if curve_count > 0:
+        box.label(text=f"Time-Varying: {curve_count} axis curve(s) active", icon="IPO_BEZIER")
+
+    box.prop(s, "style", text="Feel")
+    _draw_axis_sliders(box, s, PRIMARY_MOTION_AXES)
+
+    box.row(align=True).prop(s, "step_mode")
+    if s.step_mode == "SIZE":
+        box.prop(s, "step_size", slider=True)
+    elif s.step_mode == "COUNT":
+        box.prop(s, "target_steps")
+
+    box.row().prop(
+        s,
+        "show_advanced_motion",
+        icon="TRIA_DOWN" if s.show_advanced_motion else "TRIA_RIGHT",
+        emboss=False,
+    )
+    if s.show_advanced_motion:
+        _draw_axis_sliders(box, s, ADVANCED_MOTION_AXES)
+
+
+def _draw_tab_mapping(layout, s):
+    """Tab 4: Custom rig control mapping (retargeting scaffold for arbitrary rigs)."""
+    box = layout.box()
+    box.label(text="Target Rig Mapping", icon="CON_ARMATURE")
+    box.prop(s, "use_rig_mapping")
+    sub = box.column()
+    sub.enabled = s.use_rig_mapping
+    sub.prop(s, "target_rig")
+    if not s.use_rig_mapping:
+        box.label(text="Baking directly to canonical Generated_Motion rig.", icon="INFO")
+    else:
+        info = box.box()
+        info.label(text="Custom rig retargeting (FK bones / IK controls)", icon="MOD_ARMATURE")
+        info.label(text="is scaffolded here and ready for the mapping solver.")
+
+
+def _draw_tab_settings(layout, s):
+    """Tab 5: Timing, ODE sampling, model paths, and worker management."""
+    box = layout.box()
+    box.label(text="Timing & Sampling", icon="TIME")
+    trow = box.row(align=True)
+    trow.prop(s, "auto_duration")
+    trow.prop(s, "duration_scale" if s.auto_duration else "frames")
+
+    crow = box.row(align=True)
+    crow.prop(s, "enable_chaining")
+    if s.enable_chaining:
+        crow.prop(s, "chain_overlap")
+        box.prop(s, "auto_turn_path")
+
+    col_s = box.column(align=True)
+    for prop in ("style_scale", "steps", "seed"):
+        col_s.prop(s, prop)
+
+    erow = box.row(align=True)
+    erow.prop(s, "boundary_ease")
+    if s.boundary_ease:
+        erow.prop(s, "ease_frames")
+    box.prop(s, "foot_ik")
+
+    pbox = layout.box()
+    pbox.label(text="Model & Paths", icon="FILE_FOLDER")
+    for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt", "worker_device"):
+        pbox.prop(s, prop)
+    pbox.prop(s, "save_bvh")
+    if _WORKER.is_alive():
+        pbox.operator("inbetweener.stop_worker", icon="CANCEL")
+
+
+def _draw_footer_generate(layout, s):
+    """Sticky action bar visible from every tab: Range toggle + unified Generate + status."""
+    has_gen = bpy.data.objects.get("Generated_Motion") is not None
+    box = layout.box()
+
+    rrow = box.row(align=True)
+    rsub = rrow.row(align=True)
+    rsub.enabled = has_gen
+    rsub.prop(s, "use_regen_range")
+    if s.use_regen_range and has_gen:
+        rrow.prop(s, "regen_start", text="Start")
+        rrow.prop(s, "regen_end", text="End")
+        rrow.operator("inbetweener.sync_preview_range", text="", icon="PREVIEW_RANGE")
+    elif s.use_regen_range and not has_gen:
+        rrow.label(text="Generate full clip first", icon="INFO")
+
+    btn_label = f"Generate Range (F{s.regen_start}-F{s.regen_end})" if (s.use_regen_range and has_gen) else "Generate Motion"
+    grow = box.row(align=True)
+    grow.scale_y = 1.45
+    op_gen = grow.operator("inbetweener.generate", text=btn_label, icon="PLAY")
+    op_gen.increment_seed = False
+    op_next = grow.operator("inbetweener.generate", text="", icon="FILE_REFRESH")
+    op_next.increment_seed = True
+
+    srow = box.row(align=True)
+    srow.label(text=s.last_status, icon="INFO")
+    srow.label(text=_WORKER.status, icon="RADIOBUT_ON" if _WORKER.is_alive() else "RADIOBUT_OFF")
+
 
 class INBTW_PT_MainPanel(bpy.types.Panel):
     bl_label = "ML Motion Inbetweener"
@@ -1589,177 +1793,33 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         layout = self.layout
         s = context.scene.inbetweener_settings
 
-        # 1. Collapsible Paths & Setup.
-        box = layout.box()
-        hdr = box.row(align=True)
-        hdr.prop(s, "show_paths", icon="TRIA_DOWN" if s.show_paths else "TRIA_RIGHT", emboss=False)
-        hdr.label(text=_WORKER.status, icon="RADIOBUT_ON" if _WORKER.is_alive() else "RADIOBUT_OFF")
-        if s.show_paths:
-            for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt", "worker_device"):
-                box.prop(s, prop)
-            box.prop(s, "save_bvh")
-            wrow = box.row(align=True)
-            wrow.operator("inbetweener.warm_worker", icon="PLAY")
-            wrow.operator("inbetweener.stop_worker", icon="CANCEL")
-            row = box.row(align=True)
-            row.operator("inbetweener.refresh_styles", icon="FILE_REFRESH")
-            row.operator("inbetweener.spawn_pose_rig", icon="OUTLINER_OB_ARMATURE")
+        # Horizontal chronological tabs: Poses -> Guides -> Feel -> Mapping -> Settings.
+        trow = layout.row(align=True)
+        trow.prop(s, "ui_tab", expand=True)
+
+        if s.ui_tab == "POSES":
+            _draw_tab_poses(layout, s)
+        elif s.ui_tab == "GUIDES":
+            _draw_tab_guides(layout, context, s)
+        elif s.ui_tab == "FEEL":
+            _draw_tab_feel(layout, context, s)
+        elif s.ui_tab == "MAPPING":
+            _draw_tab_mapping(layout, s)
         else:
-            row = box.row(align=True)
-            row.operator("inbetweener.spawn_pose_rig", icon="OUTLINER_OB_ARMATURE")
-            if _WORKER.is_alive():
-                row.operator("inbetweener.stop_worker", text="", icon="CANCEL")
-            else:
-                row.operator("inbetweener.warm_worker", text="Warm Up", icon="PLAY")
+            _draw_tab_settings(layout, s)
 
-        # 2. Boundary Poses.
-        box = layout.box()
-        box.label(text="Boundary Poses", icon="KEYFRAME_HLT")
-        box.prop(s, "start_armature")
-        box.prop(s, "end_armature")
-        box.prop(s, "use_end_weights")
-        if s.use_end_weights:
-            _draw_body_weights(box.box(), s, prefix="end_")
-
-        # 3. In-Between Poses.
-        box = layout.box()
-        box.label(text="In-Between Poses", icon="KEYFRAME")
-        row = box.row()
-        row.template_list("INBTW_UL_Inbetweens", "", s, "inbetweens", s, "active_inbetween_idx", rows=3)
-        col = row.column(align=True)
-        col.operator("inbetweener.add_inbetween", icon="ADD", text="")
-        col.operator("inbetweener.remove_inbetween", icon="REMOVE", text="")
-        if 0 <= s.active_inbetween_idx < len(s.inbetweens):
-            item = s.inbetweens[s.active_inbetween_idx]
-            sub = box.box()
-            sub.prop(item, "armature")
-            frow = sub.row(align=True)
-            frow.prop(item, "auto_frame")
-            if not item.auto_frame:
-                frow.prop(item, "frame")
-            sub.label(text="Constraint Weights (0 = free, 0.5 = soft, 1 = lock):", icon="MOD_ARMATURE")
-            _draw_body_weights(sub, item)
-
-        # 3b. Floor Path Curve.
-        box = layout.box()
-        hdr = box.row(align=True)
-        hdr.label(text="Floor Path Curve", icon="CURVE_BEZCURVE")
-        hdr.operator("inbetweener.spawn_path_curve", text="Spawn", icon="ADD")
-        box.prop(s, "path_curve")
-        if s.path_curve is not None:
-            box.prop(s, "path_strength", slider=True)
-            prow = box.row(align=True)
-            prow.prop(s, "path_progress", slider=True)
-            has_prog = _find_scene_fcurve(context.scene, "inbetweener_settings.path_progress")
-            prow.label(text="Keyframed" if (has_prog and len(has_prog.keyframe_points) >= 2) else "Constant")
-            box.label(text="Tab to shape path; Alt+S scales corridor width.", icon="INFO")
-
-        # 3c. 3D Effector Handles.
-        box = layout.box()
-        box.label(text="3D Effector Handles", icon="OUTLINER_OB_EMPTY")
-        row = box.row()
-        row.template_list("INBTW_UL_Handles", "", s, "handles", s, "active_handle_idx", rows=2)
-        col = row.column(align=True)
-        col.operator("inbetweener.add_handle", icon="ADD", text="")
-        col.operator("inbetweener.remove_handle", icon="REMOVE", text="")
-        if 0 <= s.active_handle_idx < len(s.handles):
-            hdl = s.handles[s.active_handle_idx]
-            sub = box.box()
-            erow = sub.row(align=True)
-            erow.prop(hdl, "effector", text="")
-            erow.prop(hdl, "mode", text="")
-            trow = sub.row(align=True)
-            trow.prop(hdl, "target", text="")
-            trow.operator("inbetweener.snap_handle", text="Snap", icon="SNAP_ON")
-            frow = sub.row(align=True)
-            frow.prop(hdl, "frame_start", text="Start")
-            frow.prop(hdl, "frame_end", text="End")
-            ezrow = sub.row(align=True)
-            ezrow.prop(hdl, "ease_in", text="Ease In")
-            ezrow.prop(hdl, "ease_out", text="Ease Out")
-            crow = sub.row(align=True)
-            crow.prop(hdl, "ease_curve", text="")
-            crow.prop(hdl, "weight", slider=True)
-
-        # 4. Motion Feel.
-        box = layout.box()
-        hdr = box.row(align=True)
-        hdr.label(text="Motion Feel", icon="FORCE_HARMONIC")
-        hdr.operator("inbetweener.keyframe_style", text="Key", icon="KEY_HLT")
-        hdr.operator("inbetweener.reset_auto_motion", text="Auto All", icon="LOOP_BACK")
-
-        curve_count = _count_style_fcurves(context.scene)
-        if curve_count > 0:
-            box.label(text=f"Time-Varying: {curve_count} axis curve(s) active", icon="IPO_BEZIER")
-
-        srow = box.row(align=True)
-        srow.prop(s, "style")
-        srow.operator("inbetweener.refresh_styles", icon="FILE_REFRESH", text="")
-        _draw_axis_sliders(box, s, PRIMARY_MOTION_AXES)
-
-        box.row(align=True).prop(s, "step_mode")
-        if s.step_mode == "SIZE":
-            box.prop(s, "step_size", slider=True)
-        elif s.step_mode == "COUNT":
-            box.prop(s, "target_steps")
-
-        box.row().prop(s, "show_advanced_motion", icon="TRIA_DOWN" if s.show_advanced_motion else "TRIA_RIGHT", emboss=False)
-        if s.show_advanced_motion:
-            _draw_axis_sliders(box, s, ADVANCED_MOTION_AXES)
-
-        # 5. Timing & Sampling.
-        box = layout.box()
-        box.label(text="Timing & Sampling", icon="TIME")
-        trow = box.row(align=True)
-        trow.prop(s, "auto_duration")
-        trow.prop(s, "duration_scale" if s.auto_duration else "frames")
-
-        crow = box.row(align=True)
-        crow.prop(s, "enable_chaining")
-        if s.enable_chaining:
-            crow.prop(s, "chain_overlap")
-            box.prop(s, "auto_turn_path")
-
-        col_s = box.column(align=True)
-        for prop in ("style_scale", "steps", "seed"):
-            col_s.prop(s, prop)
-        erow = box.row(align=True)
-        erow.prop(s, "boundary_ease")
-        if s.boundary_ease:
-            erow.prop(s, "ease_frames")
-        box.prop(s, "foot_ik")
-
-        # 6. Generate.
-        row = layout.row(align=True)
-        row.scale_y = 1.5
-        row.operator("inbetweener.generate", icon="PLAY")
-        row.operator("inbetweener.next_variation", text="", icon="FILE_REFRESH")
-
-        if bpy.data.objects.get("Generated_Motion") is not None:
-            rbox = layout.box()
-            rbox.label(text="Local Re-Generate", icon="PREVIEW_RANGE")
-            srow = rbox.row(align=True)
-            srow.prop(s, "regen_start")
-            srow.prop(s, "regen_end")
-            rrow = rbox.row(align=True)
-            op = rrow.operator("inbetweener.regen_range", text=f"Re-Gen F{s.regen_start}-F{s.regen_end}", icon="PREVIEW_RANGE")
-            op.increment_seed = False
-            op_next = rrow.operator("inbetweener.regen_range", text="", icon="FILE_REFRESH")
-            op_next.increment_seed = True
-
-        layout.label(text=s.last_status, icon="INFO")
+        _draw_footer_generate(layout, s)
 
 
 CLASSES = (
     INBTW_InbetweenPose,
     INBTW_EffectorHandle,
+    INBTW_RigMappingItem,
     INBTW_Settings,
     INBTW_UL_Inbetweens,
     INBTW_UL_Handles,
-    INBTW_OT_RefreshStyles,
-    INBTW_OT_WarmWorker,
     INBTW_OT_StopWorker,
-    INBTW_OT_NextVariation,
+    INBTW_OT_SyncPreviewRange,
     INBTW_OT_ResetAutoMotion,
     INBTW_OT_KeyframeStyle,
     INBTW_OT_SpawnPoseRig,
@@ -1770,7 +1830,6 @@ CLASSES = (
     INBTW_OT_SnapHandle,
     INBTW_OT_SpawnPathCurve,
     INBTW_OT_Generate,
-    INBTW_OT_RegenRange,
     INBTW_PT_MainPanel,
 )
 

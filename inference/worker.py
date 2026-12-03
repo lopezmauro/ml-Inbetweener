@@ -39,19 +39,19 @@ def _handle_command(msg: dict, cache: InferenceCache) -> dict:
     if cmd == "preload":
         t0 = time.perf_counter()
         dev = cache.resolve_device(msg.get("device"))
+        joint_names = []
         if msg.get("data_pt"):
-            cache.get_dataset(Path(msg["data_pt"]))
+            meta = cache.get_dataset(Path(msg["data_pt"]))
+            joint_names = list(meta.get("joint_names", []))
         arch = ""
-        num_eff = 0
         if msg.get("ckpt_pt"):
-            model, ckpt_meta = cache.get_model(Path(msg["ckpt_pt"]), dev)
+            _, ckpt_meta = cache.get_model(Path(msg["ckpt_pt"]), dev)
             arch = str(ckpt_meta.get("arch", ""))
-            num_eff = int(getattr(model, "num_effectors", 0))
         return {
             "status": "ok",
             "device": dev.type,
             "arch": arch,
-            "num_effectors": num_eff,
+            "joint_names": joint_names,
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
