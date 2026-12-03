@@ -417,6 +417,7 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         style_mask=style_mask,
         resolved_handles=resolved_handles,
         path_curve=path_curve,
+        joint_names=joint_names,
     )
 
     # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.

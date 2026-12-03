@@ -1,9 +1,17 @@
 import math
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import List, Optional, Sequence, Union
 import torch
+import torch.nn.functional as F
 
-from core.bvh_io import rot6d_to_mat, write_bvh
+from core.bvh_io import (
+    EFFECTOR_NAMES,
+    forward_kinematics,
+    mat_to_rot6d,
+    resolve_effector_indices,
+    rot6d_to_mat,
+    write_bvh,
+)
 from core.model import KeyframeInbetweener
 from inference.foot_ik import apply_foot_lock_ik
 
@@ -253,6 +261,208 @@ def _apply_path_corridor_guidance(
     return out
 
 
+def _build_effector_joint_masks(
+    joint_names: List[str],
+    parents: List[int],
+    effector_indices: List[int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Builds per-effector (E, J) rotation masks restricting each handle to its own kinematic chain.
+
+    Intuition:
+    - Hips translation is never modified by FK guidance, so the skeleton cannot slide away.
+    - Each handle only rotates its own ancestor chain (e.g. Elbow/Shoulder=1.0, Collar=0.65,
+      Spine=0.25 for a hand handle; Hip/Knee=1.0 for a foot handle; Neck=1.0, Spine=0.5 for Head).
+    """
+    num_eff = len(effector_indices)
+    num_joints = len(parents)
+    masks = torch.zeros((num_eff, num_joints), dtype=torch.float32, device=device)
+
+    for e_idx, eff_name in enumerate(EFFECTOR_NAMES[:num_eff]):
+        joint_idx = int(effector_indices[e_idx])
+        is_hand = "hand" in eff_name
+        is_foot = "foot" in eff_name
+        is_head = "head" in eff_name
+
+        # Walk ancestors from the effector's parent up to root (the tip's own rotation doesn't move its origin).
+        cur = parents[joint_idx] if 0 <= joint_idx < num_joints else -1
+        while cur >= 0:
+            low = joint_names[cur].lower()
+            if cur == 0:
+                w = 0.15 if is_head else 0.0
+            elif is_hand:
+                if any(k in low for k in ("elbow", "shoulder", "arm")):
+                    w = 1.0
+                elif "collar" in low:
+                    w = 0.30
+                else:
+                    # Spread gentle torso lean/twist across the 4 stacked spine bones (~0.24 combined).
+                    w = 0.06
+            elif is_foot:
+                w = 1.0 if any(k in low for k in ("knee", "hip", "thigh", "upleg")) else 0.0
+            elif is_head:
+                w = 1.0 if "neck" in low else 0.50
+            else:
+                w = 0.50
+
+            if w > 0.0:
+                masks[e_idx, cur] = w
+            cur = parents[cur]
+    return masks
+
+
+def _prepare_effector_guide(
+    effector_targets: Optional[torch.Tensor],   # (1, N, E, 3) canonical meters
+    effector_weights: Optional[torch.Tensor],   # (1, N, E) continuous weights in [0, 1]
+    joint_names: Optional[List[str]],
+    parents: Optional[List[int]],
+    offsets_m: Optional[torch.Tensor],
+    mean: Optional[torch.Tensor],
+    std: Optional[torch.Tensor],
+    device: torch.device,
+    smooth_radius: int = 12,
+    smooth_sigma: float = 5.0,
+) -> Optional[dict]:
+    """Precomputes per-effector chain masks and temporal smoothing kernel once before the ODE loop."""
+    if (
+        effector_targets is None
+        or effector_weights is None
+        or joint_names is None
+        or parents is None
+        or offsets_m is None
+        or mean is None
+        or std is None
+    ):
+        return None
+
+    eff_w = effector_weights.to(device=device, dtype=torch.float32)
+    active_effs = [e for e in range(eff_w.shape[-1]) if float(eff_w[..., e].max().item()) > 1e-4]
+    if not active_effs:
+        return None
+
+    eff_indices = resolve_effector_indices(joint_names)
+    joint_masks = _build_effector_joint_masks(joint_names, parents, eff_indices, device)
+
+    # Smooth Gaussian bell (peak == 1.0 at center) to turn 1-frame pins into organic anticipation/follow-through.
+    offsets = torch.arange(-smooth_radius, smooth_radius + 1, device=device, dtype=torch.float32)
+    kernel = torch.exp(-0.5 * (offsets / max(smooth_sigma, 1.0)).pow(2))
+    kernel = kernel.view(1, 1, -1)
+
+    return {
+        "targets": effector_targets.to(device=device, dtype=torch.float32),
+        "weights": eff_w,
+        "active_effs": active_effs,
+        "eff_indices": eff_indices,
+        "joint_masks": joint_masks,
+        "parents": list(parents),
+        "offsets_m": offsets_m.to(device=device, dtype=torch.float32),
+        "mean": mean.to(device=device, dtype=torch.float32).view(1, 1, -1),
+        "std": std.to(device=device, dtype=torch.float32).view(1, 1, -1),
+        "kernel": kernel,
+        "pad": smooth_radius,
+    }
+
+
+def _smooth_temporal_update(delta: torch.Tensor, active_frames: torch.Tensor, kernel: torch.Tensor, pad: int) -> torch.Tensor:
+    """Spreads sparse frame updates across +-pad frames without inflating contiguous Hold/Trajectory spans."""
+    # delta: (1, N, C), active_frames: (1, N) binary/continuous in [0, 1]
+    d_t = delta.transpose(1, 2)  # (1, C, N)
+    d_pad = F.pad(d_t, (pad, pad), mode="replicate")
+    # Depthwise 1D conv shares the same temporal bell across all channels.
+    k_d = kernel.expand(d_t.shape[1], 1, -1)
+    smoothed = F.conv1d(d_pad, k_d, groups=d_t.shape[1]).transpose(1, 2)
+
+    # Normalize by overlapping active-frame density (clamped >= 1.0 so a single Point pin keeps peak 1.0,
+    # while a 15-frame Hold span stays 1.0x instead of exploding by 12x).
+    a_pad = F.pad(active_frames.unsqueeze(1), (pad, pad), mode="constant", value=0.0)
+    density = F.conv1d(a_pad, kernel).squeeze(1).clamp(min=1.0)
+    return smoothed / density.unsqueeze(-1)
+
+
+def _apply_effector_fk_guidance(
+    pred_clean: torch.Tensor,   # (1, N, D) predicted clean clip (normalized)
+    hard_mask: torch.Tensor,    # (1, N, D) 1.0 on hard-locked keyframe channels
+    progress: float,            # current ODE progress t in [0, 1)
+    guide: dict,
+    step_fraction: float = 0.55,
+    jac_damping: float = 5e-3,
+    max_rot_delta: float = 0.35,
+) -> torch.Tensor:
+    """Steers pred_clean toward 3D effector handles via masked, temporally-smoothed FK gradients.
+
+    Intuition:
+    - Operates directly in UNNORMALIZED rot6d space (never Hips translation) so sideways shoulder
+      abduction and forward arm swing have identical rotational leverage instead of being skewed
+      by walking-dataset std^2. Re-projects updated rotations onto exact SO(3) at each micro-step.
+    - Runs 1 fast micro-step early (t >= 0.05), 2 in mid steps, and 4 on final lock-in steps
+      (t >= 0.85) so the Transformer harmonizes motion naturally and lands cleanly on the target.
+    - Scale-invariant Levenberg-Marquardt step size:
+          η = 0.5 * α * ||e||² / (||g||² + λ * ||e||² + 1e-8)
+      converges smoothly down to sub-centimeter accuracy and gracefully saturates at full arm reach.
+    - Convolves each frame's rotation delta across +-12 frames so 1-frame Point pins create smooth
+      arm anticipation and release instead of 1-frame snaps.
+    """
+    if progress < 0.05:
+        return pred_clean
+
+    schedule_scale = min(1.0, (progress - 0.05) / 0.35 + 0.35)
+    inner_steps = 4 if progress >= 0.85 else (2 if progress >= 0.50 else 1)
+
+    num_joints = len(guide["parents"])
+    rot_end = 3 + 6 * num_joints
+    mean, std = guide["mean"], guide["std"]
+    parents, offsets_m = guide["parents"], guide["offsets_m"]
+    kernel, pad = guide["kernel"], guide["pad"]
+
+    unnorm = pred_clean.detach().float() * std + mean
+    root_pos = unnorm[..., :3]  # Held strictly fixed — FK guidance never slides the root.
+    rot6d = unnorm[..., 3:rot_end].reshape(1, -1, num_joints, 6)
+    free_rot = (1.0 - hard_mask.float()[..., 3:rot_end]).reshape(1, -1, num_joints, 6)
+
+    with torch.enable_grad():
+        for _ in range(inner_steps):
+            rot_var = rot6d.detach().requires_grad_(True)
+            world_pos, _ = forward_kinematics(root_pos, rot6d_to_mat(rot_var), parents, offsets_m)
+
+            total_step = torch.zeros_like(rot6d)
+            for e_idx in guide["active_effs"]:
+                j_idx = guide["eff_indices"][e_idx]
+                w_e = guide["weights"][:, :, e_idx]                    # (1, N)
+                active_e = (w_e > 1e-4).float()                        # (1, N)
+                err_vec = world_pos[:, :, j_idx, :] - guide["targets"][:, :, e_idx, :]
+                err_sq = (err_vec * err_vec).sum(dim=-1)               # (1, N) m^2
+                loss_e = 0.5 * (err_sq * active_e).sum()
+                if float(loss_e.item()) < 1e-7:
+                    continue
+
+                (grad_rot,) = torch.autograd.grad(loss_e, rot_var, retain_graph=True)
+                # Restrict gradient strictly to this effector's ancestor joints and unlocked channels.
+                chain_m = guide["joint_masks"][e_idx].view(1, 1, num_joints, 1) * free_rot
+                g_masked = grad_rot * chain_m
+
+                # Scale-invariant LM step in unnormalized rot6d space (damping scales with ||e||^2).
+                g_norm_sq = (g_masked * g_masked).sum(dim=(-2, -1), keepdim=True)
+                err_sq_4d = err_sq.unsqueeze(-1).unsqueeze(-1)
+                lm_step = (0.5 * step_fraction * schedule_scale * w_e.unsqueeze(-1).unsqueeze(-1)) * err_sq_4d / (
+                    g_norm_sq + jac_damping * err_sq_4d + 1e-8
+                )
+                frame_delta = (-lm_step * g_masked) * active_e.unsqueeze(-1).unsqueeze(-1)
+                frame_delta = frame_delta.clamp(-max_rot_delta, max_rot_delta)
+
+                delta_flat = frame_delta.reshape(1, -1, 6 * num_joints)
+                smooth_flat = _smooth_temporal_update(delta_flat, active_e, kernel, pad)
+                total_step = total_step + smooth_flat.reshape(1, -1, num_joints, 6)
+
+            # Update unlocked rotations and re-project onto SO(3) so rot6d stays strictly orthonormal.
+            updated_rot = rot6d + total_step.clamp(-max_rot_delta, max_rot_delta) * free_rot
+            rot6d = free_rot * mat_to_rot6d(rot6d_to_mat(updated_rot)) + (1.0 - free_rot) * rot6d
+
+    rot_norm = (rot6d.reshape(1, -1, 6 * num_joints) - mean[..., 3:rot_end]) / std[..., 3:rot_end]
+    out = pred_clean.clone()
+    out[..., 3:rot_end] = rot_norm.to(dtype=pred_clean.dtype)
+    return out
+
+
 @torch.no_grad()
 def sample_inbetween_clip(
     inbetweener: KeyframeInbetweener,
@@ -271,6 +481,13 @@ def sample_inbetween_clip(
     pace_deadzone_m: float = 0.15,
     pace_guide_strength: float = 0.45,
     pace_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame pacing weight in [0, 1]
+    effector_targets: Optional[torch.Tensor] = None,  # (1, N, E, 3) canonical 3D handle coords (m)
+    effector_weights: Optional[torch.Tensor] = None,  # (1, N, E) continuous handle weights in [0, 1]
+    joint_names: Optional[List[str]] = None,
+    parents: Optional[List[int]] = None,
+    offsets_m: Optional[torch.Tensor] = None,
+    mean: Optional[torch.Tensor] = None,
+    std: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Generates a clean motion clip by integrating the Flow Matching ODE from t=0 (noise) to t=1 (motion).
 
@@ -282,7 +499,9 @@ def sample_inbetween_clip(
     - At each step t -> t + dt:
         1. Predict the clean finished clip 'pred_clean' (optionally amplified with style CFG).
         2. Pin hard-locked keyframe channels (exact projection in root/rotation space).
-        3. Apply optional early-ODE steering (floor path corridor & pacing) to 'pred_clean'.
+        3. Apply optional ODE steering to 'pred_clean':
+           3a. Floor path corridor & pacing on root (X, Z), fading out by t=0.70.
+           3b. Masked FK guidance for 3D effector handles on limb/spine rotations (active t >= 0.05).
         4. Step along the straight-line velocity v = (pred_clean - x_t) / (1 - t) toward clean motion.
     """
     device = target_poses_norm.device
@@ -303,7 +522,7 @@ def sample_inbetween_clip(
     cond_mask = zeros if style_mask is None else style_mask.to(device=device, dtype=torch.float32)
     use_cfg = abs(cfg_scale - 1.0) > 1e-4 and bool((cond_mask > 1e-4).any().item())
 
-    # Precompute floor path-corridor geometry once (None when no path guidance is requested).
+    # Precompute optional floor path-corridor and 3D effector-FK guidance metadata once before the loop.
     path_guide = _prepare_path_guide(
         path_xz_m=path_xz_m,
         mean_xz=mean_xz,
@@ -316,6 +535,16 @@ def sample_inbetween_clip(
         pace_weights=pace_weights,
         device=device,
         dtype=target_poses_norm.dtype,
+    )
+    effector_guide = _prepare_effector_guide(
+        effector_targets=effector_targets,
+        effector_weights=effector_weights,
+        joint_names=joint_names,
+        parents=parents,
+        offsets_m=offsets_m,
+        mean=mean,
+        std=std,
+        device=device,
     )
 
     step_size = 1.0 / steps
@@ -340,9 +569,13 @@ def sample_inbetween_clip(
         # 2. Enforce exact hard-locked keyframes (direct projection before guidance & Euler step).
         pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean
 
-        # 3. Optional early-ODE path guidance: steer root XZ toward corridor/pacing, fading out by t=0.70.
+        # 3a. Optional early-ODE path guidance: steer root XZ toward corridor/pacing, fading out by t=0.70.
         if path_guide is not None:
             pred_clean = _apply_path_corridor_guidance(pred_clean, hard_mask, progress_scalar, path_guide)
+
+        # 3b. Optional Masked ODE FK guidance: steer limb/spine rotations toward 3D handles without sliding Hips.
+        if effector_guide is not None:
+            pred_clean = _apply_effector_fk_guidance(pred_clean, hard_mask, progress_scalar, effector_guide)
 
         # 4. Flow Matching Euler step: move x_t a fraction dt / (1 - t) toward the predicted clean clip.
         flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
