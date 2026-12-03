@@ -354,7 +354,7 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             hard_locked_frames.append(target_f)
 
     # 4b. Parse optional sparse 3D end-effector handles (1-based Blender frames -> 0-based [1, num_frames - 2]).
-    effector_names = [n.lower() for n in checkpoint.get("effector_names", EFFECTOR_NAMES)]
+    effector_names = [n.lower() for n in EFFECTOR_NAMES]
     effector_name_to_idx = {name: idx for idx, name in enumerate(effector_names)}
     resolved_handles: List[dict] = []
     for hdl in req.get("handles", []):

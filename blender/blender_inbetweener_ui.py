@@ -18,7 +18,7 @@ from mathutils import Matrix, Quaternion, Vector, geometry
 # Default workspace paths (editable in the UI panel).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
 DEFAULT_DATA_PT = r"data\forward_style_v2.pt"
-DEFAULT_CKPT_PT = r"checkpoints\forward_style_v4_handles\best.pt"
+DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan_v4_handles\best.pt"
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -316,6 +316,8 @@ def _build_style_controls_payload(scene, settings, frame_start=None, frame_end=N
 
 def sample_blender_curve_bvh(context, curve_obj) -> dict:
     """Samples a Blender Curve's world XZ path (BVH Y-up meters) and per-point radius."""
+    if getattr(curve_obj, "mode", "OBJECT") == "EDIT":
+        curve_obj.update_from_editmode()
     curve_eval = curve_obj.evaluated_get(context.evaluated_depsgraph_get())
     mat = curve_eval.matrix_world
     splines = curve_eval.data.splines
@@ -328,7 +330,7 @@ def sample_blender_curve_bvh(context, curve_obj) -> dict:
 
     if spline.type == "BEZIER" and len(spline.bezier_points) >= 2:
         bpts = spline.bezier_points
-        res = max(2, int(spline.resolution_u))
+        res = max(2, int(spline.resolution_u), int(getattr(curve_eval.data, "resolution_u", 12)))
         pairs = [(bpts[i], bpts[i + 1]) for i in range(len(bpts) - 1)]
         if spline.use_cyclic_u:
             pairs.append((bpts[-1], bpts[0]))

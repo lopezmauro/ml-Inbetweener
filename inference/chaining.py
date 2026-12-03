@@ -547,32 +547,7 @@ def generate_chained_motion(
             pace_deadzone = 0.15
             pace_guide_str = 0.45
 
-        # 3c. Pack canonical 3D end-effector handles and slice per-frame style curves for this window.
-        win_eff_targets: Optional[torch.Tensor] = None
-        win_eff_weights: Optional[torch.Tensor] = None
-        if inbetweener.num_effectors > 0 and resolved_handles:
-            eff_tgt_np = np.zeros((gen_len, inbetweener.num_effectors, 3), dtype=np.float32)
-            eff_w_np = np.zeros((gen_len, inbetweener.num_effectors), dtype=np.float32)
-            for hdl in resolved_handles:
-                e_idx = int(hdl["effector_idx"])
-                if not (0 <= e_idx < inbetweener.num_effectors):
-                    continue
-                f0 = int(hdl["frame_start"])
-                f1 = int(hdl.get("frame_end", f0))
-                w_val = float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0))
-                if w_val <= 1e-4 or f1 < win_start or f0 > gen_end:
-                    continue
-                world_pos = np.asarray(hdl["world_pos_m"], dtype=np.float32)
-                for gf in range(max(f0, win_start), min(f1, gen_end) + 1):
-                    lf = gf - win_start
-                    p_world = world_pos[gf - f0] if world_pos.ndim == 2 else world_pos
-                    if w_val >= eff_w_np[lf, e_idx]:
-                        eff_tgt_np[lf, e_idx] = ((p_world - xz0) @ rot_y.T).astype(np.float32)
-                        eff_w_np[lf, e_idx] = w_val
-            if float(eff_w_np.max()) > 1e-4:
-                win_eff_targets = torch.from_numpy(eff_tgt_np).unsqueeze(0).to(device)
-                win_eff_weights = torch.from_numpy(eff_w_np).unsqueeze(0).to(device)
-
+        # 3c. Slice per-frame style curves for this window.
         win_style_vec = (
             style_vec[:, win_start : gen_end + 1, :]
             if (style_vec is not None and style_vec.ndim == 3)
@@ -594,8 +569,6 @@ def generate_chained_motion(
             seed=seed + win_idx,
             style_vec=win_style_vec,
             style_mask=win_style_mask,
-            effector_targets=win_eff_targets,
-            effector_weights=win_eff_weights,
             path_xz_m=canon_path_xz_t,
             mean_xz=mean[[0, 2]],
             std_xz=std[[0, 2]],

@@ -154,55 +154,10 @@ class FourierMotionStyleEncoder(nn.Module):
         return self.net(features) * self.out_scale
 
 
-class FourierEffectorEncoder(nn.Module):
-    """Multi-frequency Fourier spatial encoder for sparse 3D world-space end-effector handles.
-
-    Encodes each canonical 3D handle target (x, y - 1.0, z) with [pos, sin(w*pos), cos(w*pos)]
-    (strictly zeroed when weight <= 1e-4) alongside its continuous weight w in [0, 1].
-    Frames with no active handles output exact 0.0 so pure pose in-betweening is unaffected.
-    """
-
-    def __init__(self, num_effectors: int, d_model: int, num_freqs: int = 3):
-        super().__init__()
-        self.num_effectors = num_effectors
-        self.num_freqs = num_freqs
-        freqs = torch.tensor([0.5 * (3.0 ** i) for i in range(num_freqs)], dtype=torch.float32)
-        self.register_buffer("freqs", freqs, persistent=False)
-        self.register_buffer("y_center", torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32), persistent=False)
-        per_eff_dim = 3 * (1 + 2 * num_freqs) + 1
-        self.net = nn.Sequential(
-            nn.Linear(num_effectors * per_eff_dim, d_model),
-            nn.LayerNorm(d_model),
-            nn.SiLU(),
-            nn.Linear(d_model, d_model),
-            nn.LayerNorm(d_model),
-        )
-        self.out_scale = nn.Parameter(torch.tensor(0.25, dtype=torch.float32))
-
-    def forward(
-        self,
-        effector_targets: torch.Tensor,   # (B, N, E, 3) canonical meters
-        effector_weights: torch.Tensor,   # (B, N, E) continuous weights in [0, 1]
-    ) -> torch.Tensor:
-        dtype = effector_targets.dtype
-        active = (effector_weights > 1e-4).to(dtype)
-        centered = effector_targets - self.y_center.to(dtype=dtype)
-        masked_pos = centered * active.unsqueeze(-1)
-
-        angles = masked_pos.unsqueeze(-1) * self.freqs.to(dtype=dtype)
-        fourier = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
-        fourier = (fourier * active.unsqueeze(-1).unsqueeze(-1)).reshape(*effector_targets.shape[:-1], -1)
-
-        per_eff = torch.cat([masked_pos, fourier, effector_weights.unsqueeze(-1)], dim=-1)
-        flat = per_eff.reshape(*effector_targets.shape[:-2], -1)
-        has_any = (active.amax(dim=-1, keepdim=True) > 0.5).to(dtype)
-        return self.net(flat) * self.out_scale * has_any
-
-
 class KeyframeInbetweener(nn.Module):
     """Flat Temporal Flow Matching Transformer over (B, N, D_flat) full-body tokens
     with native continuous per-channel constraint weights, relative temporal attention,
-    continuous masked Fourier motion-style conditioning, and optional sparse 3D effector handles."""
+    and continuous masked Fourier motion-style conditioning."""
 
     def __init__(
         self,
@@ -213,7 +168,6 @@ class KeyframeInbetweener(nn.Module):
         n_heads: int = 6,
         mlp_ratio: float = 4.0,
         max_time_dist: int = 16,
-        num_effectors: int = 0,
     ):
         super().__init__()
         self.feat_dim = feat_dim
@@ -223,13 +177,9 @@ class KeyframeInbetweener(nn.Module):
         self.n_heads = n_heads
         self.mlp_ratio = mlp_ratio
         self.max_time_dist = max_time_dist
-        self.num_effectors = int(num_effectors)
 
         # Packs [noisy_clip, active_target_poses, continuous_weights] per frame into one pose token.
         self.in_proj = nn.Linear(feat_dim * 3, d_model)
-        self.effector_encoder = (
-            FourierEffectorEncoder(self.num_effectors, d_model) if self.num_effectors > 0 else None
-        )
         self.pos_embed = SinusoidalWaveEncoder(d_model)
         self.time_embed = nn.Sequential(
             SinusoidalWaveEncoder(d_model),
@@ -262,8 +212,6 @@ class KeyframeInbetweener(nn.Module):
         frame_pad_mask: Optional[torch.Tensor] = None,   # (B, N) True = padded/ignored frame
         style_vec: Optional[torch.Tensor] = None,        # (B, K) or (B, N, K) continuous motion style coords
         style_mask: Optional[torch.Tensor] = None,       # (B, K) or (B, N, K) active mask in [0, 1]
-        effector_targets: Optional[torch.Tensor] = None, # (B, N, E, 3) canonical 3D handle coords (m)
-        effector_weights: Optional[torch.Tensor] = None, # (B, N, E) continuous handle weights in [0, 1]
     ) -> torch.Tensor:
         batch_size, num_frames, _ = noisy_clip.shape
 
@@ -271,15 +219,6 @@ class KeyframeInbetweener(nn.Module):
         has_constraint = (weight_mask > 1e-4).to(noisy_clip.dtype)
         frame_inputs = torch.cat([noisy_clip, target_poses * has_constraint, weight_mask], dim=-1)
         frame_tokens = self.in_proj(frame_inputs)
-
-        if (
-            self.effector_encoder is not None
-            and effector_targets is not None
-            and effector_weights is not None
-        ):
-            frame_tokens = frame_tokens + self.effector_encoder(
-                effector_targets.to(noisy_clip.dtype), effector_weights.to(noisy_clip.dtype)
-            )
 
         timeline_indices = torch.arange(num_frames, device=noisy_clip.device, dtype=noisy_clip.dtype)
         frame_tokens = frame_tokens + self.pos_embed(timeline_indices).unsqueeze(0)

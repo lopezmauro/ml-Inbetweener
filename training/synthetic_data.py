@@ -268,7 +268,7 @@ def sample_training_masks_and_weights(
     device: torch.device,
     root_only_boundary_prob: float = 0.25,
     path_xz_prob: float = 0.15,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Vectorized generator for variable clip lengths, boundary/interior weights, floor Path-XZ, and edit anchors.
 
     On `root_only_boundary_prob` of clips, Start/End lock ONLY Root XYZ (and no interior body
@@ -363,137 +363,7 @@ def sample_training_masks_and_weights(
     anchor_frames = torch.where(use_mid_anchor, cand_frames[:, 0], boundary_anchor)
 
     weight_mask = weight_mask.masked_fill(frame_pad_mask.unsqueeze(-1), 0.0)
-    return weight_mask, frame_pad_mask, clip_lengths, anchor_frames
-
-
-def sample_effector_handles(
-    gt_world_pos: torch.Tensor,           # (B, N, J, 3) post-aug canonical world positions (m)
-    effector_indices: List[int],          # length E
-    clip_lengths: torch.Tensor,           # (B,)
-    frame_pad_mask: torch.Tensor,         # (B, N) bool
-    handle_prob: float = 0.50,
-    soft_handle_noise_m: float = 0.12,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Samples diverse sparse 3D end-effector handles (point pins, hold spans, and 3D arcs).
-
-    Returns:
-        effector_targets: (B, N, E, 3) canonical meters (clean for w == 1, jittered for 0 < w < 1)
-        effector_weights: (B, N, E) continuous weights in [0, 1]
-    """
-    batch_size, max_frames = gt_world_pos.shape[0], gt_world_pos.shape[1]
-    num_eff = len(effector_indices)
-    device = gt_world_pos.device
-
-    clean_eff = gt_world_pos[:, :, effector_indices, :].float()  # (B, N, E, 3)
-    if handle_prob <= 0.0 or num_eff == 0:
-        return torch.zeros_like(clean_eff), torch.zeros((batch_size, max_frames, num_eff), device=device)
-
-    frame_grid = torch.arange(max_frames, device=device).unsqueeze(0)  # (1, N)
-    interior_ok = (frame_grid >= 1) & (frame_grid < (clip_lengths - 1).unsqueeze(1)) & (~frame_pad_mask)
-    interior_span = (clip_lengths - 2).clamp(min=1)
-
-    has_handles = torch.rand(batch_size, device=device) < handle_prob
-    mode_roll = torch.rand(batch_size, device=device)
-    is_point = mode_roll < 0.45
-    is_span = (mode_roll >= 0.45) & (mode_roll < 0.75)
-    is_traj = mode_roll >= 0.75
-
-    # Helper: select k active effectors per clip uniformly at random.
-    def _pick_effectors(max_k: int) -> torch.Tensor:
-        scores = torch.rand((batch_size, num_eff), device=device)
-        k = torch.randint(1, min(max_k, num_eff) + 1, (batch_size, 1), device=device)
-        return scores.argsort(dim=1).argsort(dim=1) < k  # (B, E) bool
-
-    # 1. Sparse Point Pins: 1-3 effectors x 1-3 interior frames each.
-    pt_eff = _pick_effectors(3)
-    pt_weights = torch.zeros((batch_size, max_frames, num_eff), device=device)
-    batch_arange = torch.arange(batch_size, device=device)
-    eff_arange = torch.arange(num_eff, device=device)
-    num_pins = torch.randint(1, 4, (batch_size, num_eff), device=device)
-    for slot in range(3):
-        slot_on = pt_eff & (slot < num_pins)
-        f_idx = (1 + (torch.rand((batch_size, num_eff), device=device) * interior_span.unsqueeze(1)).long()).clamp(
-            max=max_frames - 1
-        )
-        w_val = _sample_continuous_weights((batch_size, num_eff), device, free_prob=0.0, hard_prob=0.65)
-        w_val = w_val * slot_on.float()
-        pt_weights[batch_arange[:, None], f_idx, eff_arange[None, :]] = torch.maximum(
-            pt_weights[batch_arange[:, None], f_idx, eff_arange[None, :]], w_val
-        )
-
-    # 2. Contiguous Hold / Contact Spans: 1-2 effectors x 6..24 consecutive interior frames.
-    span_eff = _pick_effectors(2)
-    span_len = torch.randint(6, 25, (batch_size, num_eff), device=device)
-    max_start = (clip_lengths.unsqueeze(1) - 1 - span_len).clamp(min=1)
-    span_start = (1 + (torch.rand((batch_size, num_eff), device=device) * max_start.float()).long()).clamp(
-        max=max_frames - 1
-    )
-    span_end = span_start + span_len
-    in_span = (frame_grid.unsqueeze(-1) >= span_start.unsqueeze(1)) & (frame_grid.unsqueeze(-1) < span_end.unsqueeze(1))
-    span_w_val = _sample_continuous_weights((batch_size, 1, num_eff), device, free_prob=0.0, hard_prob=0.65)
-    span_weights = (in_span & span_eff.unsqueeze(1)).float() * span_w_val
-
-    # 3. 3D Trajectory Arc: 1-2 effectors across 35-85% of clip, strided every {1, 2, 4, 6} frames.
-    traj_eff = _pick_effectors(2)
-    traj_frac = torch.empty((batch_size, num_eff), device=device).uniform_(0.35, 0.85)
-    traj_len = (interior_span.unsqueeze(1).float() * traj_frac).long().clamp(min=4)
-    traj_max_s = (clip_lengths.unsqueeze(1) - 1 - traj_len).clamp(min=1)
-    traj_start = (1 + (torch.rand((batch_size, num_eff), device=device) * traj_max_s.float()).long()).clamp(
-        max=max_frames - 1
-    )
-    traj_strides = torch.tensor([1, 2, 4, 6], device=device)[
-        torch.randint(0, 4, (batch_size, num_eff), device=device)
-    ]
-    rel_f = frame_grid.unsqueeze(-1) - traj_start.unsqueeze(1)
-    in_traj = (rel_f >= 0) & (rel_f < traj_len.unsqueeze(1)) & ((rel_f % traj_strides.unsqueeze(1)) == 0)
-    traj_w_val = _sample_continuous_weights((batch_size, 1, num_eff), device, free_prob=0.0, hard_prob=0.50)
-    traj_weights = (in_traj & traj_eff.unsqueeze(1)).float() * traj_w_val
-
-    effector_weights = torch.where(is_point[:, None, None], pt_weights, span_weights)
-    effector_weights = torch.where(is_traj[:, None, None], traj_weights, effector_weights)
-    effector_weights = effector_weights * (has_handles.unsqueeze(1) & interior_ok).unsqueeze(-1).float()
-
-    # Apply calibrated 3D noise strictly to soft handles (0 < w < 1); hard handles stay exact.
-    hard_h = (effector_weights >= 0.999).float()
-    soft_h = ((effector_weights > 1e-4) & (effector_weights < 0.999)).float()
-    noise_std = (1.0 - effector_weights).unsqueeze(-1) * soft_handle_noise_m
-    noisy_eff = clean_eff + noise_std * torch.randn_like(clean_eff)
-    effector_targets = hard_h.unsqueeze(-1) * clean_eff + soft_h.unsqueeze(-1) * noisy_eff
-    return effector_targets, effector_weights
-
-
-def build_validation_effector_handles(
-    gt_world_pos: torch.Tensor,           # (B, N, J, 3)
-    effector_indices: List[int],          # length E (5: head, l_hand, r_hand, l_foot, r_foot)
-    frame_pad_mask: torch.Tensor,         # (B, N) bool
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Deterministic validation 3D handle benchmark (sparse hand/foot/head pins at 1/3 and 2/3)."""
-    batch_size, max_frames = gt_world_pos.shape[0], gt_world_pos.shape[1]
-    num_eff = len(effector_indices)
-    device = gt_world_pos.device
-
-    clean_eff = gt_world_pos[:, :, effector_indices, :].float()
-    effector_weights = torch.zeros((batch_size, max_frames, num_eff), device=device)
-    clip_lengths = (~frame_pad_mask).sum(dim=1).clamp(min=6)
-    f_one_third = (clip_lengths // 3).clamp(min=1, max=max_frames - 2)
-    f_two_third = ((2 * clip_lengths) // 3).clamp(min=2, max=max_frames - 2)
-    batch_arange = torch.arange(batch_size, device=device)
-
-    # Pin RightHand (idx 2) at 1/3 and LeftFoot (idx 3) at 2/3 on even clips;
-    # Head (idx 0) + LeftHand (idx 1) at 1/3 and RightFoot (idx 4) at 2/3 on odd clips.
-    even = (batch_arange % 2) == 0
-    odd = ~even
-    if num_eff >= 5:
-        effector_weights[batch_arange[even], f_one_third[even], 2] = 1.0
-        effector_weights[batch_arange[even], f_two_third[even], 3] = 1.0
-        effector_weights[batch_arange[odd], f_one_third[odd], 0] = 1.0
-        effector_weights[batch_arange[odd], f_one_third[odd], 1] = 1.0
-        effector_weights[batch_arange[odd], f_two_third[odd], 4] = 1.0
-    else:
-        effector_weights[batch_arange, f_one_third, 0] = 1.0
-
-    effector_targets = clean_eff * (effector_weights > 1e-4).unsqueeze(-1).float()
-    return effector_targets, effector_weights
+    return weight_mask, frame_pad_mask, anchor_frames
 
 
 def build_flow_matching_inputs(
