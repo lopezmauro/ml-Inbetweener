@@ -562,11 +562,15 @@ def generate_chained_motion(
                     continue
                 f0 = int(hdl["frame_start"])
                 f1 = int(hdl.get("frame_end", f0))
-                w_val = float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0))
-                if w_val <= 1e-4 or f1 < win_start or f0 > gen_end:
+                w_scalar = float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0))
+                w_arr = hdl.get("weights")
+                if f1 < win_start or f0 > gen_end or (w_arr is None and w_scalar <= 1e-4):
                     continue
                 world_pos = np.asarray(hdl["world_pos_m"], dtype=np.float32)
                 for gf in range(max(f0, win_start), min(f1, gen_end) + 1):
+                    w_val = float(w_arr[gf - f0]) if w_arr is not None else w_scalar
+                    if w_val <= 1e-4:
+                        continue
                     lf = gf - win_start
                     p_world = world_pos[gf - f0] if world_pos.ndim == 2 else world_pos
                     if w_val >= eff_w_np[lf, e_idx]:

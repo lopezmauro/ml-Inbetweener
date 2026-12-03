@@ -10,6 +10,7 @@ bl_info = {
 
 import atexit
 import json
+import math
 import subprocess
 from pathlib import Path
 import bpy
@@ -46,9 +47,15 @@ EFFECTOR_ITEMS = [
 ]
 EFFECTOR_LABELS = {k: lbl for k, lbl, _ in EFFECTOR_ITEMS}
 HANDLE_MODE_ITEMS = [
-    ("POINT", "Point", "Pin 3D position at one frame"),
-    ("HOLD", "Hold", "Hold static 3D position across Start..End frames"),
-    ("TRAJECTORY", "Trajectory", "Follow the Empty's animated 3D path across Start..End frames"),
+    ("HOLD", "Static", "Reach toward the Empty's static 3D position across Start..End"),
+    ("TRAJECTORY", "Trajectory", "Follow the Empty's animated 3D path across Start..End"),
+]
+HANDLE_EASE_ITEMS = [
+    ("SMOOTH", "Smooth (S-Curve)", "Cosine ease-in/out with zero slope at start and peak"),
+    ("LINEAR", "Linear", "Constant-rate linear ramp in and out"),
+    ("EASE_IN", "Ease In (Quad)", "Slow start with snappier arrival into the handle"),
+    ("EASE_OUT", "Ease Out (Quad)", "Fast grab with soft settle near the peak"),
+    ("CUBIC", "Cubic (Steep S)", "Extra-soft entry/exit with sharper mid transition"),
 ]
 
 # Continuous motion style axes (matches core/motion_style.py STYLE_AXIS_NAMES).
@@ -672,9 +679,29 @@ class INBTW_EffectorHandle(bpy.types.PropertyGroup):
     enabled: bpy.props.BoolProperty(name="Active", default=True)
     effector: bpy.props.EnumProperty(name="Effector", items=EFFECTOR_ITEMS, default="right_hand")
     target: bpy.props.PointerProperty(name="Target", type=bpy.types.Object)
-    mode: bpy.props.EnumProperty(name="Mode", items=HANDLE_MODE_ITEMS, default="POINT")
-    frame_start: bpy.props.IntProperty(name="Frame", default=30, min=2, max=1199, update=_on_handle_start_update)
-    frame_end: bpy.props.IntProperty(name="End", default=45, min=2, max=1199, update=_on_handle_end_update)
+    mode: bpy.props.EnumProperty(name="Mode", items=HANDLE_MODE_ITEMS, default="HOLD")
+    frame_start: bpy.props.IntProperty(name="Start", default=20, min=2, max=1199, update=_on_handle_start_update)
+    frame_end: bpy.props.IntProperty(name="End", default=40, min=2, max=1199, update=_on_handle_end_update)
+    ease_in: bpy.props.IntProperty(
+        name="Ease In",
+        default=8,
+        min=0,
+        max=200,
+        description="Frames from Start to ramp handle influence from 0 to Weight",
+    )
+    ease_out: bpy.props.IntProperty(
+        name="Ease Out",
+        default=8,
+        min=0,
+        max=200,
+        description="Frames before End to ramp handle influence from Weight back to 0",
+    )
+    ease_curve: bpy.props.EnumProperty(
+        name="Ease Curve",
+        items=HANDLE_EASE_ITEMS,
+        default="SMOOTH",
+        description="Ramp shape for Ease In and Ease Out",
+    )
     weight: bpy.props.FloatProperty(name="Weight", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
 
 
@@ -805,8 +832,9 @@ class INBTW_UL_Handles(bpy.types.UIList):
         row.prop(item, "enabled", text="")
         eff_lbl = EFFECTOR_LABELS.get(item.effector, item.effector)
         tgt_name = item.target.name if item.target else "<No Target>"
-        span_txt = f"F{item.frame_start}" if item.mode == "POINT" else f"F{item.frame_start}-{item.frame_end}"
-        row.label(text=f"{eff_lbl}: {tgt_name} [{span_txt}, {item.weight:.2f}]", icon="EMPTY_DATA")
+        span_txt = f"F{item.frame_start}" if item.frame_start == item.frame_end else f"F{item.frame_start}-{item.frame_end}"
+        ease_txt = f" E{item.ease_in}/{item.ease_out}" if (item.ease_in > 0 or item.ease_out > 0) else ""
+        row.label(text=f"{eff_lbl}: {tgt_name} [{span_txt}{ease_txt}, {item.weight:.2f}]", icon="EMPTY_DATA")
 
 
 class INBTW_OT_RefreshStyles(bpy.types.Operator):
@@ -1041,8 +1069,11 @@ class INBTW_OT_AddHandle(bpy.types.Operator):
         item = s.handles.add()
         item.effector = default_eff
         cur_f = max(2, int(context.scene.frame_current))
-        item.frame_start = cur_f
-        item.frame_end = min(1199, cur_f + 15)
+        item.frame_start = max(2, cur_f - 10)
+        item.frame_end = min(1199, cur_f + 10)
+        item.ease_in = 8
+        item.ease_out = 8
+        item.ease_curve = "SMOOTH"
         item.target = _spawn_handle_empty(context, default_eff, pos_bl)
         s.active_handle_idx = len(s.handles) - 1
         return {"FINISHED"}
@@ -1130,8 +1161,52 @@ class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _shape_ease(u: float, curve: str) -> float:
+    """Maps normalized ramp progress u in [0, 1] through the selected ease curve."""
+    u = max(0.0, min(1.0, float(u)))
+    if curve == "LINEAR":
+        return u
+    if curve == "EASE_IN":
+        return u * u
+    if curve == "EASE_OUT":
+        inv = 1.0 - u
+        return 1.0 - inv * inv
+    if curve == "CUBIC":
+        return u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+    # Default SMOOTH: raised-cosine S-curve with zero derivative at both endpoints.
+    return 0.5 * (1.0 - math.cos(math.pi * u))
+
+
+def _eval_handle_envelope(
+    f0: int, f1: int, ease_in: int, ease_out: int, ease_curve: str, peak_weight: float
+) -> list:
+    """Computes per-frame influence weights across [f0, f1] using ease-in/out ramps and curve shape."""
+    span = max(0, int(f1) - int(f0))
+    if span == 0:
+        return [round(float(peak_weight), 4)]
+
+    eff_in = max(0.0, float(ease_in))
+    eff_out = max(0.0, float(ease_out))
+    # If ease_in + ease_out exceeds the span, scale proportionally so peak still hits peak_weight.
+    if eff_in + eff_out > float(span):
+        scale = float(span) / (eff_in + eff_out)
+        eff_in *= scale
+        eff_out *= scale
+
+    weights = []
+    for i in range(span + 1):
+        if eff_in > 1e-5 and i < eff_in:
+            env = _shape_ease(float(i) / eff_in, ease_curve)
+        elif eff_out > 1e-5 and i > float(span) - eff_out:
+            env = _shape_ease((float(span) - float(i)) / eff_out, ease_curve)
+        else:
+            env = 1.0
+        weights.append(round(float(peak_weight) * env, 4))
+    return weights
+
+
 def _extract_handles_payload(context, s, handle_range=None) -> list:
-    """Packs active 3D end-effector handles (POINT, HOLD, or TRAJECTORY) in BVH Y-up meters."""
+    """Packs active 3D end-effector handles (Static or Trajectory) with per-frame ease-in/out weights."""
     active = [
         (idx, h)
         for idx, h in enumerate(s.handles)
@@ -1147,8 +1222,9 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
         orig_frame = int(scene.frame_current)
         try:
             for idx, h in traj_items:
-                f0 = int(h.frame_start)
-                f1 = max(f0, int(h.frame_end))
+                orig_f0 = int(h.frame_start)
+                orig_f1 = max(orig_f0, int(h.frame_end))
+                f0, f1 = orig_f0, orig_f1
                 if handle_range is not None:
                     p_s, p_e, _ = handle_range
                     f0 = max(f0, p_s)
@@ -1161,7 +1237,7 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
                     tgt_eval = h.target.evaluated_get(context.evaluated_depsgraph_get())
                     bvh_p = M_BL_TO_BVH @ tgt_eval.matrix_world.translation
                     pts.append([round(float(bvh_p.x), 5), round(float(bvh_p.y), 5), round(float(bvh_p.z), 5)])
-                traj_samples[idx] = (f0, f1, pts)
+                traj_samples[idx] = (orig_f0, orig_f1, f0, f1, pts)
         finally:
             scene.frame_set(orig_frame)
 
@@ -1172,10 +1248,11 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
             item = traj_samples.get(idx)
             if item is None:
                 continue
-            f0, f1, world_pos = item
+            orig_f0, orig_f1, f0, f1, world_pos = item
         else:
-            f0 = int(h.frame_start)
-            f1 = f0 if h.mode == "POINT" else max(f0, int(h.frame_end))
+            orig_f0 = int(h.frame_start)
+            orig_f1 = max(orig_f0, int(h.frame_end))
+            f0, f1 = orig_f0, orig_f1
             if handle_range is not None:
                 p_s, p_e, _ = handle_range
                 f0 = max(f0, p_s)
@@ -1185,6 +1262,12 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
             tgt_eval = h.target.evaluated_get(context.evaluated_depsgraph_get())
             bvh_p = M_BL_TO_BVH @ tgt_eval.matrix_world.translation
             world_pos = [round(float(bvh_p.x), 5), round(float(bvh_p.y), 5), round(float(bvh_p.z), 5)]
+
+        # Evaluate full ease-in/out envelope on [orig_f0, orig_f1] then slice to [f0, f1] for partial regen.
+        full_weights = _eval_handle_envelope(
+            orig_f0, orig_f1, int(h.ease_in), int(h.ease_out), str(h.ease_curve), w
+        )
+        sliced_weights = full_weights[f0 - orig_f0 : f1 - orig_f0 + 1]
 
         if handle_range is not None:
             _, _, span_start = handle_range
@@ -1197,6 +1280,7 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
             "frame_end": int(f1),
             "world_pos_m": world_pos,
             "weight": w,
+            "weights": sliced_weights,
         })
     return payload
 
@@ -1588,12 +1672,14 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
             trow.prop(hdl, "target", text="")
             trow.operator("inbetweener.snap_handle", text="Snap", icon="SNAP_ON")
             frow = sub.row(align=True)
-            if hdl.mode == "POINT":
-                frow.prop(hdl, "frame_start", text="Frame")
-            else:
-                frow.prop(hdl, "frame_start", text="Start")
-                frow.prop(hdl, "frame_end", text="End")
-            sub.prop(hdl, "weight", slider=True)
+            frow.prop(hdl, "frame_start", text="Start")
+            frow.prop(hdl, "frame_end", text="End")
+            ezrow = sub.row(align=True)
+            ezrow.prop(hdl, "ease_in", text="Ease In")
+            ezrow.prop(hdl, "ease_out", text="Ease Out")
+            crow = sub.row(align=True)
+            crow.prop(hdl, "ease_curve", text="")
+            crow.prop(hdl, "weight", slider=True)
 
         # 4. Motion Feel.
         box = layout.box()

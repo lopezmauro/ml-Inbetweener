@@ -367,19 +367,27 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             continue
         f_start = max(1, raw_f0)
         f_end = min(num_frames - 2, raw_f1)
+        lo = f_start - raw_f0
+        hi = f_end - raw_f0 + 1
         world_pos = np.asarray(hdl["world_pos_m"], dtype=np.float32)
         if world_pos.ndim == 2:
-            lo = f_start - raw_f0
-            hi = f_end - raw_f0 + 1
             world_pos = world_pos[lo:hi]
             if len(world_pos) == 0:
                 continue
+        raw_weights = hdl.get("weights")
+        if raw_weights is not None:
+            weights_arr = np.clip(np.asarray(raw_weights, dtype=np.float32)[lo:hi], 0.0, 1.0)
+            if len(weights_arr) != (f_end - f_start + 1):
+                weights_arr = None
+        else:
+            weights_arr = None
         resolved_handles.append({
             "effector_idx": effector_name_to_idx[eff_key],
             "frame_start": f_start,
             "frame_end": f_end,
             "world_pos_m": world_pos,
             "weight": float(np.clip(hdl.get("weight", 1.0), 0.0, 1.0)),
+            "weights": weights_arr,
         })
 
     # 5. Generate single-window (<= 120f) or lookahead-chained motion (> 120f).
