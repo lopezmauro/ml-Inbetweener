@@ -14,6 +14,8 @@ import math
 import subprocess
 from pathlib import Path
 import bpy
+import gpu
+from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Quaternion, Vector, geometry
 
 # Default workspace paths (editable in Settings tab).
@@ -232,6 +234,49 @@ def _on_ui_tab_update(self, context):
     """Auto-warms the background worker as soon as the user switches to the Feel tab."""
     if self.ui_tab == "FEEL" and not _WORKER.is_alive():
         _ensure_worker_warm(self)
+
+
+def _tag_view3d_redraw(context=None):
+    """Requests a viewport redraw across all 3D View areas so GPU guides update immediately."""
+    wm = getattr(context, "window_manager", None) if context is not None else getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _on_active_inbetween_update(self, context):
+    """Selects the chosen In-Between pose in Object Mode and refreshes its viewport highlight."""
+    if 0 <= self.active_inbetween_idx < len(self.inbetweens):
+        arm = self.inbetweens[self.active_inbetween_idx].armature
+        if arm is not None and arm.name in bpy.data.objects and context.mode == "OBJECT":
+            try:
+                bpy.ops.object.select_all(action="DESELECT")
+                arm.select_set(True)
+                context.view_layer.objects.active = arm
+            except Exception:
+                pass
+    _tag_view3d_redraw(context)
+
+
+def _on_active_handle_update(self, context):
+    """Selects the chosen 3D Handle Empty in Object Mode and refreshes its viewport highlight."""
+    if 0 <= self.active_handle_idx < len(self.handles):
+        tgt = self.handles[self.active_handle_idx].target
+        if tgt is not None and tgt.name in bpy.data.objects and context.mode == "OBJECT":
+            try:
+                bpy.ops.object.select_all(action="DESELECT")
+                tgt.select_set(True)
+                context.view_layer.objects.active = tgt
+            except Exception:
+                pass
+    _tag_view3d_redraw(context)
+
+
+def _on_guides_toggle_update(self, context):
+    _tag_view3d_redraw(context)
 
 
 def _make_auto_pin_cb(pin_prop_name: str):
@@ -770,11 +815,21 @@ class INBTW_RigMappingItem(bpy.types.PropertyGroup):
 def _on_regen_start_update(self, context):
     if self.regen_start >= self.regen_end:
         self.regen_end = min(1200, self.regen_start + 1)
+    _tag_view3d_redraw(context)
 
 
 def _on_regen_end_update(self, context):
     if self.regen_end <= self.regen_start:
         self.regen_start = max(1, self.regen_end - 1)
+    _tag_view3d_redraw(context)
+
+
+def _on_use_regen_range_update(self, context):
+    if self.use_regen_range and _OVERLAY_CACHE["frame_end"] < _OVERLAY_CACHE["frame_start"]:
+        gen_obj = bpy.data.objects.get("Generated_Motion")
+        if gen_obj is not None:
+            _refresh_overlay_motion_cache(context, gen_obj)
+    _tag_view3d_redraw(context)
 
 
 class INBTW_Settings(bpy.types.PropertyGroup):
@@ -812,10 +867,20 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     end_root_weight: bpy.props.FloatProperty(name="Root Position", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
 
     inbetweens: bpy.props.CollectionProperty(type=INBTW_InbetweenPose)
-    active_inbetween_idx: bpy.props.IntProperty(name="Active In-Between", default=0)
+    active_inbetween_idx: bpy.props.IntProperty(
+        name="Active In-Between", default=0, update=_on_active_inbetween_update
+    )
 
     handles: bpy.props.CollectionProperty(type=INBTW_EffectorHandle)
-    active_handle_idx: bpy.props.IntProperty(name="Active Handle", default=0)
+    active_handle_idx: bpy.props.IntProperty(
+        name="Active Handle", default=0, update=_on_active_handle_update
+    )
+    show_viewport_guides: bpy.props.BoolProperty(
+        name="Show Viewport Guides",
+        default=True,
+        update=_on_guides_toggle_update,
+        description="Display pose halos, 3D handle ease-in/out trails, and regen range overlays in the 3D Viewport",
+    )
 
     path_curve: bpy.props.PointerProperty(name="Path Curve", type=bpy.types.Object, poll=_is_curve)
     path_strength: bpy.props.FloatProperty(
@@ -879,6 +944,7 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     use_regen_range: bpy.props.BoolProperty(
         name="Range",
         default=False,
+        update=_on_use_regen_range_update,
         description="Regenerate only the Start-End frame range on Generated_Motion instead of the full clip",
     )
     regen_start: bpy.props.IntProperty(
@@ -1020,17 +1086,96 @@ class INBTW_OT_SpawnPoseRig(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _copy_evaluated_pose_to_armature(context, src_obj, dst_obj) -> None:
+    """Copies src_obj's evaluated world transform and pose-bone transforms at the current frame onto dst_obj."""
+    src_eval = src_obj.evaluated_get(context.evaluated_depsgraph_get())
+    dst_obj.matrix_world = src_eval.matrix_world.copy()
+    for dst_pb in dst_obj.pose.bones:
+        src_pb = src_eval.pose.bones.get(dst_pb.name)
+        if src_pb is None:
+            continue
+        dst_pb.location = src_pb.location.copy()
+        dst_pb.scale = src_pb.scale.copy()
+        dst_pb.rotation_mode = src_pb.rotation_mode
+        if src_pb.rotation_mode == "QUATERNION":
+            dst_pb.rotation_quaternion = src_pb.rotation_quaternion.copy()
+        elif src_pb.rotation_mode == "AXIS_ANGLE":
+            dst_pb.rotation_axis_angle = tuple(src_pb.rotation_axis_angle)
+        else:
+            dst_pb.rotation_euler = src_pb.rotation_euler.copy()
+
+
+def _duplicate_pose_at_current_frame(context, src_obj, name_prefix: str):
+    """Duplicates an armature, strips animation, and freezes its evaluated pose at the current frame."""
+    if context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    dup_obj = src_obj.copy()
+    dup_obj.data = src_obj.data.copy()
+    dup_obj.name = name_prefix
+    if dup_obj.animation_data is not None:
+        dup_obj.animation_data_clear()
+    dup_obj.show_in_front = True
+    dup_obj.data.display_type = "STICK"
+    context.collection.objects.link(dup_obj)
+    _copy_evaluated_pose_to_armature(context, src_obj, dup_obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    dup_obj.select_set(True)
+    context.view_layer.objects.active = dup_obj
+    return dup_obj
+
+
 class INBTW_OT_AddInbetween(bpy.types.Operator):
     bl_idname = "inbetweener.add_inbetween"
     bl_label = "Add In-Between"
+    bl_description = "Duplicate the character skeleton at the current frame as a new editable In-Between pose"
 
     def execute(self, context):
         s = context.scene.inbetweener_settings
+        cur_f = max(2, int(context.scene.frame_current))
+        src_obj = bpy.data.objects.get("Generated_Motion") or s.start_armature or s.end_armature
+
         item = s.inbetweens.add()
-        if context.active_object and context.active_object.type == "ARMATURE":
+        if src_obj is not None and src_obj.type == "ARMATURE":
+            dup_obj = _duplicate_pose_at_current_frame(context, src_obj, f"InBetween_F{cur_f}")
+            item.armature = dup_obj
+            item.auto_frame = False
+            item.frame = cur_f
+        elif context.active_object and context.active_object.type == "ARMATURE":
             if context.active_object not in (s.start_armature, s.end_armature):
                 item.armature = context.active_object
+                item.auto_frame = False
+                item.frame = cur_f
         s.active_inbetween_idx = len(s.inbetweens) - 1
+        _tag_view3d_redraw(context)
+        return {"FINISHED"}
+
+
+class INBTW_OT_SnapInbetween(bpy.types.Operator):
+    bl_idname = "inbetweener.snap_inbetween"
+    bl_label = "Snap to Current Frame"
+    bl_description = "Copy Generated_Motion's pose at the current frame onto this In-Between skeleton and update its frame"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        if not (0 <= s.active_inbetween_idx < len(s.inbetweens)):
+            return {"CANCELLED"}
+        item = s.inbetweens[s.active_inbetween_idx]
+        src_obj = bpy.data.objects.get("Generated_Motion") or s.start_armature or s.end_armature
+        if src_obj is None or src_obj.type != "ARMATURE":
+            self.report({"ERROR"}, "No Generated_Motion or reference skeleton available to snap from.")
+            return {"CANCELLED"}
+
+        cur_f = max(2, int(context.scene.frame_current))
+        if item.armature is None:
+            item.armature = _duplicate_pose_at_current_frame(context, src_obj, f"InBetween_F{cur_f}")
+        else:
+            if item.armature.animation_data is not None:
+                item.armature.animation_data_clear()
+            _copy_evaluated_pose_to_armature(context, src_obj, item.armature)
+        item.auto_frame = False
+        item.frame = cur_f
+        _tag_view3d_redraw(context)
+        self.report({"INFO"}, f"Snapped '{item.armature.name}' to frame {cur_f}.")
         return {"FINISHED"}
 
 
@@ -1043,6 +1188,7 @@ class INBTW_OT_RemoveInbetween(bpy.types.Operator):
         if 0 <= s.active_inbetween_idx < len(s.inbetweens):
             s.inbetweens.remove(s.active_inbetween_idx)
             s.active_inbetween_idx = min(s.active_inbetween_idx, max(0, len(s.inbetweens) - 1))
+        _tag_view3d_redraw(context)
         return {"FINISHED"}
 
 
@@ -1103,6 +1249,11 @@ class INBTW_OT_AddHandle(bpy.types.Operator):
         item.ease_curve = "SMOOTH"
         item.target = _spawn_handle_empty(context, default_eff, pos_bl)
         s.active_handle_idx = len(s.handles) - 1
+        if _OVERLAY_CACHE["frame_end"] < _OVERLAY_CACHE["frame_start"]:
+            gen_obj = bpy.data.objects.get("Generated_Motion")
+            if gen_obj is not None:
+                _refresh_overlay_motion_cache(context, gen_obj)
+        _tag_view3d_redraw(context)
         return {"FINISHED"}
 
 
@@ -1378,12 +1529,115 @@ def _build_inference_request(
     return request_data
 
 
+def _closest_point_on_polyline_2d(px: float, py: float, pts_xy: list):
+    """Returns (dist, closest_x, closest_y) from 2D point (px, py) to a polyline."""
+    best_d2 = float("inf")
+    best_x, best_y = px, py
+    for (ax, ay), (bx, by) in zip(pts_xy[:-1], pts_xy[1:]):
+        dx, dy = bx - ax, by - ay
+        seg_len2 = dx * dx + dy * dy
+        if seg_len2 <= 1e-10:
+            cx, cy = ax, ay
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+            cx, cy = ax + t * dx, ay + t * dy
+        d2 = (px - cx) ** 2 + (py - cy) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_x, best_y = cx, cy
+    return math.sqrt(best_d2), best_x, best_y
+
+
+def _get_pelvis_world_bl(context, arm_obj) -> Vector:
+    """Returns an armature's evaluated root/pelvis world position in Blender coordinates."""
+    arm_eval = arm_obj.evaluated_get(context.evaluated_depsgraph_get())
+    root_pb = next((pb for pb in arm_eval.pose.bones if pb.parent is None), None)
+    return (arm_eval.matrix_world @ root_pb.head).copy() if root_pb is not None else arm_eval.matrix_world.translation.copy()
+
+
+def _find_path_pose_conflicts(context, s, threshold_m: float = 0.35) -> list:
+    """Finds active In-Between poses whose pelvis XY sits significantly off the active Path Curve."""
+    if s.path_curve is None or float(s.path_strength) <= 1e-4:
+        return []
+    curve_data = sample_blender_curve_bvh(context, s.path_curve)
+    pts_xz = curve_data.get("points_xz_m", [])
+    if len(pts_xz) < 2:
+        return []
+    # Inverse of M_BL_TO_BVH: x_bl = x_bvh, y_bl = -z_bvh.
+    pts_xy = [(float(px), -float(pz)) for px, pz in pts_xz]
+
+    conflicts = []
+    for idx, item in enumerate(s.inbetweens):
+        if item.armature is None or float(item.root_weight) <= 0.1:
+            continue
+        if s.use_regen_range and (item.auto_frame or not (int(s.regen_start) <= int(item.frame) <= int(s.regen_end))):
+            continue
+        pelvis_bl = _get_pelvis_world_bl(context, item.armature)
+        dist_m, cx, cy = _closest_point_on_polyline_2d(float(pelvis_bl.x), float(pelvis_bl.y), pts_xy)
+        if dist_m > threshold_m:
+            conflicts.append({
+                "idx": idx,
+                "name": item.armature.name,
+                "dist_m": dist_m,
+                "dx": cx - float(pelvis_bl.x),
+                "dy": cy - float(pelvis_bl.y),
+            })
+    return conflicts
+
+
 class INBTW_OT_Generate(bpy.types.Operator):
     bl_idname = "inbetweener.generate"
     bl_label = "Generate Motion"
     bl_description = "Generate full clip or locally regenerate the selected Start-End frame range (auto-warms worker)"
 
     increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+    conflict_action: bpy.props.EnumProperty(
+        name="Resolution",
+        items=[
+            ("MOVE_TO_PATH", "Move Pose(s) to Path", "Shift conflicting pose XY onto the nearest curve point (keeps Z & rotations)"),
+            ("SOFTEN_ROOT", "Ignore Pose Root (Follow Path)", "Set conflicting pose root weight to 0 so the Path drives root XY"),
+            ("CONTINUE", "Continue Anyway", "Keep both as-is and generate"),
+        ],
+        default="MOVE_TO_PATH",
+        options={"HIDDEN"},
+    )
+    _pending_conflicts: list = []
+
+    def invoke(self, context, event):
+        s = context.scene.inbetweener_settings
+        conflicts = _find_path_pose_conflicts(context, s)
+        if conflicts:
+            self._pending_conflicts = conflicts
+            self.conflict_action = "MOVE_TO_PATH"
+            return context.window_manager.invoke_props_dialog(self, width=380)
+        self._pending_conflicts = []
+        return self.execute(context)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="In-Between Pose(s) conflict with Path Curve:", icon="ERROR")
+        box = layout.box()
+        for c in self._pending_conflicts:
+            box.label(text=f"• {c['name']} is {c['dist_m']:.2f}m off the path", icon="ARMATURE_DATA")
+        layout.separator()
+        layout.prop(self, "conflict_action", expand=True)
+
+    def _apply_conflict_resolution(self, context, s) -> None:
+        if not self._pending_conflicts or self.conflict_action == "CONTINUE":
+            return
+        for c in self._pending_conflicts:
+            idx = int(c["idx"])
+            if not (0 <= idx < len(s.inbetweens)):
+                continue
+            item = s.inbetweens[idx]
+            if self.conflict_action == "MOVE_TO_PATH" and item.armature is not None:
+                item.armature.matrix_world.translation = item.armature.matrix_world.translation + Vector(
+                    (float(c["dx"]), float(c["dy"]), 0.0)
+                )
+            elif self.conflict_action == "SOFTEN_ROOT":
+                item.root_weight = 0.0
+        self._pending_conflicts = []
+        _tag_view3d_redraw(context)
 
     def _run_range_regen(self, context, s, data_pt: Path, ckpt_pt: Path, out_bvh: Path):
         scene = context.scene
@@ -1484,7 +1738,9 @@ class INBTW_OT_Generate(bpy.types.Operator):
         bake_motion_to_armature(
             context, gen_obj, motion_data, span_start=span_start, keep_start=p_start, keep_end=p_end
         )
+        _refresh_overlay_motion_cache(context, gen_obj)
         scene.frame_set(orig_frame)
+        _tag_view3d_redraw(context)
 
         elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
         s.last_status = f"Spliced F{p_start}-F{p_end} ({span_len}f ctx) in {elapsed_s:.2f}s"
@@ -1506,6 +1762,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         if self.increment_seed:
             s.seed = (int(s.seed) + 1) % 1000000
+
+        self._apply_conflict_resolution(context, s)
 
         # Auto-warm the background worker on first press if it isn't alive yet.
         if not _WORKER.is_alive() and not _ensure_worker_warm(s):
@@ -1588,14 +1846,273 @@ class INBTW_OT_Generate(bpy.types.Operator):
         if gen_frames >= 2:
             s.regen_end = min(max(2, int(s.regen_end)), gen_frames)
             s.regen_start = min(max(1, int(s.regen_start)), s.regen_end - 1)
+        _refresh_overlay_motion_cache(context, gen_obj)
         clamped_f = min(max(1, context.scene.frame_current), gen_frames)
         context.scene.frame_set(clamped_f)
+        _tag_view3d_redraw(context)
 
         elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
         win_suffix = f", {gen_windows}w" if gen_windows > 1 else ""
         s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s{win_suffix}"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
+
+
+# --- Lightweight GPU Viewport Guides Overlay ---
+
+_DRAW_HANDLER = None
+_OVERLAY_CACHE = {
+    "obj_name": "",
+    "frame_start": 1,
+    "frame_end": 0,
+    "floor_z": 0.0,
+    "root_pts": [],
+    "eff_pts": {},
+}
+
+_EFFECTOR_BONE_PREDS = {
+    "head": lambda s: "head" in s,
+    "left_hand": lambda s: "left" in s and ("wrist" in s or "hand" in s),
+    "right_hand": lambda s: "right" in s and ("wrist" in s or "hand" in s),
+    "left_foot": lambda s: "left" in s and ("ankle" in s or "foot" in s),
+    "right_foot": lambda s: "right" in s and ("ankle" in s or "foot" in s),
+}
+
+
+def _get_gpu_shader(name: str):
+    """Returns a built-in GPU shader compatible across Blender 3.6 through 5.0."""
+    try:
+        return gpu.shader.from_builtin(name)
+    except ValueError:
+        return gpu.shader.from_builtin(f"3D_{name}")
+
+
+def _refresh_overlay_motion_cache(context, gen_obj) -> None:
+    """Samples Generated_Motion's root and 5 effector trails once after bake for zero-lag GPU drawing."""
+    if gen_obj is None or gen_obj.type != "ARMATURE":
+        return
+    scene = context.scene
+    f_start, f_end = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
+    if f_end < f_start:
+        return
+
+    bone_names = {}
+    root_name = None
+    for pb in gen_obj.pose.bones:
+        if pb.parent is None and root_name is None:
+            root_name = pb.name
+        low = pb.name.lower()
+        for eff_key, pred in _EFFECTOR_BONE_PREDS.items():
+            if eff_key not in bone_names and pred(low):
+                bone_names[eff_key] = pb.name
+
+    orig_frame = int(scene.frame_current)
+    root_pts = []
+    eff_pts = {k: [] for k in bone_names}
+    try:
+        for f in range(f_start, f_end + 1):
+            scene.frame_set(f)
+            arm_eval = gen_obj.evaluated_get(context.evaluated_depsgraph_get())
+            mw = arm_eval.matrix_world
+            rpb = arm_eval.pose.bones.get(root_name) if root_name else None
+            rp = (mw @ rpb.head) if rpb is not None else mw.translation
+            root_pts.append((float(rp.x), float(rp.y), float(rp.z)))
+            for eff_key, bname in bone_names.items():
+                epb = arm_eval.pose.bones.get(bname)
+                ep = (mw @ epb.head) if epb is not None else rp
+                eff_pts[eff_key].append((float(ep.x), float(ep.y), float(ep.z)))
+    finally:
+        scene.frame_set(orig_frame)
+
+    _OVERLAY_CACHE["obj_name"] = gen_obj.name
+    _OVERLAY_CACHE["frame_start"] = int(f_start)
+    _OVERLAY_CACHE["frame_end"] = int(f_end)
+    _OVERLAY_CACHE["floor_z"] = float(gen_obj.matrix_world.translation.z) + 0.015
+    _OVERLAY_CACHE["root_pts"] = root_pts
+    _OVERLAY_CACHE["eff_pts"] = eff_pts
+
+
+def _circle_line_verts(center: tuple, radius: float, plane: str = "XY", segments: int = 28) -> list:
+    cx, cy, cz = center
+    pts = []
+    for i in range(segments):
+        a0 = 2.0 * math.pi * i / segments
+        a1 = 2.0 * math.pi * (i + 1) / segments
+        c0, s0 = math.cos(a0) * radius, math.sin(a0) * radius
+        c1, s1 = math.cos(a1) * radius, math.sin(a1) * radius
+        if plane == "XY":
+            pts.append((cx + c0, cy + s0, cz))
+            pts.append((cx + c1, cy + s1, cz))
+        elif plane == "XZ":
+            pts.append((cx + c0, cy, cz + s0))
+            pts.append((cx + c1, cy, cz + s1))
+        else:
+            pts.append((cx, cy + c0, cz + s0))
+            pts.append((cx, cy + c1, cz + s1))
+    return pts
+
+
+def _draw_uniform_lines(shader, coords: list, color: tuple, width: float = 2.0) -> None:
+    if not coords:
+        return
+    gpu.state.line_width_set(width)
+    shader.bind()
+    shader.uniform_float("color", color)
+    batch_for_shader(shader, "LINES", {"pos": coords}).draw(shader)
+
+
+def _lerp_weight_color(w: float) -> tuple:
+    """Maps handle weight w in [0, 1] from cool cyan (ease edge) to warm gold-orange (full lock)."""
+    w = max(0.0, min(1.0, float(w)))
+    return (
+        0.18 + 0.82 * w,
+        0.82 - 0.22 * w,
+        1.00 - 0.90 * w,
+        0.28 + 0.67 * w,
+    )
+
+
+def _draw_viewport_guides() -> None:
+    """POST_VIEW GPU draw handler rendering pose halos, 3D handle ease trails, and regen range."""
+    ctx = bpy.context
+    scene = getattr(ctx, "scene", None)
+    if scene is None:
+        return
+    s = getattr(scene, "inbetweener_settings", None)
+    if s is None or not s.show_viewport_guides:
+        return
+
+    try:
+        shader_u = _get_gpu_shader("UNIFORM_COLOR")
+        shader_s = _get_gpu_shader("SMOOTH_COLOR")
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("LESS_EQUAL")
+
+        # 1. In-Between Pose Ground Halos (bright gold double ring on selected pose).
+        for idx, item in enumerate(s.inbetweens):
+            arm = item.armature
+            if arm is None or arm.name not in bpy.data.objects:
+                continue
+            mw = arm.matrix_world
+            root_pb = next((pb for pb in arm.pose.bones if pb.parent is None), None)
+            pelvis = (mw @ root_pb.head) if root_pb is not None else mw.translation
+            floor_z = float(mw.translation.z) + 0.015
+            center = (float(pelvis.x), float(pelvis.y), floor_z)
+            is_active = idx == int(s.active_inbetween_idx)
+            if is_active:
+                ring_a = _circle_line_verts(center, 0.34, "XY")
+                ring_b = _circle_line_verts(center, 0.41, "XY")
+                tick = [center, (float(pelvis.x), float(pelvis.y), float(pelvis.z))]
+                _draw_uniform_lines(shader_u, ring_a + ring_b, (1.0, 0.78, 0.15, 0.92), width=2.8)
+                _draw_uniform_lines(shader_u, tick, (1.0, 0.78, 0.15, 0.55), width=1.8)
+            else:
+                ring = _circle_line_verts(center, 0.28, "XY")
+                _draw_uniform_lines(shader_u, ring, (0.35, 0.72, 1.0, 0.40), width=1.6)
+
+        # 2. 3D Effector Handle Area of Effect (ease-in/out 3D trail + playhead tether & pulse).
+        cur_f = int(scene.frame_current)
+        cache_ok = (
+            _OVERLAY_CACHE["frame_end"] >= _OVERLAY_CACHE["frame_start"]
+            and bpy.data.objects.get(_OVERLAY_CACHE["obj_name"]) is not None
+        )
+        c_f0 = _OVERLAY_CACHE["frame_start"]
+        c_f1 = _OVERLAY_CACHE["frame_end"]
+
+        for idx, hdl in enumerate(s.handles):
+            if not hdl.enabled or hdl.target is None or hdl.target.name not in bpy.data.objects:
+                continue
+            peak_w = float(hdl.weight)
+            if peak_w <= 1e-4:
+                continue
+            f0 = int(hdl.frame_start)
+            f1 = max(f0, int(hdl.frame_end))
+            env = _eval_handle_envelope(f0, f1, int(hdl.ease_in), int(hdl.ease_out), str(hdl.ease_curve), peak_w)
+            is_sel = idx == int(s.active_handle_idx)
+            tgt_p = hdl.target.matrix_world.translation
+            tgt_xyz = (float(tgt_p.x), float(tgt_p.y), float(tgt_p.z))
+
+            # Draw color-coded 3D effector trail over [f0, f1] from cached Generated_Motion.
+            eff_pts = _OVERLAY_CACHE["eff_pts"].get(str(hdl.effector)) if cache_ok else None
+            if eff_pts:
+                seg_pos = []
+                seg_col = []
+                dot_pos = []
+                dot_col = []
+                prev_pt = None
+                prev_col = None
+                for i, gf in enumerate(range(f0, f1 + 1)):
+                    if not (c_f0 <= gf <= c_f1):
+                        prev_pt = None
+                        continue
+                    pt = eff_pts[gf - c_f0]
+                    col = _lerp_weight_color(env[i])
+                    if prev_pt is not None:
+                        seg_pos.extend((prev_pt, pt))
+                        seg_col.extend((prev_col, col))
+                    if i % 2 == 0 or gf in (f0, f1):
+                        dot_pos.append(pt)
+                        dot_col.append(col)
+                    prev_pt, prev_col = pt, col
+
+                if seg_pos:
+                    gpu.state.line_width_set(3.4 if is_sel else 2.2)
+                    shader_s.bind()
+                    batch_for_shader(shader_s, "LINES", {"pos": seg_pos, "color": seg_col}).draw(shader_s)
+                if dot_pos:
+                    gpu.state.point_size_set(6.5 if is_sel else 4.5)
+                    shader_s.bind()
+                    batch_for_shader(shader_s, "POINTS", {"pos": dot_pos, "color": dot_col}).draw(shader_s)
+
+            # Live playhead weight pulse on Handle Empty + tether line to current effector bone.
+            if f0 <= cur_f <= f1:
+                w_now = float(env[cur_f - f0])
+                col_now = _lerp_weight_color(w_now)
+                rad = 0.11 + 0.10 * w_now
+                halo = (
+                    _circle_line_verts(tgt_xyz, rad, "XY", 24)
+                    + _circle_line_verts(tgt_xyz, rad, "XZ", 24)
+                    + _circle_line_verts(tgt_xyz, rad, "YZ", 24)
+                )
+                _draw_uniform_lines(shader_u, halo, col_now, width=2.4 if is_sel else 1.6)
+                if eff_pts and (c_f0 <= cur_f <= c_f1):
+                    _draw_uniform_lines(shader_u, [eff_pts[cur_f - c_f0], tgt_xyz], col_now, width=2.0)
+            elif is_sel:
+                sel_ring = _circle_line_verts(tgt_xyz, 0.15, "XY", 24)
+                _draw_uniform_lines(shader_u, sel_ring, (0.25, 0.85, 1.0, 0.75), width=2.0)
+
+        # 3. Local Regen Range Floor Highlight (green active splice span + coral seam-lock context).
+        if s.use_regen_range and cache_ok and _OVERLAY_CACHE["root_pts"]:
+            r_pts = _OVERLAY_CACHE["root_pts"]
+            fz = _OVERLAY_CACHE["floor_z"]
+            p0 = max(c_f0, min(c_f1, int(s.regen_start)))
+            p1 = max(p0, min(c_f1, int(s.regen_end)))
+            ov = max(4, int(s.chain_overlap))
+            s0 = max(c_f0, p0 - ov)
+            s1 = min(c_f1, p1 + ov)
+
+            def _floor_segs(fa: int, fb: int) -> list:
+                verts = []
+                for gf in range(fa, fb):
+                    a = r_pts[gf - c_f0]
+                    b = r_pts[gf + 1 - c_f0]
+                    verts.append((a[0], a[1], fz))
+                    verts.append((b[0], b[1], fz))
+                return verts
+
+            _draw_uniform_lines(shader_u, _floor_segs(p0, p1), (0.20, 1.0, 0.45, 0.92), width=4.0)
+            seam_verts = _floor_segs(s0, p0) + _floor_segs(p1, s1)
+            _draw_uniform_lines(shader_u, seam_verts, (1.0, 0.35, 0.25, 0.85), width=3.0)
+            posts = []
+            for pf in (p0, p1):
+                rp = r_pts[pf - c_f0]
+                posts.extend([(rp[0], rp[1], fz), (rp[0], rp[1], fz + 0.35)])
+            _draw_uniform_lines(shader_u, posts, (0.20, 1.0, 0.45, 0.95), width=2.6)
+    except Exception:
+        pass
+    finally:
+        gpu.state.blend_set("NONE")
+        gpu.state.line_width_set(1.0)
+        gpu.state.point_size_set(1.0)
 
 
 # --- Main Sidebar Panel (Tabbed Layout) ---
@@ -1622,7 +2139,9 @@ def _draw_tab_poses(layout, s):
     if 0 <= s.active_inbetween_idx < len(s.inbetweens):
         item = s.inbetweens[s.active_inbetween_idx]
         sub = box.box()
-        sub.prop(item, "armature")
+        arow = sub.row(align=True)
+        arow.prop(item, "armature", text="")
+        arow.operator("inbetweener.snap_inbetween", text="Snap", icon="SNAP_ON")
         frow = sub.row(align=True)
         frow.prop(item, "auto_frame")
         if not item.auto_frame:
@@ -1779,6 +2298,12 @@ def _draw_footer_generate(layout, s):
 
     srow = box.row(align=True)
     srow.label(text=s.last_status, icon="INFO")
+    srow.prop(
+        s,
+        "show_viewport_guides",
+        text="",
+        icon="HIDE_OFF" if s.show_viewport_guides else "HIDE_ON",
+    )
     srow.label(text=_WORKER.status, icon="RADIOBUT_ON" if _WORKER.is_alive() else "RADIOBUT_OFF")
 
 
@@ -1824,6 +2349,7 @@ CLASSES = (
     INBTW_OT_KeyframeStyle,
     INBTW_OT_SpawnPoseRig,
     INBTW_OT_AddInbetween,
+    INBTW_OT_SnapInbetween,
     INBTW_OT_RemoveInbetween,
     INBTW_OT_AddHandle,
     INBTW_OT_RemoveHandle,
@@ -1835,13 +2361,23 @@ CLASSES = (
 
 
 def register():
+    global _DRAW_HANDLER
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.inbetweener_settings = bpy.props.PointerProperty(type=INBTW_Settings)
+    if _DRAW_HANDLER is None:
+        _DRAW_HANDLER = bpy.types.SpaceView3D.draw_handler_add(_draw_viewport_guides, (), "WINDOW", "POST_VIEW")
 
 
 def unregister():
+    global _DRAW_HANDLER
     _WORKER.stop()
+    if _DRAW_HANDLER is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_DRAW_HANDLER, "WINDOW")
+        except Exception:
+            pass
+        _DRAW_HANDLER = None
     if hasattr(bpy.types.Scene, "inbetweener_settings"):
         del bpy.types.Scene.inbetweener_settings
     for cls in reversed(CLASSES):
