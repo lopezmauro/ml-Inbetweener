@@ -341,6 +341,12 @@ def sample_training_masks_and_weights(
             active_path_w = path_w * (is_path_xz.unsqueeze(1) & on_stride & interior_mask).float()
             weight_mask[:, :, 0] = torch.maximum(weight_mask[:, :, 0], active_path_w)
             weight_mask[:, :, 2] = torch.maximum(weight_mask[:, :, 2], active_path_w)
+            # On 50% of path-XZ clips, also add soft pelvis rotation (3:9) to reinforce facing-yaw / strafe control.
+            with_pelvis_rot = is_path_xz & (torch.rand(batch_size, device=device) < 0.50)
+            pelvis_rot_w = torch.empty((batch_size, 1), device=device).uniform_(0.30, 0.75) * (
+                with_pelvis_rot.unsqueeze(1) & on_stride & interior_mask
+            ).float()
+            weight_mask[:, :, 3:9] = torch.maximum(weight_mask[:, :, 3:9], pelvis_rot_w.unsqueeze(-1))
 
     # Root-only boundary regime: clear all body rotation & contact locks so style MUST drive motion.
     if root_only_boundary_prob > 0.0:

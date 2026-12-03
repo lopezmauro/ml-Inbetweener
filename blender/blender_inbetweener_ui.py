@@ -350,7 +350,9 @@ def _sample_progress_fcurve(scene, settings, frame_start=None, frame_end=None):
     if frame_start is not None and frame_end is not None:
         return [round(float(fc.evaluate(f)), 5) for f in range(int(frame_start), int(frame_end) + 1)]
     if not settings.auto_duration:
-        return [round(float(fc.evaluate(f)), 5) for f in range(1, int(settings.frames) + 1)]
+        c0 = max(1, int(settings.clip_start))
+        c1 = max(c0 + 15, int(settings.clip_end))
+        return [round(float(fc.evaluate(f)), 5) for f in range(c0, c1 + 1)]
     t0, t1 = fc.range()
     if t1 <= t0:
         return None
@@ -379,14 +381,16 @@ def _build_style_controls_payload(scene, settings, frame_start=None, frame_end=N
     if frame_start is not None and frame_end is not None:
         f0, f1 = int(frame_start), int(frame_end)
     elif not settings.auto_duration:
-        f0, f1 = 1, int(settings.frames)
+        f0 = max(1, int(settings.clip_start))
+        f1 = max(f0 + 15, int(settings.clip_end))
     else:
+        f0 = max(1, int(settings.clip_start))
         max_key = 0
         for p in [k for k, _, _ in ALL_SLIDER_AXES] + [f"use_{k}" for k, _, _ in ALL_SLIDER_AXES] + ["step_size"]:
             fc = _find_scene_fcurve(scene, f"inbetweener_settings.{p}")
             if fc is not None and len(fc.keyframe_points) >= 2:
                 max_key = max(max_key, int(fc.range()[1]) + 1)
-        f0, f1 = 1, min(1200, max(int(scene.frame_end), max_key, 300))
+        f1 = min(f0 + 1199, max(int(scene.frame_end), max_key, f0 + 300))
 
     controls = {}
     for axis_key, _, _ in ALL_SLIDER_AXES:
@@ -414,18 +418,19 @@ def _build_style_controls_payload(scene, settings, frame_start=None, frame_end=N
 
 
 def sample_blender_curve_bvh(context, curve_obj) -> dict:
-    """Samples a Blender Curve's world XZ path (BVH Y-up meters) and per-point radius."""
+    """Samples a Blender Curve's world XZ path (BVH Y-up meters), per-point radius, and Ctrl+T tilt (rad)."""
     if getattr(curve_obj, "mode", "OBJECT") == "EDIT":
         curve_obj.update_from_editmode()
     curve_eval = curve_obj.evaluated_get(context.evaluated_depsgraph_get())
     mat = curve_eval.matrix_world
     splines = curve_eval.data.splines
     if len(splines) == 0:
-        return {"points_xz_m": [], "radii": []}
+        return {"points_xz_m": [], "radii": [], "tilts_rad": []}
 
     spline = splines.active or splines[0]
     world_pts = []
     radii = []
+    tilts = []
 
     if spline.type == "BEZIER" and len(spline.bezier_points) >= 2:
         bpts = spline.bezier_points
@@ -436,16 +441,19 @@ def sample_blender_curve_bvh(context, curve_obj) -> dict:
         for seg_idx, (p0, p1) in enumerate(pairs):
             seg = geometry.interpolate_bezier(p0.co, p0.handle_right, p1.handle_left, p1.co, res + 1)
             r0, r1 = float(p0.radius), float(p1.radius)
+            t0, t1 = float(p0.tilt), float(p1.tilt)
             start_k = 0 if seg_idx == 0 else 1
             for k in range(start_k, len(seg)):
                 alpha = k / float(res)
                 world_pts.append(mat @ seg[k])
                 radii.append(r0 + alpha * (r1 - r0))
+                tilts.append(t0 + alpha * (t1 - t0))
     else:
         mesh = curve_eval.to_mesh()
         try:
             world_pts = [mat @ v.co for v in mesh.vertices]
             radii = [1.0] * len(world_pts)
+            tilts = [0.0] * len(world_pts)
         finally:
             curve_eval.to_mesh_clear()
 
@@ -453,7 +461,11 @@ def sample_blender_curve_bvh(context, curve_obj) -> dict:
     for wp in world_pts:
         bvh_p = M_BL_TO_BVH @ wp
         points_xz_m.append([round(float(bvh_p.x), 5), round(float(bvh_p.z), 5)])
-    return {"points_xz_m": points_xz_m, "radii": [round(r, 4) for r in radii]}
+    return {
+        "points_xz_m": points_xz_m,
+        "radii": [round(r, 4) for r in radii],
+        "tilts_rad": [round(t, 5) for t in tilts],
+    }
 
 
 def _resolve_path(project_dir: str, rel_or_abs: str) -> Path:
@@ -812,6 +824,16 @@ class INBTW_RigMappingItem(bpy.types.PropertyGroup):
     )
 
 
+def _on_clip_start_update(self, context):
+    if self.clip_end <= self.clip_start:
+        self.clip_end = min(1200, self.clip_start + 15)
+
+
+def _on_clip_end_update(self, context):
+    if self.clip_end <= self.clip_start:
+        self.clip_start = max(1, self.clip_end - 15)
+
+
 def _on_regen_start_update(self, context):
     if self.regen_start >= self.regen_end:
         self.regen_end = min(1200, self.regen_start + 1)
@@ -929,15 +951,25 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     rig_mappings: bpy.props.CollectionProperty(type=INBTW_RigMappingItem)
     active_mapping_idx: bpy.props.IntProperty(name="Active Mapping", default=0)
 
-    auto_duration: bpy.props.BoolProperty(name="Auto Duration", default=True)
-    duration_scale: bpy.props.FloatProperty(name="Timing Scale", default=1.0, min=0.5, max=1.5)
-    frames: bpy.props.IntProperty(name="Frames", default=72, min=16, max=1200)
+    auto_duration: bpy.props.BoolProperty(name="Auto Dur", default=True, description="Estimate clip length automatically from travel distance")
+    duration_scale: bpy.props.FloatProperty(name="Scale", default=1.0, min=0.5, max=1.5, description="Speed/timing multiplier for Auto Duration")
+    clip_start: bpy.props.IntProperty(
+        name="Start", default=1, min=1, max=1184, update=_on_clip_start_update,
+        description="First Blender frame where the generated animation begins",
+    )
+    clip_end: bpy.props.IntProperty(
+        name="End", default=72, min=17, max=1200, update=_on_clip_end_update,
+        description="Last Blender frame of the generated animation (editable when Auto Duration is off)",
+    )
     enable_chaining: bpy.props.BoolProperty(name="Sliding-Window Chaining (>120f)", default=True)
     chain_overlap: bpy.props.IntProperty(name="Handoff Frames", default=4, min=2, max=8)
     auto_turn_path: bpy.props.BoolProperty(name="Auto-Turn Along Curve", default=True)
-    style_scale: bpy.props.FloatProperty(name="Style Scale", default=1.75, min=1.0, max=4.0)
+    style_scale: bpy.props.FloatProperty(
+        name="Feel Strength", default=1.75, min=1.0, max=4.0,
+        description="Classifier-Free Guidance strength for Motion Feel sliders",
+    )
     steps: bpy.props.IntProperty(name="Denoise Steps", default=20, min=4, max=60)
-    seed: bpy.props.IntProperty(name="RandomSeed", default=42, min=0, max=999999)
+    seed: bpy.props.IntProperty(name="Seed", default=42, min=0, max=999999)
     boundary_ease: bpy.props.BoolProperty(name="Smooth Boundary Easing", default=True)
     ease_frames: bpy.props.IntProperty(name="Ease Frames", default=6, min=2, max=16)
     foot_ik: bpy.props.BoolProperty(name="Foot-Lock IK", default=True)
@@ -1288,6 +1320,27 @@ class INBTW_OT_SnapHandle(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class INBTW_OT_ResetPathTilt(bpy.types.Operator):
+    bl_idname = "inbetweener.reset_path_tilt"
+    bl_label = "Reset Facing Tilt"
+    bl_description = "Reset Ctrl+T facing yaw tilt back to 0° (forward along path) on all curve points"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        curve_obj = s.path_curve
+        if curve_obj is None or curve_obj.type != "CURVE":
+            return {"CANCELLED"}
+        for sp in curve_obj.data.splines:
+            if sp.type == "BEZIER":
+                for bp in sp.bezier_points:
+                    bp.tilt = 0.0
+            else:
+                for pt in sp.points:
+                    pt.tilt = 0.0
+        _tag_view3d_redraw(context)
+        return {"FINISHED"}
+
+
 class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
     bl_idname = "inbetweener.spawn_path_curve"
     bl_label = "Spawn Path Curve"
@@ -1492,7 +1545,9 @@ def _build_inference_request(
         "step_mode": s.step_mode.lower(),
         "step_size": float(s.step_size),
         "target_steps": int(s.target_steps),
-        "frames": int(frames_override) if frames_override is not None else (0 if s.auto_duration else int(s.frames)),
+        "frames": int(frames_override)
+        if frames_override is not None
+        else (0 if s.auto_duration else max(16, int(s.clip_end) - max(1, int(s.clip_start)) + 1)),
         "duration_scale": float(s.duration_scale),
         "enable_chaining": bool(s.enable_chaining),
         "chain_overlap": int(s.chain_overlap),
@@ -1777,13 +1832,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
             self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons in the Poses tab.")
             return {"CANCELLED"}
 
+        clip_start = max(1, int(s.clip_start))
         start_pose = extract_armature_pose_bvh(context, s.start_armature)
         end_pose = extract_armature_pose_bvh(context, s.end_armature)
         inbetween_payload = [
             {
                 "pose": (pose_data := extract_armature_pose_bvh(context, item.armature)),
                 "auto_frame": bool(item.auto_frame),
-                "frame": int(item.frame),
+                "frame": int(item.frame) - clip_start + 1,
                 "root_weight": float(item.root_weight),
                 "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
             }
@@ -1800,6 +1856,13 @@ class INBTW_OT_Generate(bpy.types.Operator):
         existing_obj = bpy.data.objects.get("Generated_Motion")
         reuse_existing = _can_reuse_armature(existing_obj, start_pose["local_rots"].keys())
 
+        # Shift 3D handles from global Blender frames into clip-local 1-based frames when clip_start > 1.
+        full_handle_range = (
+            (clip_start, 100000 if s.auto_duration else int(s.clip_end), clip_start)
+            if clip_start > 1
+            else None
+        )
+
         request_data = _build_inference_request(
             context=context,
             s=s,
@@ -1813,6 +1876,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             end_bone_weights=end_bone_weights,
             inbetween_payload=inbetween_payload,
             style_controls=style_controls,
+            handle_range=full_handle_range,
         )
 
         try:
@@ -1832,35 +1896,41 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         if reuse_existing and motion_data is not None:
             gen_obj = existing_obj
-            bake_motion_to_armature(context, gen_obj, motion_data)
+            bake_motion_to_armature(context, gen_obj, motion_data, span_start=clip_start)
         else:
             if existing_obj is not None:
                 bpy.data.objects.remove(existing_obj, do_unlink=True)
             gen_obj = _import_bvh(context, out_bvh, "Generated_Motion")
             if motion_data is not None:
-                bake_motion_to_armature(context, gen_obj, motion_data)
+                bake_motion_to_armature(context, gen_obj, motion_data, span_start=clip_start)
 
+        clip_end = clip_start + gen_frames - 1
         context.scene.render.fps = 30
-        context.scene.frame_start = 1
-        context.scene.frame_end = gen_frames
+        if clip_start == 1:
+            context.scene.frame_start = 1
+            context.scene.frame_end = clip_end
+        else:
+            context.scene.frame_start = min(int(context.scene.frame_start), clip_start)
+            context.scene.frame_end = max(int(context.scene.frame_end), clip_end)
+        s.clip_end = min(1200, max(clip_start + 1, clip_end))
         if gen_frames >= 2:
-            s.regen_end = min(max(2, int(s.regen_end)), gen_frames)
-            s.regen_start = min(max(1, int(s.regen_start)), s.regen_end - 1)
+            s.regen_end = min(max(clip_start + 1, int(s.regen_end)), clip_end)
+            s.regen_start = min(max(clip_start, int(s.regen_start)), s.regen_end - 1)
         _refresh_overlay_motion_cache(context, gen_obj)
-        clamped_f = min(max(1, context.scene.frame_current), gen_frames)
+        clamped_f = min(max(clip_start, context.scene.frame_current), clip_end)
         context.scene.frame_set(clamped_f)
         _tag_view3d_redraw(context)
 
         elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
         win_suffix = f", {gen_windows}w" if gen_windows > 1 else ""
-        s.last_status = f"{gen_frames}f in {elapsed_s:.2f}s{win_suffix}"
+        range_tag = f"F{clip_start}-F{clip_end}" if clip_start > 1 else f"{gen_frames}f"
+        s.last_status = f"{range_tag} in {elapsed_s:.2f}s{win_suffix}"
         self.report({"INFO"}, s.last_status)
         return {"FINISHED"}
 
 
 # --- Lightweight GPU Viewport Guides Overlay ---
 
-_DRAW_HANDLER = None
 _OVERLAY_CACHE = {
     "obj_name": "",
     "frame_start": 1,
@@ -1972,6 +2042,214 @@ def _lerp_weight_color(w: float) -> tuple:
     )
 
 
+def _speed_to_color(speed_mps: float) -> tuple:
+    """Maps walking/running speed (m/s) to a readable blue (slow/pause) -> green (walk) -> orange (run) gradient."""
+    v = max(0.0, min(2.6, float(speed_mps)))
+    if v <= 1.2:
+        t = v / 1.2
+        return (0.20, 0.45 + 0.47 * t, 1.00 - 0.45 * t, 0.90)
+    t = (v - 1.2) / 1.4
+    return (0.20 + 0.80 * t, 0.92 - 0.50 * t, 0.55 - 0.43 * t, 0.95)
+
+
+def _tilt_to_arrow_color(tilt_rad: float) -> tuple:
+    """Colors facing chevrons by relative yaw: cyan=forward, amber=strafe/turn, magenta=backward."""
+    ang = abs(math.atan2(math.sin(tilt_rad), math.cos(tilt_rad)))
+    if ang < math.radians(30.0):
+        return (0.25, 0.92, 1.00, 0.92)
+    if ang < math.radians(135.0):
+        return (1.00, 0.72, 0.12, 0.95)
+    return (1.00, 0.28, 0.78, 0.95)
+
+
+def _interp_1d_list(s_val: float, cum_s: list, vals: list) -> float:
+    """Lightweight binary-search 1D linear interpolation along cumulative arc length."""
+    if not vals:
+        return 0.0
+    if s_val <= cum_s[0]:
+        return vals[0]
+    if s_val >= cum_s[-1]:
+        return vals[-1]
+    lo, hi = 0, len(cum_s) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if cum_s[mid] <= s_val:
+            lo = mid
+        else:
+            hi = mid
+    denom = max(cum_s[hi] - cum_s[lo], 1e-8)
+    alpha = (s_val - cum_s[lo]) / denom
+    return vals[lo] + alpha * (vals[hi] - vals[lo])
+
+
+def _draw_path_motion_ribbon(ctx, scene, s, shader_u, shader_s) -> None:
+    """Draws corridor width rails (Alt+S), speed-colored path + frame beads, and Ctrl+T facing chevrons."""
+    curve_obj = s.path_curve
+    if curve_obj is None or curve_obj.name not in bpy.data.objects or float(s.path_strength) <= 1e-4:
+        return
+
+    curve_eval = curve_obj.evaluated_get(ctx.evaluated_depsgraph_get())
+    splines = curve_eval.data.splines
+    if len(splines) == 0:
+        return
+    spline = splines.active or splines[0]
+    mat = curve_eval.matrix_world
+
+    pts = []
+    radii = []
+    tilts = []
+    if spline.type == "BEZIER" and len(spline.bezier_points) >= 2:
+        bpts = spline.bezier_points
+        res = max(4, int(spline.resolution_u), int(getattr(curve_eval.data, "resolution_u", 12)))
+        pairs = [(bpts[i], bpts[i + 1]) for i in range(len(bpts) - 1)]
+        if spline.use_cyclic_u:
+            pairs.append((bpts[-1], bpts[0]))
+        for seg_idx, (p0, p1) in enumerate(pairs):
+            seg = geometry.interpolate_bezier(p0.co, p0.handle_right, p1.handle_left, p1.co, res + 1)
+            r0, r1 = float(p0.radius), float(p1.radius)
+            t0, t1 = float(p0.tilt), float(p1.tilt)
+            start_k = 0 if seg_idx == 0 else 1
+            for k in range(start_k, len(seg)):
+                alpha = k / float(res)
+                wp = mat @ seg[k]
+                pts.append((float(wp.x), float(wp.y), float(wp.z)))
+                radii.append(r0 + alpha * (r1 - r0))
+                tilts.append(t0 + alpha * (t1 - t0))
+    if len(pts) < 2:
+        return
+
+    # Build cumulative XY arc length.
+    cum_s = [0.0]
+    for a, b in zip(pts[:-1], pts[1:]):
+        cum_s.append(cum_s[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    total_s = cum_s[-1]
+    if total_s < 1e-4:
+        return
+
+    # 1. Corridor width rails (matching sampler corridor_r = 0.06 * radius / max(path_strength, 0.25)).
+    path_str = max(float(s.path_strength), 0.25)
+    left_pts = []
+    right_pts = []
+    for i, p in enumerate(pts):
+        p_prev = pts[max(0, i - 1)]
+        p_next = pts[min(len(pts) - 1, i + 1)]
+        tx, ty = p_next[0] - p_prev[0], p_next[1] - p_prev[1]
+        tn = math.hypot(tx, ty)
+        if tn > 1e-6:
+            nx, ny = -ty / tn, tx / tn
+        else:
+            nx, ny = 0.0, 1.0
+        corridor_r = max(0.03, min(0.60, 0.06 * max(0.1, radii[i]) / path_str))
+        z = p[2] + 0.02
+        left_pts.append((p[0] + nx * corridor_r, p[1] + ny * corridor_r, z))
+        right_pts.append((p[0] - nx * corridor_r, p[1] - ny * corridor_r, z))
+
+    rail_segs = []
+    for i in range(len(pts) - 1):
+        rail_segs.extend((left_pts[i], left_pts[i + 1], right_pts[i], right_pts[i + 1]))
+        if i % 6 == 0:
+            rail_segs.extend((left_pts[i], right_pts[i]))
+    _draw_uniform_lines(shader_u, rail_segs, (0.35, 0.85, 1.0, 0.28), width=1.4)
+
+    # 2. Speed-colored path & evenly-timed frame beads (every 5 frames).
+    gen_obj = bpy.data.objects.get("Generated_Motion")
+    c_start = max(1, int(s.clip_start))
+    if not s.auto_duration:
+        est_frames = max(16, int(s.clip_end) - c_start + 1)
+    elif gen_obj is not None and _OVERLAY_CACHE["frame_end"] >= _OVERLAY_CACHE["frame_start"]:
+        est_frames = max(16, int(_OVERLAY_CACHE["frame_end"] - _OVERLAY_CACHE["frame_start"] + 1))
+    else:
+        est_frames = max(24, min(600, int(round((total_s / 1.15) * 30.0 * float(s.duration_scale)))))
+
+    fc_prog = _find_scene_fcurve(scene, "inbetweener_settings.path_progress")
+    has_fc = fc_prog is not None and len(fc_prog.keyframe_points) >= 2
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    zs = [p[2] for p in pts]
+
+    frame_pts = []
+    frame_tilts = []
+    for f_i in range(est_frames):
+        if has_fc:
+            u = max(0.0, min(1.0, float(fc_prog.evaluate(c_start + f_i))))
+        else:
+            u = f_i / float(max(est_frames - 1, 1))
+        sq = u * total_s
+        frame_pts.append((
+            _interp_1d_list(sq, cum_s, xs),
+            _interp_1d_list(sq, cum_s, ys),
+            _interp_1d_list(sq, cum_s, zs) + 0.025,
+        ))
+        frame_tilts.append(_interp_1d_list(sq, cum_s, tilts))
+
+    spd_seg_pos = []
+    spd_seg_col = []
+    bead_pos = []
+    bead_col = []
+    for i in range(est_frames - 1):
+        a, b = frame_pts[i], frame_pts[i + 1]
+        v_mps = math.hypot(b[0] - a[0], b[1] - a[1]) * 30.0
+        col = _speed_to_color(v_mps)
+        spd_seg_pos.extend((a, b))
+        spd_seg_col.extend((col, col))
+        if i % 5 == 0 or i == est_frames - 2:
+            bead_pos.append(a)
+            bead_col.append(col)
+
+    if spd_seg_pos:
+        gpu.state.line_width_set(3.0)
+        shader_s.bind()
+        batch_for_shader(shader_s, "LINES", {"pos": spd_seg_pos, "color": spd_seg_col}).draw(shader_s)
+    if bead_pos:
+        gpu.state.point_size_set(6.0)
+        shader_s.bind()
+        batch_for_shader(shader_s, "POINTS", {"pos": bead_pos, "color": bead_col}).draw(shader_s)
+
+    # 3. Facing-rotation chevron arrows along the curve (tangent + Ctrl+T tilt).
+    num_arrows = max(5, min(24, int(round(total_s / 0.45)) + 1))
+    arrow_pos = []
+    arrow_col = []
+    shaft_len = 0.26
+    head_len = 0.10
+    head_spread = math.radians(145.0)
+    last_tan = 0.0
+
+    for a_i in range(num_arrows):
+        sq = (a_i / float(max(num_arrows - 1, 1))) * total_s
+        sq_prev = max(0.0, sq - 0.05)
+        sq_next = min(total_s, sq + 0.05)
+        px = _interp_1d_list(sq, cum_s, xs)
+        py = _interp_1d_list(sq, cum_s, ys)
+        pz = _interp_1d_list(sq, cum_s, zs) + 0.045
+        tx = _interp_1d_list(sq_next, cum_s, xs) - _interp_1d_list(sq_prev, cum_s, xs)
+        ty = _interp_1d_list(sq_next, cum_s, ys) - _interp_1d_list(sq_prev, cum_s, ys)
+        if math.hypot(tx, ty) > 1e-5:
+            last_tan = math.atan2(ty, tx)
+        tilt_val = _interp_1d_list(sq, cum_s, tilts)
+        face_ang = last_tan + tilt_val
+        col = _tilt_to_arrow_color(tilt_val)
+
+        tip = (px + math.cos(face_ang) * shaft_len, py + math.sin(face_ang) * shaft_len, pz)
+        wing_l = (
+            tip[0] + math.cos(face_ang + head_spread) * head_len,
+            tip[1] + math.sin(face_ang + head_spread) * head_len,
+            pz,
+        )
+        wing_r = (
+            tip[0] + math.cos(face_ang - head_spread) * head_len,
+            tip[1] + math.sin(face_ang - head_spread) * head_len,
+            pz,
+        )
+        base = (px, py, pz)
+        arrow_pos.extend((base, tip, tip, wing_l, tip, wing_r))
+        arrow_col.extend((col, col, col, col, col, col))
+
+    if arrow_pos:
+        gpu.state.line_width_set(2.4)
+        shader_s.bind()
+        batch_for_shader(shader_s, "LINES", {"pos": arrow_pos, "color": arrow_col}).draw(shader_s)
+
+
 def _draw_viewport_guides() -> None:
     """POST_VIEW GPU draw handler rendering pose halos, 3D handle ease trails, and regen range."""
     ctx = bpy.context
@@ -1987,6 +2265,9 @@ def _draw_viewport_guides() -> None:
         shader_s = _get_gpu_shader("SMOOTH_COLOR")
         gpu.state.blend_set("ALPHA")
         gpu.state.depth_test_set("LESS_EQUAL")
+
+        # 0. Path Motion Ribbon (corridor rails, speed beads, Ctrl+T facing chevrons).
+        _draw_path_motion_ribbon(ctx, scene, s, shader_u, shader_s)
 
         # 1. In-Between Pose Ground Halos (bright gold double ring on selected pose).
         for idx, item in enumerate(s.inbetweens):
@@ -2182,18 +2463,23 @@ def _draw_tab_guides(layout, context, s):
     hdr = box.row(align=True)
     hdr.label(text="Floor Path Curve", icon="CURVE_BEZCURVE")
     hdr.operator("inbetweener.spawn_path_curve", text="Spawn", icon="ADD")
+    if s.path_curve is not None:
+        hdr.operator("inbetweener.reset_path_tilt", text="", icon="LOOP_BACK")
     box.prop(s, "path_curve")
     if s.path_curve is not None:
         box.prop(s, "path_strength", slider=True)
+        box.prop(s, "auto_turn_path")
         prow = box.row(align=True)
         prow.prop(s, "path_progress", slider=True)
         has_prog = _find_scene_fcurve(context.scene, "inbetweener_settings.path_progress")
         prow.label(text="Keyframed" if (has_prog and len(has_prog.keyframe_points) >= 2) else "Constant")
-        box.label(text="Tab to shape path; Alt+S scales corridor width.", icon="INFO")
+        tip = box.column(align=True)
+        tip.label(text="Edit Mode: G move | Alt+S width | Ctrl+T facing yaw", icon="INFO")
+        tip.label(text="Speed: keyframe Progress (blue=slow, orange=fast)", icon="IPO_BEZIER")
 
 
 def _draw_tab_feel(layout, context, s):
-    """Tab 3: Curated Motion Feel presets, continuous sliders, and step cadence."""
+    """Tab 3: Curated Motion Feel presets, Feel Strength, continuous sliders, and step cadence."""
     box = layout.box()
     hdr = box.row(align=True)
     hdr.label(text="Motion Feel", icon="FORCE_HARMONIC")
@@ -2205,6 +2491,7 @@ def _draw_tab_feel(layout, context, s):
         box.label(text=f"Time-Varying: {curve_count} axis curve(s) active", icon="IPO_BEZIER")
 
     box.prop(s, "style", text="Feel")
+    box.prop(s, "style_scale", slider=True)
     _draw_axis_sliders(box, s, PRIMARY_MOTION_AXES)
 
     box.row(align=True).prop(s, "step_mode")
@@ -2240,28 +2527,21 @@ def _draw_tab_mapping(layout, s):
 
 
 def _draw_tab_settings(layout, s):
-    """Tab 5: Timing, ODE sampling, model paths, and worker management."""
+    """Tab 5: Solver/post-process parameters, model paths, and worker management."""
     box = layout.box()
-    box.label(text="Timing & Sampling", icon="TIME")
-    trow = box.row(align=True)
-    trow.prop(s, "auto_duration")
-    trow.prop(s, "duration_scale" if s.auto_duration else "frames")
-
-    crow = box.row(align=True)
-    crow.prop(s, "enable_chaining")
-    if s.enable_chaining:
-        crow.prop(s, "chain_overlap")
-        box.prop(s, "auto_turn_path")
-
-    col_s = box.column(align=True)
-    for prop in ("style_scale", "steps", "seed"):
-        col_s.prop(s, prop)
+    box.label(text="Solver & Post-Process", icon="PREFERENCES")
+    box.prop(s, "steps")
+    box.prop(s, "foot_ik")
 
     erow = box.row(align=True)
     erow.prop(s, "boundary_ease")
     if s.boundary_ease:
         erow.prop(s, "ease_frames")
-    box.prop(s, "foot_ik")
+
+    crow = box.row(align=True)
+    crow.prop(s, "enable_chaining")
+    if s.enable_chaining:
+        crow.prop(s, "chain_overlap")
 
     pbox = layout.box()
     pbox.label(text="Model & Paths", icon="FILE_FOLDER")
@@ -2273,22 +2553,42 @@ def _draw_tab_settings(layout, s):
 
 
 def _draw_footer_generate(layout, s):
-    """Sticky action bar visible from every tab: Range toggle + unified Generate + status."""
+    """Sticky action bar visible from every tab: Timing/Range, Seed, unified Generate, and status."""
     has_gen = bpy.data.objects.get("Generated_Motion") is not None
+    in_range = bool(s.use_regen_range and has_gen)
     box = layout.box()
 
-    rrow = box.row(align=True)
-    rsub = rrow.row(align=True)
+    # Row 1: Mode toggle (Range vs Full Auto Duration) + Seed.
+    row1 = box.row(align=True)
+    rsub = row1.row(align=True)
     rsub.enabled = has_gen
     rsub.prop(s, "use_regen_range")
-    if s.use_regen_range and has_gen:
-        rrow.prop(s, "regen_start", text="Start")
-        rrow.prop(s, "regen_end", text="End")
-        rrow.operator("inbetweener.sync_preview_range", text="", icon="PREVIEW_RANGE")
-    elif s.use_regen_range and not has_gen:
-        rrow.label(text="Generate full clip first", icon="INFO")
+    if not in_range:
+        row1.prop(s, "auto_duration")
+        if s.auto_duration:
+            row1.prop(s, "duration_scale", text="Scale")
+    row1.prop(s, "seed", text="Seed")
 
-    btn_label = f"Generate Range (F{s.regen_start}-F{s.regen_end})" if (s.use_regen_range and has_gen) else "Generate Motion"
+    # Row 2: Start / End frames (clip frames in Full mode; splice frames + Sync in Range mode).
+    row2 = box.row(align=True)
+    if in_range:
+        row2.prop(s, "regen_start", text="Start")
+        row2.prop(s, "regen_end", text="End")
+        row2.operator("inbetweener.sync_preview_range", text="", icon="PREVIEW_RANGE")
+    else:
+        row2.prop(s, "clip_start", text="Start")
+        end_sub = row2.row(align=True)
+        end_sub.enabled = not s.auto_duration
+        end_sub.prop(s, "clip_end", text="End")
+
+    # Row 3: Unified Generate + Next Seed.
+    if in_range:
+        btn_label = f"Generate Range (F{s.regen_start}-F{s.regen_end})"
+    elif s.auto_duration:
+        btn_label = f"Generate Motion (F{s.clip_start}+)" if s.clip_start > 1 else "Generate Motion"
+    else:
+        btn_label = f"Generate Motion (F{s.clip_start}-F{s.clip_end})"
+
     grow = box.row(align=True)
     grow.scale_y = 1.45
     op_gen = grow.operator("inbetweener.generate", text=btn_label, icon="PLAY")
@@ -2354,30 +2654,38 @@ CLASSES = (
     INBTW_OT_AddHandle,
     INBTW_OT_RemoveHandle,
     INBTW_OT_SnapHandle,
+    INBTW_OT_ResetPathTilt,
     INBTW_OT_SpawnPathCurve,
     INBTW_OT_Generate,
     INBTW_PT_MainPanel,
 )
 
 
+_DRAW_HANDLER_KEY = "_INBTW_VIEW3D_DRAW_HANDLER"
+
+
+def _remove_draw_handler() -> None:
+    prev = bpy.app.driver_namespace.pop(_DRAW_HANDLER_KEY, None)
+    if prev is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(prev, "WINDOW")
+        except Exception:
+            pass
+
+
 def register():
-    global _DRAW_HANDLER
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.inbetweener_settings = bpy.props.PointerProperty(type=INBTW_Settings)
-    if _DRAW_HANDLER is None:
-        _DRAW_HANDLER = bpy.types.SpaceView3D.draw_handler_add(_draw_viewport_guides, (), "WINDOW", "POST_VIEW")
+    _remove_draw_handler()
+    bpy.app.driver_namespace[_DRAW_HANDLER_KEY] = bpy.types.SpaceView3D.draw_handler_add(
+        _draw_viewport_guides, (), "WINDOW", "POST_VIEW"
+    )
 
 
 def unregister():
-    global _DRAW_HANDLER
     _WORKER.stop()
-    if _DRAW_HANDLER is not None:
-        try:
-            bpy.types.SpaceView3D.draw_handler_remove(_DRAW_HANDLER, "WINDOW")
-        except Exception:
-            pass
-        _DRAW_HANDLER = None
+    _remove_draw_handler()
     if hasattr(bpy.types.Scene, "inbetweener_settings"):
         del bpy.types.Scene.inbetweener_settings
     for cls in reversed(CLASSES):

@@ -261,6 +261,61 @@ def _apply_path_corridor_guidance(
     return out
 
 
+def _apply_path_yaw_guidance(
+    pred_clean: torch.Tensor,         # (1, N, D) predicted clean clip (normalized)
+    hard_mask: torch.Tensor,          # (1, N, D) 1.0 on hard-locked channels
+    progress: float,                  # current ODE progress t in [0, 1)
+    target_yaw_rad: torch.Tensor,     # (1, N) desired canonical pelvis facing yaw (rad)
+    yaw_weights: torch.Tensor,        # (1, N, 1) per-frame weight in [0, 1] (0 near locked poses)
+    mean_root_rot: torch.Tensor,      # (1, 1, 6) normalization mean for Hips rot6d (channels 3:9)
+    std_root_rot: torch.Tensor,       # (1, 1, 6) normalization std for Hips rot6d (channels 3:9)
+    yaw_guide_strength: float,
+    yaw_deadzone_rad: float = 0.05,
+) -> torch.Tensor:
+    """Steers pelvis horizontal facing yaw toward the curve's target heading (tangent + Ctrl+T tilt).
+
+    Intuition:
+    - Left-multiplies Hips rotation by a pure vertical-Y rotation R_y(Δyaw), preserving exact
+      pelvis pitch and hip roll while smoothly turning the character to face forward, strafe,
+      or walk backward along the path.
+    - Active during early/mid ODE steps (t < 0.72, fading over [0.50, 0.72]) so the Transformer
+      has the final ~28% of steps to naturally synthesize sidesteps, turns, and crisp foot contacts.
+    """
+    if progress >= 0.80 or yaw_guide_strength <= 0.0:
+        return pred_clean
+
+    alpha = yaw_guide_strength if progress < 0.60 else yaw_guide_strength * ((0.80 - progress) / 0.20)
+    hips_rot6d = pred_clean[:, :, 3:9].float() * std_root_rot + mean_root_rot
+    r_hips = rot6d_to_mat(hips_rot6d)  # (1, N, 3, 3)
+
+    # Hips local +Z column points forward in BVH Y-up canonical space.
+    fwd = r_hips[..., :, 2]  # (1, N, 3)
+    cur_yaw = torch.atan2(fwd[..., 0], fwd[..., 2])
+    err = torch.atan2(torch.sin(target_yaw_rad - cur_yaw), torch.cos(target_yaw_rad - cur_yaw))
+    excess = (err.abs() - yaw_deadzone_rad).clamp(min=0.0) * torch.sign(err)
+    delta_yaw = alpha * yaw_weights.squeeze(-1) * excess
+
+    cos_y = torch.cos(delta_yaw)
+    sin_y = torch.sin(delta_yaw)
+    zeros = torch.zeros_like(cos_y)
+    ones = torch.ones_like(cos_y)
+    rot_y = torch.stack(
+        [
+            torch.stack([cos_y, zeros, sin_y], dim=-1),
+            torch.stack([zeros, ones, zeros], dim=-1),
+            torch.stack([-sin_y, zeros, cos_y], dim=-1),
+        ],
+        dim=-2,
+    )
+    guided_rot6d = mat_to_rot6d(torch.matmul(rot_y, r_hips))
+    guided_norm = (guided_rot6d - mean_root_rot) / std_root_rot
+
+    out = pred_clean.clone()
+    hm = hard_mask[:, :, 3:9]
+    out[:, :, 3:9] = hm * pred_clean[:, :, 3:9] + (1.0 - hm) * guided_norm.to(dtype=pred_clean.dtype)
+    return out
+
+
 def _build_effector_joint_masks(
     joint_names: List[str],
     parents: List[int],
@@ -517,6 +572,9 @@ def sample_inbetween_clip(
     pace_deadzone_m: float = 0.15,
     pace_guide_strength: float = 0.45,
     pace_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame pacing weight in [0, 1]
+    path_yaw_rad: Optional[torch.Tensor] = None,  # (1, N) canonical target pelvis yaw (rad)
+    path_yaw_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame yaw weight in [0, 1]
+    yaw_guide_strength: float = 0.0,
     effector_targets: Optional[torch.Tensor] = None,  # (1, N, E, 3) canonical 3D handle coords (m)
     effector_weights: Optional[torch.Tensor] = None,  # (1, N, E) continuous handle weights in [0, 1]
     joint_names: Optional[List[str]] = None,
@@ -572,6 +630,22 @@ def sample_inbetween_clip(
         device=device,
         dtype=target_poses_norm.dtype,
     )
+    use_yaw_guide = (
+        path_yaw_rad is not None
+        and mean is not None
+        and std is not None
+        and yaw_guide_strength > 0.0
+    )
+    if use_yaw_guide:
+        target_yaw_t = path_yaw_rad.to(device=device, dtype=torch.float32)
+        yaw_w_t = (
+            path_yaw_weights.to(device=device, dtype=torch.float32)
+            if path_yaw_weights is not None
+            else torch.ones((1, target_poses_norm.shape[1], 1), device=device, dtype=torch.float32)
+        )
+        mean_root_rot_t = mean[3:9].to(device=device, dtype=torch.float32).view(1, 1, 6)
+        std_root_rot_t = std[3:9].to(device=device, dtype=torch.float32).view(1, 1, 6)
+
     effector_guide = _prepare_effector_guide(
         effector_targets=effector_targets,
         effector_weights=effector_weights,
@@ -605,9 +679,20 @@ def sample_inbetween_clip(
         # 2. Enforce exact hard-locked keyframes (direct projection before guidance & Euler step).
         pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean
 
-        # 3a. Optional early-ODE path guidance: steer root XZ toward corridor/pacing, fading out by t=0.70.
+        # 3a. Optional early-ODE path guidance: steer root XZ & pelvis yaw, fading out by t=0.70..0.72.
         if path_guide is not None:
             pred_clean = _apply_path_corridor_guidance(pred_clean, hard_mask, progress_scalar, path_guide)
+        if use_yaw_guide:
+            pred_clean = _apply_path_yaw_guidance(
+                pred_clean,
+                hard_mask,
+                progress_scalar,
+                target_yaw_t,
+                yaw_w_t,
+                mean_root_rot_t,
+                std_root_rot_t,
+                yaw_guide_strength,
+            )
 
         # 3b. Optional Masked ODE FK guidance: steer limb/spine rotations toward 3D handles without sliding Hips.
         if effector_guide is not None:

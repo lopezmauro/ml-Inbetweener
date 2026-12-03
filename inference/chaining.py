@@ -265,14 +265,17 @@ def resample_path_curve(
     path_curve: dict,
     total_frames: int,
     fallback_yaw: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Resamples a Blender XZ curve + radii + optional progress F-Curve onto [0, total_frames - 1]."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Resamples a Blender XZ curve + radii + Ctrl+T facing tilts + optional progress F-Curve onto [0, total_frames - 1]."""
     path_roots, _ = build_global_path_spline(start_root, end_root, waypoints, total_frames, fallback_yaw)
 
     pts_xz = np.asarray(path_curve["points_xz_m"], dtype=np.float64)
     radii_raw = np.asarray(path_curve.get("radii", np.ones(len(pts_xz))), dtype=np.float64)
     if len(radii_raw) != len(pts_xz):
         radii_raw = np.ones(len(pts_xz), dtype=np.float64)
+    tilts_raw = np.asarray(path_curve.get("tilts_rad", np.zeros(len(pts_xz))), dtype=np.float64)
+    if len(tilts_raw) != len(pts_xz):
+        tilts_raw = np.zeros(len(pts_xz), dtype=np.float64)
 
     cum_s, total_s = compute_polyline_arc_length(pts_xz)
     u0, u1 = path_curve.get("u_range", (0.0, 1.0))
@@ -291,10 +294,12 @@ def resample_path_curve(
         curve_x = np.interp(s_query, cum_s, pts_xz[:, 0])
         curve_z = np.interp(s_query, cum_s, pts_xz[:, 1])
         curve_r = np.interp(s_query, cum_s, radii_raw)
+        curve_tilt = np.interp(s_query, cum_s, tilts_raw)
     else:
         curve_x = np.full(total_frames, float(pts_xz[0, 0]), dtype=np.float64)
         curve_z = np.full(total_frames, float(pts_xz[0, 1]), dtype=np.float64)
         curve_r = np.full(total_frames, float(radii_raw[0]), dtype=np.float64)
+        curve_tilt = np.full(total_frames, float(tilts_raw[0]), dtype=np.float64)
 
     # Blend out any small Start/End endpoint mismatch smoothly so hard-locked boundary poses never pop.
     blend_n = min(8, max(1, total_frames // 4))
@@ -309,7 +314,9 @@ def resample_path_curve(
 
     path_roots[:, 0] = curve_x.astype(np.float32)
     path_roots[:, 2] = curve_z.astype(np.float32)
-    return path_roots, _tangents_to_yaws(path_roots, fallback_yaw), np.clip(curve_r, 0.1, 10.0).astype(np.float32)
+    has_custom_tilt = bool(np.max(np.abs(curve_tilt)) > 0.02)
+    desired_yaws = (_tangents_to_yaws(path_roots, fallback_yaw) + curve_tilt).astype(np.float32)
+    return path_roots, desired_yaws, np.clip(curve_r, 0.1, 10.0).astype(np.float32), has_custom_tilt
 
 
 def generate_chained_motion(
@@ -362,7 +369,7 @@ def generate_chained_motion(
         if float(item["root_weight"]) > 0.1
     ]
     if path_curve is not None and len(path_curve.get("points_xz_m", ())) >= 2:
-        path_roots, path_yaws, path_radii = resample_path_curve(
+        path_roots, path_yaws, path_radii, has_custom_tilt = resample_path_curve(
             start_root, end_root, waypoints, path_curve, total_frames, start_yaw
         )
         path_strength = float(np.clip(path_curve.get("strength", 0.75), 0.0, 1.0))
@@ -372,6 +379,7 @@ def generate_chained_motion(
         path_radii = None
         path_strength = 0.0
         has_progress = False
+        has_custom_tilt = False
 
     # Reserve `lookahead` frames inside the model's max window_size when chaining (>1 window).
     if total_frames <= window_size:
@@ -415,7 +423,7 @@ def generate_chained_motion(
 
         ref_root = start_root if win_idx == 0 else global_root[win_start]
         ref_rots = start_rots if win_idx == 0 else global_rots[win_start]
-        xz0, _, rot_y = compute_canonical_transform(
+        xz0, ref_yaw, rot_y = compute_canonical_transform(
             ref_root, ref_rots, parents, offsets_m, left_hip_idx, right_hip_idx
         )
 
@@ -549,6 +557,24 @@ def generate_chained_motion(
             pace_deadzone = 0.15
             pace_guide_str = 0.45
 
+        # Build optional canonical pelvis-yaw guidance when the user tilted the curve (Ctrl+T) or auto-turn is on.
+        win_path_yaw_t: Optional[torch.Tensor] = None
+        win_yaw_w_t: Optional[torch.Tensor] = None
+        yaw_guide_str = 0.0
+        if use_curve and (has_custom_tilt or auto_turn_path):
+            canon_yaw_np = (path_yaws[win_start : gen_end + 1] - float(ref_yaw)).astype(np.float32)
+            # Smoothly fade yaw guidance to 0 within +-6 frames of any hard-locked pelvis rotation frame.
+            yaw_w_np = np.ones(gen_len, dtype=np.float32)
+            hard_pelvis = (weight_mask[0, :, 3:9].amin(dim=-1).cpu().numpy() >= 0.999)
+            hard_idx = np.where(hard_pelvis)[0]
+            if len(hard_idx) > 0:
+                fade_span = 6.0
+                dist_to_lock = np.min(np.abs(np.arange(gen_len)[:, None] - hard_idx[None, :]), axis=1)
+                yaw_w_np = np.clip(dist_to_lock / fade_span, 0.0, 1.0).astype(np.float32)
+            win_path_yaw_t = torch.from_numpy(canon_yaw_np).unsqueeze(0).to(device)
+            win_yaw_w_t = torch.from_numpy(yaw_w_np).view(1, gen_len, 1).to(device)
+            yaw_guide_str = (0.85 if has_custom_tilt else 0.40) * path_strength
+
         # 3c. Pack canonical 3D end-effector handles and slice per-frame style curves for this window.
         win_eff_targets: Optional[torch.Tensor] = None
         win_eff_weights: Optional[torch.Tensor] = None
@@ -609,6 +635,9 @@ def generate_chained_motion(
             pace_deadzone_m=pace_deadzone,
             pace_guide_strength=pace_guide_str,
             pace_weights=pace_weights_t,
+            path_yaw_rad=win_path_yaw_t,
+            path_yaw_weights=win_yaw_w_t,
+            yaw_guide_strength=yaw_guide_str,
             effector_targets=win_eff_targets,
             effector_weights=win_eff_weights,
             joint_names=joint_names,
