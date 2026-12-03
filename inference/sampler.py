@@ -9,11 +9,11 @@ from inference.foot_ik import apply_foot_lock_ik
 
 
 def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:
-    """Instantiates and loads a Flat Temporal Fourier KeyframeInbetweener checkpoint (v3 or v4 handles)."""
+    """Instantiates and loads a Flat Temporal Fourier KeyframeInbetweener checkpoint."""
     arch = checkpoint.get("arch", "")
-    if arch not in ("flat_temporal_v3_fourier", "flat_temporal_v4_handles"):
+    if arch != "flat_temporal_v3_fourier":
         raise RuntimeError(
-            f"Incompatible checkpoint arch='{arch}'. Expected 'flat_temporal_v3_fourier' or 'flat_temporal_v4_handles'."
+            f"Incompatible checkpoint arch='{arch}'. Expected 'flat_temporal_v3_fourier'."
         )
     model = KeyframeInbetweener(
         feat_dim=int(checkpoint["feat_dim"]),
@@ -23,7 +23,6 @@ def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> 
         n_heads=int(checkpoint.get("n_heads", 6)),
         mlp_ratio=float(checkpoint.get("mlp_ratio", 4.0)),
         max_time_dist=int(checkpoint.get("max_time_dist", 16)),
-        num_effectors=int(checkpoint.get("num_effectors", 0)),
     ).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
@@ -96,6 +95,164 @@ def _project_xz_onto_polyline(
     return torch.gather(proj, dim=2, index=gather_idx).squeeze(2)
 
 
+def _predict_clean_clip(
+    inbetweener: KeyframeInbetweener,
+    current_clip: torch.Tensor,         # (1, N, D) current noisy ODE state x_t
+    target_poses_norm: torch.Tensor,    # (1, N, D) user keyframe targets (normalized)
+    weight_mask: torch.Tensor,          # (1, N, D) per-channel weights in [0, 1]
+    progress: torch.Tensor,             # (1,) current flow time t in [0, 1)
+    cond_vec: torch.Tensor,             # (1, K) or (1, N, K) active style coordinates
+    cond_mask: torch.Tensor,            # (1, K) or (1, N, K) active style mask
+    zeros: torch.Tensor,                # same shape as cond_vec, all zeros (unconditional)
+    cfg_scale: float,
+    use_cfg: bool,
+) -> torch.Tensor:
+    """Asks the Transformer to predict the finished clean clip (x_1) from x_t.
+
+    With Classifier-Free Guidance (CFG), we run styled + unstyled in one batch of size 2
+    and extrapolate past the unstyled prediction: unstyled + cfg * (styled - unstyled).
+    This amplifies the requested Motion Feel without changing locked keyframes.
+    """
+    if not use_cfg:
+        return inbetweener(
+            noisy_clip=current_clip,
+            target_poses=target_poses_norm,
+            weight_mask=weight_mask,
+            denoise_progress=progress,
+            style_vec=cond_vec,
+            style_mask=cond_mask,
+        )
+
+    batched_pred = inbetweener(
+        noisy_clip=torch.cat([current_clip, current_clip], dim=0),
+        target_poses=torch.cat([target_poses_norm, target_poses_norm], dim=0),
+        weight_mask=torch.cat([weight_mask, weight_mask], dim=0),
+        denoise_progress=torch.cat([progress, progress], dim=0),
+        style_vec=torch.cat([cond_vec, zeros], dim=0),
+        style_mask=torch.cat([cond_mask, zeros], dim=0),
+    )
+    pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
+    return pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
+
+
+def _prepare_path_guide(
+    path_xz_m: Optional[torch.Tensor],
+    mean_xz: Optional[torch.Tensor],
+    std_xz: Optional[torch.Tensor],
+    num_frames: int,
+    corridor_radius_m: Union[float, torch.Tensor],
+    path_guide_strength: float,
+    pace_deadzone_m: float,
+    pace_guide_strength: float,
+    pace_weights: Optional[torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Optional[dict]:
+    """Precomputes floor-path geometry (unit tangents, pause mask, corridor radii) once before the ODE loop."""
+    if path_xz_m is None or mean_xz is None or std_xz is None or path_guide_strength <= 0.0:
+        return None
+
+    path_xz_t = path_xz_m.to(device=device, dtype=dtype)
+    corridor_r_t = (
+        corridor_radius_m.to(device=device, dtype=dtype)
+        if isinstance(corridor_radius_m, torch.Tensor)
+        else torch.full((1, 1, 1), float(corridor_radius_m), device=device, dtype=dtype)
+    )
+
+    # Central-difference tangents along the path tell us "forward along path" vs "paused in place".
+    tan_raw = torch.zeros_like(path_xz_t)
+    if path_xz_t.shape[1] >= 2:
+        tan_raw[:, 1:-1] = path_xz_t[:, 2:] - path_xz_t[:, :-2]
+        tan_raw[:, 0] = path_xz_t[:, 1] - path_xz_t[:, 0]
+        tan_raw[:, -1] = path_xz_t[:, -1] - path_xz_t[:, -2]
+    tan_norm = torch.linalg.norm(tan_raw, dim=-1, keepdim=True)
+    is_moving = tan_norm > 1e-5
+    path_tan_t = torch.where(is_moving, tan_raw / tan_norm.clamp(min=1e-5), torch.zeros_like(tan_raw))
+
+    pace_w_t = (
+        pace_weights.to(device=device, dtype=dtype)
+        if pace_weights is not None
+        else torch.ones((1, num_frames, 1), device=device, dtype=dtype)
+    )
+    return {
+        "path_xz": path_xz_t,
+        "mean_xz": mean_xz.to(device=device, dtype=dtype).view(1, 1, 2),
+        "std_xz": std_xz.to(device=device, dtype=dtype).view(1, 1, 2),
+        "corridor_r": corridor_r_t,
+        "path_strength": float(path_guide_strength),
+        "use_along_pace": pace_guide_strength > 0.0 and path_xz_t.shape[1] == num_frames,
+        "is_moving": is_moving,
+        "path_tan": path_tan_t,
+        "pace_deadzone": float(pace_deadzone_m),
+        "pace_strength": float(pace_guide_strength),
+        "pace_w": pace_w_t,
+    }
+
+
+def _apply_path_corridor_guidance(
+    pred_clean: torch.Tensor,   # (1, N, D) predicted clean clip (normalized)
+    hard_mask: torch.Tensor,    # (1, N, D) 1.0 on hard-locked channels
+    progress: float,            # current ODE progress t in [0, 1)
+    guide: dict,
+) -> torch.Tensor:
+    """Nudges pred_clean's root (X, Z) back into the planned floor corridor during early/mid ODE steps.
+
+    Intuition:
+    - Cross-track corridor (active t < 0.70, fades over [0.50, 0.70]): pulls root back only if it
+      drifts farther than corridor_r from the curve, leaving a deadzone for natural hip sway.
+    - Along-path pacing (active t < 0.65, fades over [0.45, 0.65]): keeps frame timing aligned with
+      the curve's progress (radial hold when paused), with a deadzone so stride cadence stays organic.
+    - Both fade out completely before t = 0.70 so the final 30% of ODE steps refine crisp foot contacts.
+    """
+    if progress >= 0.70:
+        return pred_clean
+
+    mean_xz, std_xz = guide["mean_xz"], guide["std_xz"]
+    path_xz = guide["path_xz"]
+    pred_xz_m = torch.stack([pred_clean[:, :, 0], pred_clean[:, :, 2]], dim=-1) * std_xz + mean_xz
+
+    # 1. Cross-track corridor clamp (orthogonal to polyline, deadzone = corridor_r).
+    corridor_alpha = (
+        guide["path_strength"]
+        if progress < 0.50
+        else guide["path_strength"] * ((0.70 - progress) / 0.20)
+    )
+    closest_xz_m = _project_xz_onto_polyline(pred_xz_m, path_xz)
+    err_vec = pred_xz_m - closest_xz_m
+    err_dist = torch.linalg.norm(err_vec, dim=-1, keepdim=True)
+    excess = (err_dist - guide["corridor_r"]).clamp(min=0.0)
+    clamped_xz_m = pred_xz_m - err_vec * (excess / err_dist.clamp(min=1e-6))
+    guided_xz_m = pred_xz_m + corridor_alpha * (clamped_xz_m - pred_xz_m)
+
+    # 2. Gentle along-path pacing (tangent error when moving; radial error when paused).
+    if guide["use_along_pace"] and progress < 0.65:
+        pace_alpha = (
+            guide["pace_strength"]
+            if progress < 0.45
+            else guide["pace_strength"] * ((0.65 - progress) / 0.20)
+        )
+        deadzone = guide["pace_deadzone"]
+
+        along_signed = ((guided_xz_m - path_xz) * guide["path_tan"]).sum(dim=-1, keepdim=True)
+        along_excess = (along_signed.abs() - deadzone).clamp(min=0.0)
+        along_corr = torch.sign(along_signed) * along_excess * guide["path_tan"]
+
+        pause_delta = guided_xz_m - path_xz
+        pause_dist = torch.linalg.norm(pause_delta, dim=-1, keepdim=True)
+        pause_excess = (pause_dist - deadzone).clamp(min=0.0)
+        pause_corr = pause_delta * (pause_excess / pause_dist.clamp(min=1e-6))
+
+        pace_corr = torch.where(guide["is_moving"], along_corr, pause_corr)
+        guided_xz_m = guided_xz_m - (pace_alpha * guide["pace_w"]) * pace_corr
+
+    # Write guided root X (ch 0) & Z (ch 2) back without touching hard-locked root frames or Root Y.
+    guided_xz_norm = (guided_xz_m - mean_xz) / std_xz
+    out = pred_clean.clone()
+    out[:, :, 0] = hard_mask[:, :, 0] * pred_clean[:, :, 0] + (1.0 - hard_mask[:, :, 0]) * guided_xz_norm[:, :, 0]
+    out[:, :, 2] = hard_mask[:, :, 2] * pred_clean[:, :, 2] + (1.0 - hard_mask[:, :, 2]) * guided_xz_norm[:, :, 1]
+    return out
+
+
 @torch.no_grad()
 def sample_inbetween_clip(
     inbetweener: KeyframeInbetweener,
@@ -106,8 +263,6 @@ def sample_inbetween_clip(
     seed: int = 42,
     style_vec: Optional[torch.Tensor] = None,   # (1, K) or (1, N, K) continuous motion style coords
     style_mask: Optional[torch.Tensor] = None,  # (1, K) or (1, N, K) active axis mask in [0, 1]
-    effector_targets: Optional[torch.Tensor] = None,  # (1, N, E, 3) canonical 3D handle coords (m)
-    effector_weights: Optional[torch.Tensor] = None,  # (1, N, E) continuous handle weights in [0, 1]
     path_xz_m: Optional[torch.Tensor] = None,   # (1, M, 2) canonical planned root XZ path in meters
     mean_xz: Optional[torch.Tensor] = None,     # (2,) root [X, Z] normalization mean
     std_xz: Optional[torch.Tensor] = None,      # (2,) root [X, Z] normalization std
@@ -117,15 +272,28 @@ def sample_inbetween_clip(
     pace_guide_strength: float = 0.45,
     pace_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame pacing weight in [0, 1]
 ) -> torch.Tensor:
-    """Integrates the Flow Matching ODE with continuous per-channel weights, masked style CFG,
-    and optional early-ODE XZ path corridor + along-path pacing."""
+    """Generates a clean motion clip by integrating the Flow Matching ODE from t=0 (noise) to t=1 (motion).
+
+    Intuition of Flow Matching sampling:
+    - During training, the model saw straight-line blends x_t = (1 - t) * noise + t * clean_clip
+      and learned to predict the clean destination x_1 ('pred_clean') from any x_t.
+    - At inference, we start at t=0 with Gaussian noise on all unconstrained/soft channels, while
+      hard-locked keyframe channels (weight == 1.0) stay pinned to target_poses_norm throughout.
+    - At each step t -> t + dt:
+        1. Predict the clean finished clip 'pred_clean' (optionally amplified with style CFG).
+        2. Pin hard-locked keyframe channels (exact projection in root/rotation space).
+        3. Apply optional early-ODE steering (floor path corridor & pacing) to 'pred_clean'.
+        4. Step along the straight-line velocity v = (pred_clean - x_t) / (1 - t) toward clean motion.
+    """
     device = target_poses_norm.device
     rng = torch.Generator(device=device).manual_seed(seed)
 
+    # Hard locks (w == 1) are pinned directly at every step; soft (0 < w < 1) and free channels flow from noise.
     hard_mask = (weight_mask >= 0.999).float()
     noise = torch.randn(target_poses_norm.shape, generator=rng, device=device)
     current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * noise
 
+    # Prepare continuous style conditioning and decide whether Classifier-Free Guidance is active.
     cond_vec = (
         torch.zeros((1, inbetweener.style_dim), dtype=torch.float32, device=device)
         if style_vec is None
@@ -135,107 +303,48 @@ def sample_inbetween_clip(
     cond_mask = zeros if style_mask is None else style_mask.to(device=device, dtype=torch.float32)
     use_cfg = abs(cfg_scale - 1.0) > 1e-4 and bool((cond_mask > 1e-4).any().item())
 
-    use_path_corridor = (
-        path_xz_m is not None
-        and mean_xz is not None
-        and std_xz is not None
-        and path_guide_strength > 0.0
+    # Precompute floor path-corridor geometry once (None when no path guidance is requested).
+    path_guide = _prepare_path_guide(
+        path_xz_m=path_xz_m,
+        mean_xz=mean_xz,
+        std_xz=std_xz,
+        num_frames=target_poses_norm.shape[1],
+        corridor_radius_m=corridor_radius_m,
+        path_guide_strength=path_guide_strength,
+        pace_deadzone_m=pace_deadzone_m,
+        pace_guide_strength=pace_guide_strength,
+        pace_weights=pace_weights,
+        device=device,
+        dtype=target_poses_norm.dtype,
     )
-    if use_path_corridor:
-        path_xz_t = path_xz_m.to(device=device, dtype=target_poses_norm.dtype)
-        mean_xz_t = mean_xz.to(device=device, dtype=target_poses_norm.dtype).view(1, 1, 2)
-        std_xz_t = std_xz.to(device=device, dtype=target_poses_norm.dtype).view(1, 1, 2)
-        corridor_r_t = (
-            corridor_radius_m.to(device=device, dtype=target_poses_norm.dtype)
-            if isinstance(corridor_radius_m, torch.Tensor)
-            else torch.full((1, 1, 1), float(corridor_radius_m), device=device, dtype=target_poses_norm.dtype)
-        )
-        tan_raw = torch.zeros_like(path_xz_t)
-        if path_xz_t.shape[1] >= 2:
-            tan_raw[:, 1:-1] = path_xz_t[:, 2:] - path_xz_t[:, :-2]
-            tan_raw[:, 0] = path_xz_t[:, 1] - path_xz_t[:, 0]
-            tan_raw[:, -1] = path_xz_t[:, -1] - path_xz_t[:, -2]
-        tan_norm = torch.linalg.norm(tan_raw, dim=-1, keepdim=True)
-        is_moving = tan_norm > 1e-5
-        path_tan_t = torch.where(is_moving, tan_raw / tan_norm.clamp(min=1e-5), torch.zeros_like(tan_raw))
-        use_along_pace = pace_guide_strength > 0.0 and path_xz_t.shape[1] == target_poses_norm.shape[1]
-        pace_w_t = (
-            pace_weights.to(device=device, dtype=target_poses_norm.dtype)
-            if pace_weights is not None
-            else torch.ones((1, target_poses_norm.shape[1], 1), device=device, dtype=target_poses_norm.dtype)
-        )
-    else:
-        use_along_pace = False
-
-    eff_tgt = effector_targets.to(device=device, dtype=torch.float32) if effector_targets is not None else None
-    eff_w = effector_weights.to(device=device, dtype=torch.float32) if effector_weights is not None else None
-    eff_tgt_cfg = torch.cat([eff_tgt, eff_tgt], dim=0) if (use_cfg and eff_tgt is not None) else None
-    eff_w_cfg = torch.cat([eff_w, eff_w], dim=0) if (use_cfg and eff_w is not None) else None
 
     step_size = 1.0 / steps
     for step_idx in range(steps):
         progress_scalar = step_idx * step_size
         progress_tensor = torch.tensor([progress_scalar], dtype=torch.float32, device=device)
 
-        if use_cfg:
-            batched_pred = inbetweener(
-                noisy_clip=torch.cat([current_clip, current_clip], dim=0),
-                target_poses=torch.cat([target_poses_norm, target_poses_norm], dim=0),
-                weight_mask=torch.cat([weight_mask, weight_mask], dim=0),
-                denoise_progress=torch.cat([progress_tensor, progress_tensor], dim=0),
-                style_vec=torch.cat([cond_vec, zeros], dim=0),
-                style_mask=torch.cat([cond_mask, zeros], dim=0),
-                effector_targets=eff_tgt_cfg,
-                effector_weights=eff_w_cfg,
-            )
-            pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
-            pred_clean = pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
-        else:
-            pred_clean = inbetweener(
-                noisy_clip=current_clip,
-                target_poses=target_poses_norm,
-                weight_mask=weight_mask,
-                denoise_progress=progress_tensor,
-                style_vec=cond_vec,
-                style_mask=cond_mask,
-                effector_targets=eff_tgt,
-                effector_weights=eff_w,
-            )
+        # 1. Estimate the finished clean clip x_1 from the current noisy state x_t.
+        pred_clean = _predict_clean_clip(
+            inbetweener=inbetweener,
+            current_clip=current_clip,
+            target_poses_norm=target_poses_norm,
+            weight_mask=weight_mask,
+            progress=progress_tensor,
+            cond_vec=cond_vec,
+            cond_mask=cond_mask,
+            zeros=zeros,
+            cfg_scale=cfg_scale,
+            use_cfg=use_cfg,
+        )
 
+        # 2. Enforce exact hard-locked keyframes (direct projection before guidance & Euler step).
         pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean
 
-        # Cross-track XZ corridor (fades to 0 over [0.50, 0.70]) + gentle early along-path pacing
-        # (fades to 0 over [0.45, 0.65]), leaving the final 30% of steps unguided for crisp foot contacts.
-        if use_path_corridor and progress_scalar < 0.70:
-            guide_alpha = path_guide_strength if progress_scalar < 0.50 else path_guide_strength * ((0.70 - progress_scalar) / 0.20)
-            pred_xz_m = torch.stack([pred_clean[:, :, 0], pred_clean[:, :, 2]], dim=-1) * std_xz_t + mean_xz_t
-            closest_xz_m = _project_xz_onto_polyline(pred_xz_m, path_xz_t)
-            err_vec = pred_xz_m - closest_xz_m
-            err_dist = torch.linalg.norm(err_vec, dim=-1, keepdim=True)
-            excess = (err_dist - corridor_r_t).clamp(min=0.0)
-            clamped_xz_m = pred_xz_m - err_vec * (excess / err_dist.clamp(min=1e-6))
-            guided_xz_m = pred_xz_m + guide_alpha * (clamped_xz_m - pred_xz_m)
+        # 3. Optional early-ODE path guidance: steer root XZ toward corridor/pacing, fading out by t=0.70.
+        if path_guide is not None:
+            pred_clean = _apply_path_corridor_guidance(pred_clean, hard_mask, progress_scalar, path_guide)
 
-            if use_along_pace and progress_scalar < 0.65:
-                pace_alpha = pace_guide_strength if progress_scalar < 0.45 else pace_guide_strength * ((0.65 - progress_scalar) / 0.20)
-                # Along-tangent pacing when moving; radial pull toward path_xz_t when paused (tan_norm <= 1e-5).
-                along_signed = ((guided_xz_m - path_xz_t) * path_tan_t).sum(dim=-1, keepdim=True)
-                along_excess = (along_signed.abs() - pace_deadzone_m).clamp(min=0.0)
-                along_corr = torch.sign(along_signed) * along_excess * path_tan_t
-
-                pause_delta = guided_xz_m - path_xz_t
-                pause_dist = torch.linalg.norm(pause_delta, dim=-1, keepdim=True)
-                pause_excess = (pause_dist - pace_deadzone_m).clamp(min=0.0)
-                pause_corr = pause_delta * (pause_excess / pause_dist.clamp(min=1e-6))
-
-                pace_corr = torch.where(is_moving, along_corr, pause_corr)
-                guided_xz_m = guided_xz_m - (pace_alpha * pace_w_t) * pace_corr
-
-            guided_xz_norm = (guided_xz_m - mean_xz_t) / std_xz_t
-            pred_clean = pred_clean.clone()
-            pred_clean[:, :, 0] = hard_mask[:, :, 0] * pred_clean[:, :, 0] + (1.0 - hard_mask[:, :, 0]) * guided_xz_norm[:, :, 0]
-            pred_clean[:, :, 2] = hard_mask[:, :, 2] * pred_clean[:, :, 2] + (1.0 - hard_mask[:, :, 2]) * guided_xz_norm[:, :, 1]
-
+        # 4. Flow Matching Euler step: move x_t a fraction dt / (1 - t) toward the predicted clean clip.
         flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
         current_clip = current_clip + step_size * flow_velocity
         current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * current_clip
