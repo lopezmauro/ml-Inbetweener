@@ -1,52 +1,38 @@
+"""Unified pure-NumPy Flow Matching ODE sampler (works with OnnxBackend or TorchBackend).
+
+Zero top-level PyTorch or SciPy imports:
+  - Transformer forward pass delegates to ``inbetweener.predict(...)`` (ONNX Runtime or PyTorch)
+  - 3D Effector Handle guidance uses exact analytic FK Jacobian (``fk_effector_rot6d_grad``)
+  - Temporal smoothing uses pure NumPy depthwise 1D convolution
+"""
+
 import math
 from pathlib import Path
 from typing import List, Optional, Sequence, Union
-import torch
-import torch.nn.functional as F
+import numpy as np
 
-from core.bvh_io import (
-    EFFECTOR_NAMES,
-    forward_kinematics,
-    mat_to_rot6d,
-    resolve_effector_indices,
-    rot6d_to_mat,
-    write_bvh,
-)
-from core.model import KeyframeInbetweener
 from inference.foot_ik import apply_foot_lock_ik
-
-
-def load_inbetweener_from_checkpoint(checkpoint: dict, device: torch.device) -> KeyframeInbetweener:
-    """Instantiates and loads a Flat Temporal Fourier KeyframeInbetweener checkpoint."""
-    arch = checkpoint.get("arch", "")
-    if arch != "flat_temporal_v3_fourier":
-        raise RuntimeError(
-            f"Incompatible checkpoint arch='{arch}'. Expected 'flat_temporal_v3_fourier'."
-        )
-    model = KeyframeInbetweener(
-        feat_dim=int(checkpoint["feat_dim"]),
-        style_dim=int(checkpoint["style_dim"]),
-        d_model=int(checkpoint.get("d_model", 384)),
-        n_layers=int(checkpoint.get("n_layers", 6)),
-        n_heads=int(checkpoint.get("n_heads", 6)),
-        mlp_ratio=float(checkpoint.get("mlp_ratio", 4.0)),
-        max_time_dist=int(checkpoint.get("max_time_dist", 16)),
-    ).to(device)
-    model.load_state_dict(checkpoint["model"])
-    model.eval()
-    return model
+from inference.math_utils import (
+    EFFECTOR_NAMES,
+    fk_effector_rot6d_grad,
+    forward_kinematics_np,
+    mat_to_rot6d_np,
+    resolve_effector_indices,
+    rot6d_to_mat_np,
+    write_bvh_np,
+)
 
 
 def estimate_transition_frames(
-    pose_a: torch.Tensor,
-    pose_b: torch.Tensor,
+    pose_a: np.ndarray,
+    pose_b: np.ndarray,
     style_name: Optional[str],
-    dataset_pkg: dict,
+    meta_pkg: dict,
     min_frames: int = 24,
     max_frames: Optional[int] = 120,
     fps: float = 30.0,
     duration_buffer: float = 1.00,
-    waypoint_poses: Optional[Sequence[torch.Tensor]] = None,
+    waypoint_poses: Optional[Sequence[np.ndarray]] = None,
     path_dist_override_m: Optional[float] = None,
 ) -> int:
     """Estimates natural frame count from total XZ path length (including waypoints) and style speed."""
@@ -55,11 +41,11 @@ def estimate_transition_frames(
     else:
         path_points = [pose_a] + list(waypoint_poses or []) + [pose_b]
         dist_m = sum(
-            math.hypot(float(b[0].item() - a[0].item()), float(b[2].item() - a[2].item()))
+            math.hypot(float(b[0] - a[0]), float(b[2] - a[2]))
             for a, b in zip(path_points[:-1], path_points[1:])
         )
 
-    style_stats = dataset_pkg.get("style_stats", {})
+    style_stats = meta_pkg.get("style_stats", {})
     neutral_key = next((k for k in style_stats if k.lower() == "neutral"), None)
     if style_name and style_name in style_stats:
         speed_mps = max(float(style_stats[style_name]["avg_speed_mps"]), 0.20)
@@ -82,47 +68,40 @@ def estimate_transition_frames(
     return chosen_frames
 
 
-def _project_xz_onto_polyline(
-    points_xz: torch.Tensor,   # (B, N, 2) meters
-    poly_xz: torch.Tensor,     # (1, M, 2) meters
-) -> torch.Tensor:
-    """Projects each XZ point orthogonally onto the closest point on a 2D polyline."""
+def _project_xz_onto_polyline(points_xz: np.ndarray, poly_xz: np.ndarray) -> np.ndarray:
+    """Projects each XZ point (B, N, 2) orthogonally onto the closest point on polyline (1, M, 2)."""
     if poly_xz.shape[1] < 2:
-        return poly_xz[:, :1, :].expand_as(points_xz)
+        return np.broadcast_to(poly_xz[:, :1, :], points_xz.shape).copy()
     seg_a = poly_xz[:, :-1, :]
     seg_b = poly_xz[:, 1:, :]
     seg_ab = seg_b - seg_a
-    seg_len2 = (seg_ab * seg_ab).sum(dim=-1).clamp(min=1e-8)
+    seg_len2 = np.maximum(np.sum(seg_ab * seg_ab, axis=-1), 1e-8)
 
-    diff = points_xz.unsqueeze(2) - seg_a.unsqueeze(1)
-    t_proj = ((diff * seg_ab.unsqueeze(1)).sum(dim=-1) / seg_len2.unsqueeze(1)).clamp(0.0, 1.0)
-    proj = seg_a.unsqueeze(1) + t_proj.unsqueeze(-1) * seg_ab.unsqueeze(1)
-    dist2 = ((points_xz.unsqueeze(2) - proj) ** 2).sum(dim=-1)
-    best_idx = dist2.argmin(dim=-1)
-    gather_idx = best_idx.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, 2)
-    return torch.gather(proj, dim=2, index=gather_idx).squeeze(2)
+    diff = points_xz[:, :, None, :] - seg_a[:, None, :, :]
+    t_proj = np.clip(np.sum(diff * seg_ab[:, None, :, :], axis=-1) / seg_len2[:, None, :], 0.0, 1.0)
+    proj = seg_a[:, None, :, :] + t_proj[..., None] * seg_ab[:, None, :, :]
+    dist2 = np.sum((points_xz[:, :, None, :] - proj) ** 2, axis=-1)
+    best_idx = np.argmin(dist2, axis=-1)
+    b_idx = np.arange(points_xz.shape[0])[:, None]
+    n_idx = np.arange(points_xz.shape[1])[None, :]
+    return proj[b_idx, n_idx, best_idx, :]
 
 
 def _predict_clean_clip(
-    inbetweener: KeyframeInbetweener,
-    current_clip: torch.Tensor,         # (1, N, D) current noisy ODE state x_t
-    target_poses_norm: torch.Tensor,    # (1, N, D) user keyframe targets (normalized)
-    weight_mask: torch.Tensor,          # (1, N, D) per-channel weights in [0, 1]
-    progress: torch.Tensor,             # (1,) current flow time t in [0, 1)
-    cond_vec: torch.Tensor,             # (1, K) or (1, N, K) active style coordinates
-    cond_mask: torch.Tensor,            # (1, K) or (1, N, K) active style mask
-    zeros: torch.Tensor,                # same shape as cond_vec, all zeros (unconditional)
+    inbetweener,
+    current_clip: np.ndarray,
+    target_poses_norm: np.ndarray,
+    weight_mask: np.ndarray,
+    progress: np.ndarray,
+    cond_vec: np.ndarray,
+    cond_mask: np.ndarray,
+    zeros: np.ndarray,
     cfg_scale: float,
     use_cfg: bool,
-) -> torch.Tensor:
-    """Asks the Transformer to predict the finished clean clip (x_1) from x_t.
-
-    With Classifier-Free Guidance (CFG), we run styled + unstyled in one batch of size 2
-    and extrapolate past the unstyled prediction: unstyled + cfg * (styled - unstyled).
-    This amplifies the requested Motion Feel without changing locked keyframes.
-    """
+) -> np.ndarray:
+    """Asks the active backend (ONNX or PyTorch) to predict the clean clip x_1 from x_t."""
     if not use_cfg:
-        return inbetweener(
+        return inbetweener.predict(
             noisy_clip=current_clip,
             target_poses=target_poses_norm,
             weight_mask=weight_mask,
@@ -131,95 +110,82 @@ def _predict_clean_clip(
             style_mask=cond_mask,
         )
 
-    batched_pred = inbetweener(
-        noisy_clip=torch.cat([current_clip, current_clip], dim=0),
-        target_poses=torch.cat([target_poses_norm, target_poses_norm], dim=0),
-        weight_mask=torch.cat([weight_mask, weight_mask], dim=0),
-        denoise_progress=torch.cat([progress, progress], dim=0),
-        style_vec=torch.cat([cond_vec, zeros], dim=0),
-        style_mask=torch.cat([cond_mask, zeros], dim=0),
+    batched_pred = inbetweener.predict(
+        noisy_clip=np.concatenate([current_clip, current_clip], axis=0),
+        target_poses=np.concatenate([target_poses_norm, target_poses_norm], axis=0),
+        weight_mask=np.concatenate([weight_mask, weight_mask], axis=0),
+        denoise_progress=np.concatenate([progress, progress], axis=0),
+        style_vec=np.concatenate([cond_vec, zeros], axis=0),
+        style_mask=np.concatenate([cond_mask, zeros], axis=0),
     )
     pred_styled, pred_unstyled = batched_pred[0:1], batched_pred[1:2]
     return pred_unstyled + cfg_scale * (pred_styled - pred_unstyled)
 
 
 def _prepare_path_guide(
-    path_xz_m: Optional[torch.Tensor],
-    mean_xz: Optional[torch.Tensor],
-    std_xz: Optional[torch.Tensor],
+    path_xz_m: Optional[np.ndarray],
+    mean_xz: Optional[np.ndarray],
+    std_xz: Optional[np.ndarray],
     num_frames: int,
-    corridor_radius_m: Union[float, torch.Tensor],
+    corridor_radius_m: Union[float, np.ndarray],
     path_guide_strength: float,
     pace_deadzone_m: float,
     pace_guide_strength: float,
-    pace_weights: Optional[torch.Tensor],
-    device: torch.device,
-    dtype: torch.dtype,
+    pace_weights: Optional[np.ndarray],
 ) -> Optional[dict]:
-    """Precomputes floor-path geometry (unit tangents, pause mask, corridor radii) once before the ODE loop."""
     if path_xz_m is None or mean_xz is None or std_xz is None or path_guide_strength <= 0.0:
         return None
 
-    path_xz_t = path_xz_m.to(device=device, dtype=dtype)
-    corridor_r_t = (
-        corridor_radius_m.to(device=device, dtype=dtype)
-        if isinstance(corridor_radius_m, torch.Tensor)
-        else torch.full((1, 1, 1), float(corridor_radius_m), device=device, dtype=dtype)
+    path_xz = np.asarray(path_xz_m, dtype=np.float32)
+    corridor_r = (
+        np.asarray(corridor_radius_m, dtype=np.float32)
+        if isinstance(corridor_radius_m, np.ndarray)
+        else np.full((1, 1, 1), float(corridor_radius_m), dtype=np.float32)
     )
 
-    # Central-difference tangents along the path tell us "forward along path" vs "paused in place".
-    tan_raw = torch.zeros_like(path_xz_t)
-    if path_xz_t.shape[1] >= 2:
-        tan_raw[:, 1:-1] = path_xz_t[:, 2:] - path_xz_t[:, :-2]
-        tan_raw[:, 0] = path_xz_t[:, 1] - path_xz_t[:, 0]
-        tan_raw[:, -1] = path_xz_t[:, -1] - path_xz_t[:, -2]
-    tan_norm = torch.linalg.norm(tan_raw, dim=-1, keepdim=True)
+    tan_raw = np.zeros_like(path_xz)
+    if path_xz.shape[1] >= 2:
+        tan_raw[:, 1:-1] = path_xz[:, 2:] - path_xz[:, :-2]
+        tan_raw[:, 0] = path_xz[:, 1] - path_xz[:, 0]
+        tan_raw[:, -1] = path_xz[:, -1] - path_xz[:, -2]
+    tan_norm = np.linalg.norm(tan_raw, axis=-1, keepdims=True)
     is_moving = tan_norm > 1e-5
-    path_tan_t = torch.where(is_moving, tan_raw / tan_norm.clamp(min=1e-5), torch.zeros_like(tan_raw))
+    path_tan = np.where(is_moving, tan_raw / np.maximum(tan_norm, 1e-5), np.zeros_like(tan_raw))
 
-    pace_w_t = (
-        pace_weights.to(device=device, dtype=dtype)
+    pace_w = (
+        np.asarray(pace_weights, dtype=np.float32)
         if pace_weights is not None
-        else torch.ones((1, num_frames, 1), device=device, dtype=dtype)
+        else np.ones((1, num_frames, 1), dtype=np.float32)
     )
     return {
-        "path_xz": path_xz_t,
-        "mean_xz": mean_xz.to(device=device, dtype=dtype).view(1, 1, 2),
-        "std_xz": std_xz.to(device=device, dtype=dtype).view(1, 1, 2),
-        "corridor_r": corridor_r_t,
+        "path_xz": path_xz,
+        "mean_xz": np.asarray(mean_xz, dtype=np.float32).reshape(1, 1, 2),
+        "std_xz": np.asarray(std_xz, dtype=np.float32).reshape(1, 1, 2),
+        "corridor_r": corridor_r,
         "path_strength": float(path_guide_strength),
-        "use_along_pace": pace_guide_strength > 0.0 and path_xz_t.shape[1] == num_frames,
+        "use_along_pace": pace_guide_strength > 0.0 and path_xz.shape[1] == num_frames,
         "is_moving": is_moving,
-        "path_tan": path_tan_t,
+        "path_tan": path_tan,
         "pace_deadzone": float(pace_deadzone_m),
         "pace_strength": float(pace_guide_strength),
-        "pace_w": pace_w_t,
+        "pace_w": pace_w,
     }
 
 
 def _apply_path_corridor_guidance(
-    pred_clean: torch.Tensor,   # (1, N, D) predicted clean clip (normalized)
-    hard_mask: torch.Tensor,    # (1, N, D) 1.0 on hard-locked channels
-    progress: float,            # current ODE progress t in [0, 1)
+    pred_clean: np.ndarray,
+    hard_mask: np.ndarray,
+    progress: float,
     guide: dict,
-) -> torch.Tensor:
-    """Nudges pred_clean's root (X, Z) back into the planned floor corridor during early/mid ODE steps.
-
-    Intuition:
-    - Cross-track corridor (active t < 0.70, fades over [0.50, 0.70]): pulls root back only if it
-      drifts farther than corridor_r from the curve, leaving a deadzone for natural hip sway.
-    - Along-path pacing (active t < 0.65, fades over [0.45, 0.65]): keeps frame timing aligned with
-      the curve's progress (radial hold when paused), with a deadzone so stride cadence stays organic.
-    - Both fade out completely before t = 0.70 so the final 30% of ODE steps refine crisp foot contacts.
-    """
+) -> np.ndarray:
+    """Nudges pred_clean's root (X, Z) back into the planned floor corridor during early/mid ODE steps."""
     if progress >= 0.70:
         return pred_clean
 
     mean_xz, std_xz = guide["mean_xz"], guide["std_xz"]
     path_xz = guide["path_xz"]
-    pred_xz_m = torch.stack([pred_clean[:, :, 0], pred_clean[:, :, 2]], dim=-1) * std_xz + mean_xz
+    pred_xz_m = np.stack([pred_clean[:, :, 0], pred_clean[:, :, 2]], axis=-1) * std_xz + mean_xz
 
-    # 1. Cross-track corridor clamp (orthogonal to polyline, deadzone = corridor_r).
     corridor_alpha = (
         guide["path_strength"]
         if progress < 0.50
@@ -227,12 +193,11 @@ def _apply_path_corridor_guidance(
     )
     closest_xz_m = _project_xz_onto_polyline(pred_xz_m, path_xz)
     err_vec = pred_xz_m - closest_xz_m
-    err_dist = torch.linalg.norm(err_vec, dim=-1, keepdim=True)
-    excess = (err_dist - guide["corridor_r"]).clamp(min=0.0)
-    clamped_xz_m = pred_xz_m - err_vec * (excess / err_dist.clamp(min=1e-6))
+    err_dist = np.linalg.norm(err_vec, axis=-1, keepdims=True)
+    excess = np.maximum(err_dist - guide["corridor_r"], 0.0)
+    clamped_xz_m = pred_xz_m - err_vec * (excess / np.maximum(err_dist, 1e-6))
     guided_xz_m = pred_xz_m + corridor_alpha * (clamped_xz_m - pred_xz_m)
 
-    # 2. Gentle along-path pacing (tangent error when moving; radial error when paused).
     if guide["use_along_pace"] and progress < 0.65:
         pace_alpha = (
             guide["pace_strength"]
@@ -241,78 +206,69 @@ def _apply_path_corridor_guidance(
         )
         deadzone = guide["pace_deadzone"]
 
-        along_signed = ((guided_xz_m - path_xz) * guide["path_tan"]).sum(dim=-1, keepdim=True)
-        along_excess = (along_signed.abs() - deadzone).clamp(min=0.0)
-        along_corr = torch.sign(along_signed) * along_excess * guide["path_tan"]
+        along_signed = np.sum((guided_xz_m - path_xz) * guide["path_tan"], axis=-1, keepdims=True)
+        along_excess = np.maximum(np.abs(along_signed) - deadzone, 0.0)
+        along_corr = np.sign(along_signed) * along_excess * guide["path_tan"]
 
         pause_delta = guided_xz_m - path_xz
-        pause_dist = torch.linalg.norm(pause_delta, dim=-1, keepdim=True)
-        pause_excess = (pause_dist - deadzone).clamp(min=0.0)
-        pause_corr = pause_delta * (pause_excess / pause_dist.clamp(min=1e-6))
+        pause_dist = np.linalg.norm(pause_delta, axis=-1, keepdims=True)
+        pause_excess = np.maximum(pause_dist - deadzone, 0.0)
+        pause_corr = pause_delta * (pause_excess / np.maximum(pause_dist, 1e-6))
 
-        pace_corr = torch.where(guide["is_moving"], along_corr, pause_corr)
+        pace_corr = np.where(guide["is_moving"], along_corr, pause_corr)
         guided_xz_m = guided_xz_m - (pace_alpha * guide["pace_w"]) * pace_corr
 
-    # Write guided root X (ch 0) & Z (ch 2) back without touching hard-locked root frames or Root Y.
     guided_xz_norm = (guided_xz_m - mean_xz) / std_xz
-    out = pred_clean.clone()
+    out = pred_clean.copy()
     out[:, :, 0] = hard_mask[:, :, 0] * pred_clean[:, :, 0] + (1.0 - hard_mask[:, :, 0]) * guided_xz_norm[:, :, 0]
     out[:, :, 2] = hard_mask[:, :, 2] * pred_clean[:, :, 2] + (1.0 - hard_mask[:, :, 2]) * guided_xz_norm[:, :, 1]
     return out
 
 
 def _apply_path_yaw_guidance(
-    pred_clean: torch.Tensor,         # (1, N, D) predicted clean clip (normalized)
-    hard_mask: torch.Tensor,          # (1, N, D) 1.0 on hard-locked channels
-    progress: float,                  # current ODE progress t in [0, 1)
-    target_yaw_rad: torch.Tensor,     # (1, N) desired canonical pelvis facing yaw (rad)
-    yaw_weights: torch.Tensor,        # (1, N, 1) per-frame weight in [0, 1] (0 near locked poses)
-    mean_root_rot: torch.Tensor,      # (1, 1, 6) normalization mean for Hips rot6d (channels 3:9)
-    std_root_rot: torch.Tensor,       # (1, 1, 6) normalization std for Hips rot6d (channels 3:9)
+    pred_clean: np.ndarray,
+    hard_mask: np.ndarray,
+    progress: float,
+    target_yaw_rad: np.ndarray,
+    yaw_weights: np.ndarray,
+    mean_root_rot: np.ndarray,
+    std_root_rot: np.ndarray,
     yaw_guide_strength: float,
     yaw_deadzone_rad: float = 0.05,
-) -> torch.Tensor:
-    """Steers pelvis horizontal facing yaw toward the curve's target heading (tangent + Ctrl+T tilt).
-
-    Intuition:
-    - Left-multiplies Hips rotation by a pure vertical-Y rotation R_y(Δyaw), preserving exact
-      pelvis pitch and hip roll while smoothly turning the character to face forward, strafe,
-      or walk backward along the path.
-    - Active during early/mid ODE steps (t < 0.72, fading over [0.50, 0.72]) so the Transformer
-      has the final ~28% of steps to naturally synthesize sidesteps, turns, and crisp foot contacts.
-    """
+) -> np.ndarray:
+    """Steers pelvis horizontal facing yaw toward the curve's target heading (tangent + Ctrl+T tilt)."""
     if progress >= 0.80 or yaw_guide_strength <= 0.0:
         return pred_clean
 
     alpha = yaw_guide_strength if progress < 0.60 else yaw_guide_strength * ((0.80 - progress) / 0.20)
-    hips_rot6d = pred_clean[:, :, 3:9].float() * std_root_rot + mean_root_rot
-    r_hips = rot6d_to_mat(hips_rot6d)  # (1, N, 3, 3)
+    hips_rot6d = pred_clean[:, :, 3:9] * std_root_rot + mean_root_rot
+    r_hips = rot6d_to_mat_np(hips_rot6d)
 
-    # Hips local +Z column points forward in BVH Y-up canonical space.
-    fwd = r_hips[..., :, 2]  # (1, N, 3)
-    cur_yaw = torch.atan2(fwd[..., 0], fwd[..., 2])
-    err = torch.atan2(torch.sin(target_yaw_rad - cur_yaw), torch.cos(target_yaw_rad - cur_yaw))
-    excess = (err.abs() - yaw_deadzone_rad).clamp(min=0.0) * torch.sign(err)
+    fwd = r_hips[..., :, 2]
+    cur_yaw = np.arctan2(fwd[..., 0], fwd[..., 2])
+    err = np.arctan2(np.sin(target_yaw_rad - cur_yaw), np.cos(target_yaw_rad - cur_yaw))
+    excess = np.maximum(np.abs(err) - yaw_deadzone_rad, 0.0) * np.sign(err)
     delta_yaw = alpha * yaw_weights.squeeze(-1) * excess
 
-    cos_y = torch.cos(delta_yaw)
-    sin_y = torch.sin(delta_yaw)
-    zeros = torch.zeros_like(cos_y)
-    ones = torch.ones_like(cos_y)
-    rot_y = torch.stack(
+    cos_y = np.cos(delta_yaw)
+    sin_y = np.sin(delta_yaw)
+    zeros = np.zeros_like(cos_y)
+    ones = np.ones_like(cos_y)
+    rot_y = np.stack(
         [
-            torch.stack([cos_y, zeros, sin_y], dim=-1),
-            torch.stack([zeros, ones, zeros], dim=-1),
-            torch.stack([-sin_y, zeros, cos_y], dim=-1),
+            np.stack([cos_y, zeros, sin_y], axis=-1),
+            np.stack([zeros, ones, zeros], axis=-1),
+            np.stack([-sin_y, zeros, cos_y], axis=-1),
         ],
-        dim=-2,
-    )
-    guided_rot6d = mat_to_rot6d(torch.matmul(rot_y, r_hips))
+        axis=-2,
+    ).astype(np.float32)
+
+    guided_rot6d = mat_to_rot6d_np(np.matmul(rot_y, r_hips))
     guided_norm = (guided_rot6d - mean_root_rot) / std_root_rot
 
-    out = pred_clean.clone()
+    out = pred_clean.copy()
     hm = hard_mask[:, :, 3:9]
-    out[:, :, 3:9] = hm * pred_clean[:, :, 3:9] + (1.0 - hm) * guided_norm.to(dtype=pred_clean.dtype)
+    out[:, :, 3:9] = hm * pred_clean[:, :, 3:9] + (1.0 - hm) * guided_norm
     return out
 
 
@@ -320,18 +276,10 @@ def _build_effector_joint_masks(
     joint_names: List[str],
     parents: List[int],
     effector_indices: List[int],
-    device: torch.device,
-) -> torch.Tensor:
-    """Builds per-effector (E, J) rotation masks restricting each handle to its own kinematic chain.
-
-    Intuition:
-    - Hips translation is never modified by FK guidance, so the skeleton cannot slide away.
-    - Each handle only rotates its own ancestor chain (e.g. Elbow/Shoulder=1.0, Collar=0.65,
-      Spine=0.25 for a hand handle; Hip/Knee=1.0 for a foot handle; Neck=1.0, Spine=0.5 for Head).
-    """
+) -> np.ndarray:
     num_eff = len(effector_indices)
     num_joints = len(parents)
-    masks = torch.zeros((num_eff, num_joints), dtype=torch.float32, device=device)
+    masks = np.zeros((num_eff, num_joints), dtype=np.float32)
 
     for e_idx, eff_name in enumerate(EFFECTOR_NAMES[:num_eff]):
         joint_idx = int(effector_indices[e_idx])
@@ -339,7 +287,6 @@ def _build_effector_joint_masks(
         is_foot = "foot" in eff_name
         is_head = "head" in eff_name
 
-        # Walk ancestors from the effector's parent up to root (the tip's own rotation doesn't move its origin).
         cur = parents[joint_idx] if 0 <= joint_idx < num_joints else -1
         while cur >= 0:
             low = joint_names[cur].lower()
@@ -351,7 +298,6 @@ def _build_effector_joint_masks(
                 elif "collar" in low:
                     w = 0.30
                 else:
-                    # Spread gentle torso lean/twist across the 4 stacked spine bones (~0.24 combined).
                     w = 0.06
             elif is_foot:
                 w = 1.0 if any(k in low for k in ("knee", "hip", "thigh", "upleg")) else 0.0
@@ -366,22 +312,33 @@ def _build_effector_joint_masks(
     return masks
 
 
-def _make_gaussian_kernel(radius: int, sigma: float, device: torch.device) -> torch.Tensor:
-    offsets = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)
-    return torch.exp(-0.5 * (offsets / max(sigma, 1.0)).pow(2)).view(1, 1, -1)
+def _make_gaussian_kernel(radius: int, sigma: float) -> np.ndarray:
+    offsets = np.arange(-radius, radius + 1, dtype=np.float32)
+    return np.exp(-0.5 * (offsets / max(sigma, 1.0)) ** 2).astype(np.float32)
+
+
+def _conv1d_time_depthwise(x: np.ndarray, kernel: np.ndarray, pad: int, pad_mode: str) -> np.ndarray:
+    """Applies a 1D temporal convolution along axis=1 for array (1, N, C) without PyTorch/SciPy."""
+    if pad_mode == "edge":
+        x_pad = np.pad(x, ((0, 0), (pad, pad), (0, 0)), mode="edge")
+    else:
+        x_pad = np.pad(x, ((0, 0), (pad, pad), (0, 0)), mode="constant", constant_values=0.0)
+    num_frames = x.shape[1]
+    out = np.zeros_like(x, dtype=np.float32)
+    for k_idx, weight in enumerate(kernel):
+        out += float(weight) * x_pad[:, k_idx : k_idx + num_frames, :]
+    return out
 
 
 def _prepare_effector_guide(
-    effector_targets: Optional[torch.Tensor],   # (1, N, E, 3) canonical meters
-    effector_weights: Optional[torch.Tensor],   # (1, N, E) continuous weights in [0, 1]
+    effector_targets: Optional[np.ndarray],
+    effector_weights: Optional[np.ndarray],
     joint_names: Optional[List[str]],
     parents: Optional[List[int]],
-    offsets_m: Optional[torch.Tensor],
-    mean: Optional[torch.Tensor],
-    std: Optional[torch.Tensor],
-    device: torch.device,
+    offsets_m: Optional[np.ndarray],
+    mean: Optional[np.ndarray],
+    std: Optional[np.ndarray],
 ) -> Optional[dict]:
-    """Precomputes per-effector chain masks and smoothing kernels once before the ODE loop."""
     if (
         effector_targets is None
         or effector_weights is None
@@ -393,85 +350,56 @@ def _prepare_effector_guide(
     ):
         return None
 
-    eff_w = effector_weights.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
-    active_effs = [e for e in range(eff_w.shape[-1]) if float(eff_w[..., e].max().item()) > 1e-4]
+    eff_w = np.clip(np.asarray(effector_weights, dtype=np.float32), 0.0, 1.0)
+    active_effs = [e for e in range(eff_w.shape[-1]) if float(eff_w[..., e].max()) > 1e-4]
     if not active_effs:
         return None
 
     eff_indices = resolve_effector_indices(joint_names)
-    joint_masks = _build_effector_joint_masks(joint_names, parents, eff_indices, device)
+    joint_masks = _build_effector_joint_masks(joint_names, parents, eff_indices)
 
-    # Multi-frame handles carry their own user ease-in/out curve (polished by a unit-sum low-pass filter
-    # applied strictly to Δrot = rot_guided - rot_prior so base motion is never blurred); single-frame
-    # impulse pins (Start == End) keep a wider fallback bell (radius=10) to avoid 1-frame snaps.
-    delta_lpf = _make_gaussian_kernel(radius=4, sigma=1.8, device=device)
-    delta_lpf = delta_lpf / delta_lpf.sum()
+    delta_lpf = _make_gaussian_kernel(radius=4, sigma=1.8)
+    delta_lpf = delta_lpf / float(delta_lpf.sum())
     return {
-        "targets": effector_targets.to(device=device, dtype=torch.float32),
+        "targets": np.asarray(effector_targets, dtype=np.float32),
         "weights": eff_w,
         "active_effs": active_effs,
         "eff_indices": eff_indices,
         "joint_masks": joint_masks,
         "parents": list(parents),
-        "offsets_m": offsets_m.to(device=device, dtype=torch.float32),
-        "mean": mean.to(device=device, dtype=torch.float32).view(1, 1, -1),
-        "std": std.to(device=device, dtype=torch.float32).view(1, 1, -1),
+        "offsets_m": np.asarray(offsets_m, dtype=np.float32),
+        "mean": np.asarray(mean, dtype=np.float32).reshape(1, 1, -1),
+        "std": np.asarray(std, dtype=np.float32).reshape(1, 1, -1),
         "delta_lpf": delta_lpf,
         "delta_lpf_pad": 4,
-        "point_kernel": _make_gaussian_kernel(radius=10, sigma=4.5, device=device),
+        "point_kernel": _make_gaussian_kernel(radius=10, sigma=4.5),
         "point_pad": 10,
     }
 
 
-def _smooth_temporal_update(delta: torch.Tensor, active_frames: torch.Tensor, kernel: torch.Tensor, pad: int) -> torch.Tensor:
-    """Temporally smooths sparse updates while normalizing by overlapping active-frame density."""
-    # delta: (1, N, C), active_frames: (1, N) in [0, 1]
-    d_t = delta.transpose(1, 2)  # (1, C, N)
-    d_pad = F.pad(d_t, (pad, pad), mode="replicate")
-    k_d = kernel.expand(d_t.shape[1], 1, -1)
-    smoothed = F.conv1d(d_pad, k_d, groups=d_t.shape[1]).transpose(1, 2)
-
-    a_pad = F.pad(active_frames.unsqueeze(1), (pad, pad), mode="constant", value=0.0)
-    density = F.conv1d(a_pad, kernel).squeeze(1).clamp(min=1.0)
-    return smoothed / density.unsqueeze(-1)
+def _smooth_temporal_update(delta: np.ndarray, active_frames: np.ndarray, kernel: np.ndarray, pad: int) -> np.ndarray:
+    smoothed = _conv1d_time_depthwise(delta, kernel, pad, pad_mode="edge")
+    density = _conv1d_time_depthwise(active_frames[..., None], kernel, pad, pad_mode="constant")
+    return smoothed / np.maximum(density, 1.0)
 
 
-def _lowpass_delta(delta: torch.Tensor, kernel: torch.Tensor, pad: int) -> torch.Tensor:
-    """Applies a unit-sum zero-phase Gaussian filter along time to remove high-frequency IK buzz."""
-    d_t = delta.transpose(1, 2)  # (1, C, N)
-    d_pad = F.pad(d_t, (pad, pad), mode="replicate")
-    k_d = kernel.expand(d_t.shape[1], 1, -1)
-    return F.conv1d(d_pad, k_d, groups=d_t.shape[1]).transpose(1, 2)
+def _lowpass_delta(delta: np.ndarray, kernel: np.ndarray, pad: int) -> np.ndarray:
+    return _conv1d_time_depthwise(delta, kernel, pad, pad_mode="edge")
 
 
 def _apply_effector_fk_guidance(
-    pred_clean: torch.Tensor,   # (1, N, D) predicted clean clip (normalized)
-    hard_mask: torch.Tensor,    # (1, N, D) 1.0 on hard-locked keyframe channels
-    progress: float,            # current ODE progress t in [0, 1)
+    pred_clean: np.ndarray,
+    hard_mask: np.ndarray,
+    progress: float,
     guide: dict,
     ode_compound_horizon: float = 6.0,
     jac_damping: float = 5e-3,
     max_rot_delta: float = 0.35,
-) -> torch.Tensor:
-    """Steers pred_clean toward 3D effector handles using per-frame ease-in/out weights.
-
-    Intuition:
-    - Operates directly in UNNORMALIZED rot6d space (never Hips translation) so sideways shoulder
-      abduction and forward arm swing have identical rotational leverage instead of being skewed
-      by walking-dataset std^2. Re-projects updated rotations onto exact SO(3).
-    - De-compounded per-step rate:
-          w_step = 1 - (1 - 0.99 * w)^(1 / K)
-      Because guidance runs across multiple ODE steps, using linear w directly would compound
-      even w=0.25 into ~95% pull (turning an ease curve into a flat cliff). Inverting the
-      compounding makes the integrated reach faithfully track the user's ease-in/out curve.
-    - Heavy lock-in micro-steps run in mid-to-late ODE (0.65 <= t < 0.92), tapering to 1 gentle
-      polish step at t >= 0.92, and the total guidance delta Δrot = rot_guided - rot_prior is
-      low-pass filtered along time so high-frequency buzz is removed without blurring base motion.
-    """
+) -> np.ndarray:
+    """Steers pred_clean toward 3D effector handles using exact analytic FK Jacobian (zero autograd)."""
     if progress < 0.05:
         return pred_clean
 
-    # Ramp in by t=0.35, lock in strongly during [0.65, 0.92), and polish cleanly on the final step.
     if progress >= 0.92:
         schedule_scale = 0.90
         inner_steps = 2
@@ -490,133 +418,116 @@ def _apply_effector_fk_guidance(
     mean, std = guide["mean"], guide["std"]
     parents, offsets_m = guide["parents"], guide["offsets_m"]
 
-    unnorm = pred_clean.detach().float() * std + mean
-    root_pos = unnorm[..., :3]  # Held strictly fixed — FK guidance never slides the root.
+    unnorm = pred_clean.astype(np.float32) * std + mean
+    root_pos = unnorm[..., :3]
     rot6d_prior = unnorm[..., 3:rot_end].reshape(1, -1, num_joints, 6)
-    rot6d = rot6d_prior.clone()
-    free_rot = (1.0 - hard_mask.float()[..., 3:rot_end]).reshape(1, -1, num_joints, 6)
+    rot6d = rot6d_prior.copy()
+    free_rot = (1.0 - hard_mask.astype(np.float32)[..., 3:rot_end]).reshape(1, -1, num_joints, 6)
 
-    with torch.enable_grad():
-        for _ in range(inner_steps):
-            rot_var = rot6d.detach().requires_grad_(True)
-            world_pos, _ = forward_kinematics(root_pos, rot6d_to_mat(rot_var), parents, offsets_m)
+    for _ in range(inner_steps):
+        world_pos, world_rot = forward_kinematics_np(root_pos, rot6d_to_mat_np(rot6d), parents, offsets_m)
 
-            total_step = torch.zeros_like(rot6d)
-            for e_idx in guide["active_effs"]:
-                j_idx = guide["eff_indices"][e_idx]
-                w_e = guide["weights"][:, :, e_idx]                    # (1, N) in [0, 1]
-                active_e = (w_e > 1e-4).float()                        # (1, N)
-                err_vec = world_pos[:, :, j_idx, :] - guide["targets"][:, :, e_idx, :]
-                err_sq = (err_vec * err_vec).sum(dim=-1)               # (1, N) m^2
-                loss_e = 0.5 * (err_sq * active_e).sum()
-                if float(loss_e.item()) < 1e-7:
-                    continue
+        total_step = np.zeros_like(rot6d)
+        for e_idx in guide["active_effs"]:
+            j_idx = guide["eff_indices"][e_idx]
+            w_e = guide["weights"][:, :, e_idx]
+            active_e = (w_e > 1e-4).astype(np.float32)
+            err_vec = world_pos[:, :, j_idx, :] - guide["targets"][:, :, e_idx, :]
+            err_sq = np.sum(err_vec * err_vec, axis=-1)
+            loss_e = 0.5 * float(np.sum(err_sq * active_e))
+            if loss_e < 1e-7:
+                continue
 
-                (grad_rot,) = torch.autograd.grad(loss_e, rot_var, retain_graph=True)
-                # Restrict gradient strictly to this effector's ancestor joints and unlocked channels.
-                chain_m = guide["joint_masks"][e_idx].view(1, 1, num_joints, 1) * free_rot
-                g_masked = grad_rot * chain_m
+            # Exact analytic gradient d(loss_e)/d(rot6d) replacing torch.autograd.grad.
+            grad_eff_pos = err_vec * active_e[..., None]
+            grad_rot = fk_effector_rot6d_grad(rot6d, world_pos, world_rot, parents, j_idx, grad_eff_pos)
 
-                # De-compound per-frame weight so multi-step ODE integration preserves ease-in/out curves.
-                w_step = 1.0 - (1.0 - 0.99 * w_e).pow(1.0 / ode_compound_horizon)
-                g_norm_sq = (g_masked * g_masked).sum(dim=(-2, -1), keepdim=True)
-                err_sq_4d = err_sq.unsqueeze(-1).unsqueeze(-1)
-                lm_step = (0.5 * schedule_scale * w_step.unsqueeze(-1).unsqueeze(-1)) * err_sq_4d / (
-                    g_norm_sq + jac_damping * err_sq_4d + 1e-8
+            chain_m = guide["joint_masks"][e_idx].reshape(1, 1, num_joints, 1) * free_rot
+            g_masked = grad_rot * chain_m
+
+            w_step = 1.0 - np.power(1.0 - 0.99 * w_e, 1.0 / ode_compound_horizon)
+            g_norm_sq = np.sum(g_masked * g_masked, axis=(-2, -1), keepdims=True)
+            err_sq_4d = err_sq[..., None, None]
+            lm_step = (0.5 * schedule_scale * w_step[..., None, None]) * err_sq_4d / (
+                g_norm_sq + jac_damping * err_sq_4d + 1e-8
+            )
+            frame_delta = (-lm_step * g_masked) * active_e[..., None, None]
+            frame_delta = np.clip(frame_delta, -max_rot_delta, max_rot_delta)
+
+            delta_flat = frame_delta.reshape(1, -1, 6 * num_joints)
+            if int(active_e.sum()) <= 1:
+                smooth_flat = _smooth_temporal_update(
+                    delta_flat, active_e, guide["point_kernel"], guide["point_pad"]
                 )
-                frame_delta = (-lm_step * g_masked) * active_e.unsqueeze(-1).unsqueeze(-1)
-                frame_delta = frame_delta.clamp(-max_rot_delta, max_rot_delta)
+            else:
+                smooth_flat = _lowpass_delta(delta_flat, guide["delta_lpf"], guide["delta_lpf_pad"])
+            total_step = total_step + smooth_flat.reshape(1, -1, num_joints, 6)
 
-                delta_flat = frame_delta.reshape(1, -1, 6 * num_joints)
-                if int(active_e.sum().item()) <= 1:
-                    smooth_flat = _smooth_temporal_update(
-                        delta_flat, active_e, guide["point_kernel"], guide["point_pad"]
-                    )
-                else:
-                    smooth_flat = _lowpass_delta(delta_flat, guide["delta_lpf"], guide["delta_lpf_pad"])
-                total_step = total_step + smooth_flat.reshape(1, -1, num_joints, 6)
+        updated_rot = rot6d + np.clip(total_step, -max_rot_delta, max_rot_delta) * free_rot
+        rot6d = free_rot * mat_to_rot6d_np(rot6d_to_mat_np(updated_rot)) + (1.0 - free_rot) * rot6d
 
-            # Update unlocked rotations and re-project onto SO(3) so rot6d stays strictly orthonormal.
-            updated_rot = rot6d + total_step.clamp(-max_rot_delta, max_rot_delta) * free_rot
-            rot6d = free_rot * mat_to_rot6d(rot6d_to_mat(updated_rot)) + (1.0 - free_rot) * rot6d
-
-    # Low-pass filter the net guidance delta Δrot = rot6d - rot6d_prior along time to eliminate buzz
-    # without blurring the Transformer's underlying motion or locked keyframes.
     net_delta = (rot6d - rot6d_prior).reshape(1, -1, 6 * num_joints)
     smooth_delta = _lowpass_delta(net_delta, guide["delta_lpf"], guide["delta_lpf_pad"]).reshape(
         1, -1, num_joints, 6
     )
-    rot6d_clean = free_rot * mat_to_rot6d(rot6d_to_mat(rot6d_prior + smooth_delta)) + (1.0 - free_rot) * rot6d_prior
+    rot6d_clean = free_rot * mat_to_rot6d_np(rot6d_to_mat_np(rot6d_prior + smooth_delta)) + (1.0 - free_rot) * rot6d_prior
 
     rot_norm = (rot6d_clean.reshape(1, -1, 6 * num_joints) - mean[..., 3:rot_end]) / std[..., 3:rot_end]
-    out = pred_clean.clone()
-    out[..., 3:rot_end] = rot_norm.to(dtype=pred_clean.dtype)
+    out = pred_clean.copy()
+    out[..., 3:rot_end] = rot_norm.astype(np.float32)
     return out
 
 
-@torch.no_grad()
 def sample_inbetween_clip(
-    inbetweener: KeyframeInbetweener,
-    target_poses_norm: torch.Tensor,    # (1, N, D)
-    weight_mask: torch.Tensor,          # (1, N, D) continuous weights in [0, 1]
+    inbetweener,
+    target_poses_norm: np.ndarray,
+    weight_mask: np.ndarray,
     cfg_scale: float = 1.75,
     steps: int = 20,
     seed: int = 42,
-    style_vec: Optional[torch.Tensor] = None,   # (1, K) or (1, N, K) continuous motion style coords
-    style_mask: Optional[torch.Tensor] = None,  # (1, K) or (1, N, K) active axis mask in [0, 1]
-    path_xz_m: Optional[torch.Tensor] = None,   # (1, M, 2) canonical planned root XZ path in meters
-    mean_xz: Optional[torch.Tensor] = None,     # (2,) root [X, Z] normalization mean
-    std_xz: Optional[torch.Tensor] = None,      # (2,) root [X, Z] normalization std
-    corridor_radius_m: Union[float, torch.Tensor] = 0.06,
+    style_vec: Optional[np.ndarray] = None,
+    style_mask: Optional[np.ndarray] = None,
+    path_xz_m: Optional[np.ndarray] = None,
+    mean_xz: Optional[np.ndarray] = None,
+    std_xz: Optional[np.ndarray] = None,
+    corridor_radius_m: Union[float, np.ndarray] = 0.06,
     path_guide_strength: float = 0.75,
     pace_deadzone_m: float = 0.15,
     pace_guide_strength: float = 0.45,
-    pace_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame pacing weight in [0, 1]
-    path_yaw_rad: Optional[torch.Tensor] = None,  # (1, N) canonical target pelvis yaw (rad)
-    path_yaw_weights: Optional[torch.Tensor] = None,  # (1, N, 1) per-frame yaw weight in [0, 1]
+    pace_weights: Optional[np.ndarray] = None,
+    path_yaw_rad: Optional[np.ndarray] = None,
+    path_yaw_weights: Optional[np.ndarray] = None,
     yaw_guide_strength: float = 0.0,
-    effector_targets: Optional[torch.Tensor] = None,  # (1, N, E, 3) canonical 3D handle coords (m)
-    effector_weights: Optional[torch.Tensor] = None,  # (1, N, E) continuous handle weights in [0, 1]
+    effector_targets: Optional[np.ndarray] = None,
+    effector_weights: Optional[np.ndarray] = None,
     joint_names: Optional[List[str]] = None,
     parents: Optional[List[int]] = None,
-    offsets_m: Optional[torch.Tensor] = None,
-    mean: Optional[torch.Tensor] = None,
-    std: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """Generates a clean motion clip by integrating the Flow Matching ODE from t=0 (noise) to t=1 (motion).
+    offsets_m: Optional[np.ndarray] = None,
+    mean: Optional[np.ndarray] = None,
+    std: Optional[np.ndarray] = None,
+    init_noise: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Integrates the Flow Matching ODE from t=0 (noise) to t=1 (motion)."""
+    target_poses_norm = np.asarray(target_poses_norm, dtype=np.float32)
+    weight_mask = np.asarray(weight_mask, dtype=np.float32)
+    hard_mask = (weight_mask >= 0.999).astype(np.float32)
 
-    Intuition of Flow Matching sampling:
-    - During training, the model saw straight-line blends x_t = (1 - t) * noise + t * clean_clip
-      and learned to predict the clean destination x_1 ('pred_clean') from any x_t.
-    - At inference, we start at t=0 with Gaussian noise on all unconstrained/soft channels, while
-      hard-locked keyframe channels (weight == 1.0) stay pinned to target_poses_norm throughout.
-    - At each step t -> t + dt:
-        1. Predict the clean finished clip 'pred_clean' (optionally amplified with style CFG).
-        2. Pin hard-locked keyframe channels (exact projection in root/rotation space).
-        3. Apply optional ODE steering to 'pred_clean':
-           3a. Floor path corridor & pacing on root (X, Z), fading out by t=0.70.
-           3b. Masked FK guidance for 3D effector handles on limb/spine rotations (active t >= 0.05).
-        4. Step along the straight-line velocity v = (pred_clean - x_t) / (1 - t) toward clean motion.
-    """
-    device = target_poses_norm.device
-    rng = torch.Generator(device=device).manual_seed(seed)
-
-    # Hard locks (w == 1) are pinned directly at every step; soft (0 < w < 1) and free channels flow from noise.
-    hard_mask = (weight_mask >= 0.999).float()
-    noise = torch.randn(target_poses_norm.shape, generator=rng, device=device)
+    if init_noise is not None:
+        noise = np.asarray(init_noise, dtype=np.float32)
+    else:
+        rng = np.random.default_rng(int(seed))
+        noise = rng.standard_normal(target_poses_norm.shape).astype(np.float32)
     current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * noise
 
-    # Prepare continuous style conditioning and decide whether Classifier-Free Guidance is active.
     cond_vec = (
-        torch.zeros((1, inbetweener.style_dim), dtype=torch.float32, device=device)
+        np.zeros((1, inbetweener.style_dim), dtype=np.float32)
         if style_vec is None
-        else style_vec.to(device=device, dtype=torch.float32)
+        else np.asarray(style_vec, dtype=np.float32)
     )
-    zeros = torch.zeros_like(cond_vec)
-    cond_mask = zeros if style_mask is None else style_mask.to(device=device, dtype=torch.float32)
-    use_cfg = abs(cfg_scale - 1.0) > 1e-4 and bool((cond_mask > 1e-4).any().item())
+    zeros = np.zeros_like(cond_vec)
+    cond_mask = zeros if style_mask is None else np.asarray(style_mask, dtype=np.float32)
+    use_cfg = abs(cfg_scale - 1.0) > 1e-4 and bool(np.any(cond_mask > 1e-4))
 
-    # Precompute optional floor path-corridor and 3D effector-FK guidance metadata once before the loop.
     path_guide = _prepare_path_guide(
         path_xz_m=path_xz_m,
         mean_xz=mean_xz,
@@ -627,8 +538,6 @@ def sample_inbetween_clip(
         pace_deadzone_m=pace_deadzone_m,
         pace_guide_strength=pace_guide_strength,
         pace_weights=pace_weights,
-        device=device,
-        dtype=target_poses_norm.dtype,
     )
     use_yaw_guide = (
         path_yaw_rad is not None
@@ -637,14 +546,14 @@ def sample_inbetween_clip(
         and yaw_guide_strength > 0.0
     )
     if use_yaw_guide:
-        target_yaw_t = path_yaw_rad.to(device=device, dtype=torch.float32)
-        yaw_w_t = (
-            path_yaw_weights.to(device=device, dtype=torch.float32)
+        target_yaw = np.asarray(path_yaw_rad, dtype=np.float32)
+        yaw_w = (
+            np.asarray(path_yaw_weights, dtype=np.float32)
             if path_yaw_weights is not None
-            else torch.ones((1, target_poses_norm.shape[1], 1), device=device, dtype=torch.float32)
+            else np.ones((1, target_poses_norm.shape[1], 1), dtype=np.float32)
         )
-        mean_root_rot_t = mean[3:9].to(device=device, dtype=torch.float32).view(1, 1, 6)
-        std_root_rot_t = std[3:9].to(device=device, dtype=torch.float32).view(1, 1, 6)
+        mean_root_rot = np.asarray(mean[3:9], dtype=np.float32).reshape(1, 1, 6)
+        std_root_rot = np.asarray(std[3:9], dtype=np.float32).reshape(1, 1, 6)
 
     effector_guide = _prepare_effector_guide(
         effector_targets=effector_targets,
@@ -654,21 +563,19 @@ def sample_inbetween_clip(
         offsets_m=offsets_m,
         mean=mean,
         std=std,
-        device=device,
     )
 
     step_size = 1.0 / steps
     for step_idx in range(steps):
         progress_scalar = step_idx * step_size
-        progress_tensor = torch.tensor([progress_scalar], dtype=torch.float32, device=device)
+        progress_arr = np.array([progress_scalar], dtype=np.float32)
 
-        # 1. Estimate the finished clean clip x_1 from the current noisy state x_t.
         pred_clean = _predict_clean_clip(
             inbetweener=inbetweener,
             current_clip=current_clip,
             target_poses_norm=target_poses_norm,
             weight_mask=weight_mask,
-            progress=progress_tensor,
+            progress=progress_arr,
             cond_vec=cond_vec,
             cond_mask=cond_mask,
             zeros=zeros,
@@ -676,10 +583,8 @@ def sample_inbetween_clip(
             use_cfg=use_cfg,
         )
 
-        # 2. Enforce exact hard-locked keyframes (direct projection before guidance & Euler step).
         pred_clean = hard_mask * target_poses_norm + (1.0 - hard_mask) * pred_clean
 
-        # 3a. Optional early-ODE path guidance: steer root XZ & pelvis yaw, fading out by t=0.70..0.72.
         if path_guide is not None:
             pred_clean = _apply_path_corridor_guidance(pred_clean, hard_mask, progress_scalar, path_guide)
         if use_yaw_guide:
@@ -687,18 +592,15 @@ def sample_inbetween_clip(
                 pred_clean,
                 hard_mask,
                 progress_scalar,
-                target_yaw_t,
-                yaw_w_t,
-                mean_root_rot_t,
-                std_root_rot_t,
+                target_yaw,
+                yaw_w,
+                mean_root_rot,
+                std_root_rot,
                 yaw_guide_strength,
             )
-
-        # 3b. Optional Masked ODE FK guidance: steer limb/spine rotations toward 3D handles without sliding Hips.
         if effector_guide is not None:
             pred_clean = _apply_effector_fk_guidance(pred_clean, hard_mask, progress_scalar, effector_guide)
 
-        # 4. Flow Matching Euler step: move x_t a fraction dt / (1 - t) toward the predicted clean clip.
         flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
         current_clip = current_clip + step_size * flow_velocity
         current_clip = hard_mask * target_poses_norm + (1.0 - hard_mask) * current_clip
@@ -706,41 +608,45 @@ def sample_inbetween_clip(
     return current_clip
 
 
-def export_tensor_to_bvh(
-    motion_features: torch.Tensor,
-    dataset_pkg: dict,
+def export_motion_to_bvh(
+    motion_features: np.ndarray,
+    meta_pkg: dict,
     out_path: Path,
     apply_ik: bool = False,
     locked_frames: tuple = (0, -1),
 ) -> None:
-    """Converts un-normalized (N, D) tensor back to BVH, optionally applying 2-bone foot-lock IK."""
-    num_joints = len(dataset_pkg["parents"])
-    fps = float(dataset_pkg.get("fps", 30.0))
-    root_pos_m = motion_features[:, :3].cpu().numpy()
-    rot6d = motion_features[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6)
-    local_rots = rot6d_to_mat(rot6d).cpu().numpy()
+    """Converts un-normalized (N, D) motion array to BVH, optionally applying 2-bone foot-lock IK."""
+    feats = np.asarray(motion_features, dtype=np.float32)
+    parents = [int(p) for p in meta_pkg["parents"]]
+    num_joints = len(parents)
+    fps = float(meta_pkg.get("fps", 30.0))
+    root_pos_m = feats[:, :3]
+    rot6d = feats[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6)
+    local_rots = rot6d_to_mat_np(rot6d)
 
-    if apply_ik and motion_features.shape[0] >= 4:
-        pred_contacts = motion_features[:, 3 + 6 * num_joints :].clamp(0.0, 1.0).cpu().numpy()
+    if apply_ik and feats.shape[0] >= 4:
+        pred_contacts = np.clip(feats[:, 3 + 6 * num_joints :], 0.0, 1.0)
+        offsets_raw = meta_pkg["offsets_m"]
+        offsets_np = offsets_raw.detach().cpu().numpy() if hasattr(offsets_raw, "detach") else np.asarray(offsets_raw, dtype=np.float32)
         root_pos_m, local_rots = apply_foot_lock_ik(
             root_pos_m=root_pos_m,
             local_rots=local_rots,
             pred_contacts=pred_contacts,
-            joint_names=dataset_pkg["joint_names"],
-            parents=dataset_pkg["parents"],
-            offsets_m=dataset_pkg["offsets_m"].cpu().numpy(),
-            foot_indices=dataset_pkg["foot_indices"],
+            joint_names=list(meta_pkg["joint_names"]),
+            parents=parents,
+            offsets_m=offsets_np,
+            foot_indices=[int(i) for i in meta_pkg["foot_indices"]],
             locked_frames=locked_frames,
             blend_frames=4,
             fps=fps,
         )
 
-    write_bvh(
+    write_bvh_np(
         out_path,
-        dataset_pkg["header_text"],
-        dataset_pkg["channels"],
-        dataset_pkg["rot_orders"],
-        root_pos_m / dataset_pkg["scale_to_m"],
+        meta_pkg["header_text"],
+        meta_pkg["channels"],
+        meta_pkg["rot_orders"],
+        root_pos_m / float(meta_pkg["scale_to_m"]),
         local_rots,
         frame_time=1.0 / fps,
     )

@@ -1,6 +1,7 @@
 import argparse
 import sys
 from pathlib import Path
+import numpy as np
 import torch
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -8,11 +9,8 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from core.motion_style import aggregate_per_frame_style_features, normalize_style_features
-from inference.sampler import (
-    export_tensor_to_bvh,
-    load_inbetweener_from_checkpoint,
-    sample_inbetween_clip,
-)
+from inference.backends import TorchBackend, load_inbetweener_from_checkpoint
+from inference.sampler import export_motion_to_bvh, sample_inbetween_clip
 
 
 def main() -> None:
@@ -31,10 +29,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dataset_pkg = torch.load(args.data_pt, weights_only=False)
     checkpoint = torch.load(args.ckpt, map_location=device, weights_only=False)
-    inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
+    model = load_inbetweener_from_checkpoint(checkpoint, device)
+    inbetweener = TorchBackend(model=model, device=device, ckpt_meta=checkpoint)
 
-    mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
-    std = checkpoint.get("std", dataset_pkg["std"]).to(device)
+    mean_t = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
+    std_t = checkpoint.get("std", dataset_pkg["std"]).to(device)
     val_motions = dataset_pkg["motions"][dataset_pkg["is_val"]]
     val_signals = dataset_pkg["frame_style_signals"][dataset_pkg["is_val"]]
     fps = float(dataset_pkg.get("fps", 30.0))
@@ -45,16 +44,20 @@ def main() -> None:
     sig = val_signals[args.val_index : args.val_index + 1, :num_frames].to(device)
     norm_stats = checkpoint.get("style_norm_stats") or dataset_pkg["style_norm_stats"]
     raw_f, valid_m, spd = aggregate_per_frame_style_features(sig, frame_pad_mask=None, fps=fps)
-    style_vec = normalize_style_features(raw_f, valid_m, spd, norm_stats)
-    style_mask = valid_m.float()
+    style_vec = normalize_style_features(raw_f, valid_m, spd, norm_stats).cpu().numpy()
+    style_mask = valid_m.float().cpu().numpy()
 
-    weight_mask = torch.zeros((1, num_frames, feat_dim), device=device)
+    mean_np = mean_t.cpu().numpy()
+    std_np = std_t.cpu().numpy()
+    gt_np = gt_clip.cpu().numpy()
+
+    weight_mask = np.zeros((1, num_frames, feat_dim), dtype=np.float32)
     weight_mask[:, 0, :] = 1.0
     weight_mask[:, -1, :] = 1.0
 
     pred_norm = sample_inbetween_clip(
         inbetweener=inbetweener,
-        target_poses_norm=(gt_clip.unsqueeze(0) - mean) / std,
+        target_poses_norm=(gt_np[None, :, :] - mean_np) / std_np,
         weight_mask=weight_mask,
         cfg_scale=args.cfg,
         steps=args.steps,
@@ -62,12 +65,12 @@ def main() -> None:
         style_vec=style_vec,
         style_mask=style_mask,
     )
-    pred_clip = (pred_norm * std + mean)[0]
+    pred_clip = (pred_norm * std_np + mean_np)[0]
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    export_tensor_to_bvh(gt_clip, dataset_pkg, args.out_dir / "gt.bvh", apply_ik=False)
+    export_motion_to_bvh(gt_np, dataset_pkg, args.out_dir / "gt.bvh", apply_ik=False)
     pred_path = args.out_dir / "pred_eval.bvh"
-    export_tensor_to_bvh(
+    export_motion_to_bvh(
         pred_clip, dataset_pkg, pred_path, apply_ik=(not args.no_foot_ik), locked_frames=(0, num_frames - 1)
     )
     print(f"[Saved] {pred_path} ({num_frames}f, CFG={args.cfg}, steps={args.steps}, foot_ik={not args.no_foot_ik})")

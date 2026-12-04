@@ -1,8 +1,9 @@
+"""Pure-NumPy 3-pass analytic 2-bone Foot-Lock IK (zero PyTorch / SciPy imports)."""
+
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
-import torch
 
-from core.bvh_io import forward_kinematics
+from inference.math_utils import forward_kinematics_np
 
 
 def _axis_angle_to_matrix(axis: np.ndarray, angle_rad: float) -> np.ndarray:
@@ -41,7 +42,6 @@ def _rotation_between_vectors(vec_from: np.ndarray, vec_to: np.ndarray) -> np.nd
     cross = np.cross(u1, u2)
     cross_norm = float(np.linalg.norm(cross))
     if cross_norm < 1e-6:
-        # Collinear: return identity if same direction, or 180-deg flip only if truly opposite.
         if dot > 0.0:
             return np.eye(3, dtype=np.float32)
         ortho = np.array([1.0, 0.0, 0.0], dtype=np.float64)
@@ -78,7 +78,6 @@ def _clean_binary_contacts(flags: np.ndarray, min_gap: int = 2, min_run: int = 2
     """Fills brief 1-2 frame dropouts and removes 1-frame contact spikes."""
     cleaned = flags.astype(bool).copy()
     num_frames = len(cleaned)
-    # Fill tiny gaps inside a stance phase.
     i = 0
     while i < num_frames:
         if not cleaned[i]:
@@ -90,7 +89,6 @@ def _clean_binary_contacts(flags: np.ndarray, min_gap: int = 2, min_run: int = 2
             i = j
         else:
             i += 1
-    # Remove isolated flicker frames.
     i = 0
     while i < num_frames:
         if cleaned[i]:
@@ -147,18 +145,15 @@ def _solve_two_bone_ik_frame(
     target_vec = target_ankle_pos - hip_pos
     target_dist_raw = float(np.linalg.norm(target_vec))
     cur_leg_dist = float(np.linalg.norm(ankle_pos - hip_pos))
-    # Clamp reach slightly inside full extension to prevent knee popping without buckling straight stances.
     min_reach = abs(len_thigh - len_shin) + 1e-3
     max_reach = max((len_thigh + len_shin) * 0.992, min(cur_leg_dist, (len_thigh + len_shin) * 0.998))
     target_dist = float(np.clip(target_dist_raw, min_reach, max_reach))
     target_dir = target_vec / max(target_dist_raw, 1e-8)
     clamped_target_vec = target_dir * target_dist
 
-    # Law of Cosines for desired exterior knee bend angle (always >= 0 anatomical flexion).
     cos_des = np.clip((target_dist**2 - len_thigh**2 - len_shin**2) / (2.0 * len_thigh * len_shin), -1.0, 1.0)
     theta_des = float(np.arccos(cos_des))
 
-    # Build an anatomical knee hinge axis (+X in 100STYLE) so IK can never invert the knee backward.
     thigh_dir = thigh_vec / len_thigh
     shin_dir = shin_vec / len_shin
     ref_hinge = knee_world_rot[:, 0] - float(np.dot(knee_world_rot[:, 0], thigh_dir)) * thigh_dir
@@ -173,7 +168,6 @@ def _solve_two_bone_ik_frame(
     else:
         bend_axis = ref_hinge
 
-    # Place the bent shin strictly in the anatomical forward-knee plane, then swing the hip onto target.
     bend_back_dir = np.cross(bend_axis, thigh_dir)
     bend_back_dir = bend_back_dir / max(float(np.linalg.norm(bend_back_dir)), 1e-8)
     new_shin_vec = (float(np.cos(theta_des)) * thigh_dir + float(np.sin(theta_des)) * bend_back_dir) * len_shin
@@ -186,7 +180,6 @@ def _solve_two_bone_ik_frame(
 
     new_local_hip = parent_world_rot.T @ new_hip_world_rot
     new_local_knee = new_hip_world_rot.T @ new_knee_world_rot
-    # Preserve world-space foot orientation so the sole stays flat on the ground.
     new_local_ankle = new_knee_world_rot.T @ ankle_world_rot
     return new_local_hip, new_local_knee, new_local_ankle
 
@@ -202,11 +195,7 @@ def _find_toe_child(ankle_idx: int, joint_names: List[str], parents: List[int]) 
     return None
 
 
-def _smooth_pelvis_drops(
-    raw_drops: np.ndarray,
-    locked_set: set,
-    radius: int = 4,
-) -> np.ndarray:
+def _smooth_pelvis_drops(raw_drops: np.ndarray, locked_set: set, radius: int = 4) -> np.ndarray:
     """Spreads needed pelvis-Y drops smoothly with a raised-cosine envelope while keeping locked frames exact."""
     num_frames = len(raw_drops)
     smooth = raw_drops.copy()
@@ -222,7 +211,6 @@ def _smooth_pelvis_drops(
             if f + offset < num_frames and smooth[f + offset] < val:
                 smooth[f + offset] = val
 
-    # Smoothly notch back to 0 at hard-locked keyframes so locked poses stay 100% exact.
     for lf in locked_set:
         if 0 <= lf < num_frames:
             smooth[lf] = 0.0
@@ -429,12 +417,12 @@ def _solve_leg_ik(
 
 
 def apply_foot_lock_ik(
-    root_pos_m: np.ndarray,                 # (F, 3) meters
-    local_rots: np.ndarray,                 # (F, J, 3, 3) rotation matrices
-    pred_contacts: Optional[np.ndarray],    # (F, C) probabilities in [0, 1] or None
+    root_pos_m: np.ndarray,
+    local_rots: np.ndarray,
+    pred_contacts: Optional[np.ndarray],
     joint_names: List[str],
     parents: List[int],
-    offsets_m: np.ndarray,                  # (J, 3) meters
+    offsets_m: np.ndarray,
     foot_indices: List[int],
     locked_frames: Sequence[int] = (0, -1),
     blend_frames: int = 4,
@@ -449,13 +437,10 @@ def apply_foot_lock_ik(
         return fixed_root_pos_m, local_rots
 
     locked_set = {(f if f >= 0 else num_frames + f) for f in locked_frames}
-    offsets_t = torch.from_numpy(offsets_m.astype(np.float32))
-    rots_t = torch.from_numpy(local_rots.astype(np.float32))
-    with torch.no_grad():
-        world_pos_t, world_rot_t = forward_kinematics(torch.from_numpy(fixed_root_pos_m), rots_t, parents, offsets_t)
-    world_pos, world_rot = world_pos_t.numpy(), world_rot_t.numpy()
+    offsets_f32 = np.asarray(offsets_m, dtype=np.float32)
+    rots_f32 = np.asarray(local_rots, dtype=np.float32)
+    world_pos, world_rot = forward_kinematics_np(fixed_root_pos_m, rots_f32, parents, offsets_f32)
 
-    # Pass 1: Plan ankle/toe targets and pelvis-Y lowering demand per leg.
     max_pull_m = 0.28
     leg_plans: List[dict] = []
     raw_pelvis_drop = np.zeros(num_frames, dtype=np.float32)
@@ -469,16 +454,12 @@ def apply_foot_lock_ik(
             leg_plans.append(plan)
             raw_pelvis_drop = np.maximum(raw_pelvis_drop, leg_drop)
 
-    # Pass 2: Smoothly lower pelvis Y where needed and refresh FK before solving leg IK.
     smooth_drops = np.zeros(num_frames, dtype=np.float32)
     if max_pelvis_drop_m > 0.0 and float(raw_pelvis_drop.max()) > 1e-4:
         smooth_drops = _smooth_pelvis_drops(raw_pelvis_drop, locked_set, radius=4)
         fixed_root_pos_m[:, 1] -= smooth_drops
-        with torch.no_grad():
-            world_pos_t, world_rot_t = forward_kinematics(torch.from_numpy(fixed_root_pos_m), rots_t, parents, offsets_t)
-        world_pos, world_rot = world_pos_t.numpy(), world_rot_t.numpy()
+        world_pos, world_rot = forward_kinematics_np(fixed_root_pos_m, rots_f32, parents, offsets_f32)
 
-    # Pass 3: Solve analytic 2-bone IK for each leg.
     fixed_local_rots = local_rots.copy()
     for plan in leg_plans:
         _solve_leg_ik(plan, world_pos, world_rot, smooth_drops, parents, fixed_local_rots, max_pull_m)

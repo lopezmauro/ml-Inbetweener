@@ -1,19 +1,19 @@
+"""pure-NumPy multi-window lookahead chaining (zero PyTorch / SciPy imports)."""
+
 import math
 from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
-import torch
-from scipy.interpolate import PchipInterpolator
 
-from core.bvh_io import (
+from inference.math_utils import (
     EFFECTOR_NAMES,
-    compute_canonical_transform,
-    forward_kinematics,
-    mat_to_rot6d,
-    rot6d_to_mat,
+    compute_canonical_transform_np,
+    forward_kinematics_np,
+    mat_to_rot6d_np,
+    pchip_interpolate,
+    rot6d_to_mat_np,
     slerp_rotation_matrix,
     yaw_matrix,
 )
-from core.model import KeyframeInbetweener
 from inference.sampler import sample_inbetween_clip
 
 
@@ -23,7 +23,6 @@ def apply_canonical_to_pose(
     xz0: np.ndarray,
     rot_y: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Transforms one world-space pose into a canonical (+Z facing, origin XZ) coordinate frame."""
     canon_root = (root_pos_m - xz0) @ rot_y.T
     canon_rots = local_rots.copy()
     canon_rots[0] = rot_y @ local_rots[0]
@@ -31,12 +30,11 @@ def apply_canonical_to_pose(
 
 
 def uncanonicalize_clip(
-    root_pos_m: np.ndarray,      # (N, 3)
-    local_rots: np.ndarray,      # (N, J, 3, 3)
-    xz0: np.ndarray,             # (3,)
-    rot_y: np.ndarray,           # (3, 3)
+    root_pos_m: np.ndarray,
+    local_rots: np.ndarray,
+    xz0: np.ndarray,
+    rot_y: np.ndarray,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Transforms a canonical-space generated clip back into global Blender world XZ and yaw."""
     rot_y_inv = rot_y.T
     world_root = (root_pos_m @ rot_y_inv.T) + xz0
     world_rots = local_rots.copy()
@@ -48,26 +46,19 @@ def pack_canonical_pose(
     canon_root: np.ndarray,
     canon_rots: np.ndarray,
     parents: List[int],
-    offsets_m: torch.Tensor,
+    offsets_m: np.ndarray,
     foot_indices: List[int],
     contacts_override: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Packs one canonical pose into [root_pos(3), rot6d(6J), contacts(C)]."""
     if contacts_override is not None:
         contacts = np.clip(contacts_override, 0.0, 1.0).astype(np.float32)
     else:
-        with torch.no_grad():
-            world_pos, _ = forward_kinematics(
-                torch.from_numpy(canon_root[None]),
-                torch.from_numpy(canon_rots[None]),
-                parents,
-                offsets_m,
-            )
-        foot_y = world_pos[0, foot_indices, 1].numpy()
+        world_pos, _ = forward_kinematics_np(canon_root[None], canon_rots[None], parents, offsets_m)
+        foot_y = world_pos[0, foot_indices, 1]
         min_y = float(foot_y.min())
         contacts = ((foot_y < 0.16) & ((foot_y - min_y) < 0.06)).astype(np.float32)
 
-    rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_rots)).numpy().reshape(-1)
+    rot6d_flat = mat_to_rot6d_np(canon_rots).reshape(-1)
     return np.concatenate([canon_root, rot6d_flat, contacts], axis=-1).astype(np.float32)
 
 
@@ -77,7 +68,6 @@ def build_pose_weight_vector(
     joint_names: List[str],
     feat_dim: int,
 ) -> Tuple[np.ndarray, bool]:
-    """Builds a flat (D,) weight vector and returns whether the entire pose is hard-locked (w == 1)."""
     num_joints = len(joint_names)
     weights = np.zeros(feat_dim, dtype=np.float32)
     clamped_root = float(np.clip(root_w, 0.0, 1.0))
@@ -94,7 +84,6 @@ def build_pose_weight_vector(
         if bone_w < 0.999:
             all_hard = False
 
-    # Lock foot contact channels only when the entire pose is hard-locked (matches training contract).
     weights[3 + 6 * num_joints :] = 1.0 if all_hard else 0.0
     return weights, all_hard
 
@@ -105,7 +94,6 @@ def plan_chaining_windows(
     overlap: int = 4,
     min_frames: int = 30,
 ) -> List[Tuple[int, int]]:
-    """Partitions [0, total_frames - 1] into balanced overlapping windows (start_f, end_f)."""
     if total_frames <= window_size:
         return [(0, total_frames - 1)]
 
@@ -113,7 +101,6 @@ def plan_chaining_windows(
     max_stride = max(1, window_size - safe_overlap)
     num_windows = max(2, math.ceil((total_frames - safe_overlap) / max_stride))
 
-    # Spread non-overlapping step advances evenly so every window stays balanced (no stub tail).
     total_advance = total_frames - safe_overlap
     base_step = total_advance // num_windows
     remainder = total_advance % num_windows
@@ -138,7 +125,6 @@ def _project_point_onto_polyline_arc(
     poly_xz: np.ndarray,
     cum_s: np.ndarray,
 ) -> float:
-    """Projects one XZ point onto a polyline and returns its cumulative arc-length position."""
     best_dist2 = float("inf")
     best_s = 0.0
     for idx in range(len(poly_xz) - 1):
@@ -158,7 +144,6 @@ def _project_point_onto_polyline_arc(
 
 
 def compute_polyline_arc_length(points_xz: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Computes cumulative XZ arc length along a (M, 2) polyline."""
     if len(points_xz) < 2:
         return np.zeros(len(points_xz), dtype=np.float64), 0.0
     segs = np.linalg.norm(points_xz[1:] - points_xz[:-1], axis=-1)
@@ -173,7 +158,6 @@ def resolve_inbetween_frames(
     total_frames: int,
     path_curve: Optional[dict] = None,
 ) -> List[int]:
-    """Places auto_frame in-betweens proportionally by cumulative XZ arc length along the path or curve."""
     num_inb = len(inbetween_items)
     if num_inb == 0:
         return []
@@ -212,14 +196,12 @@ def resolve_inbetween_frames(
                 frac = (cum_dist[idx + 1] / total_dist) if total_dist > 0.1 else ((idx + 1) / float(num_inb + 1))
             target_f = int(round(frac * (total_frames - 1)))
         else:
-            # Blender frames are 1-based; map cleanly into [1, total_frames - 2].
             target_f = int(item["frame"]) - 1
         resolved.append(max(1, min(total_frames - 2, target_f)))
     return resolved
 
 
 def _tangents_to_yaws(path_roots: np.ndarray, fallback_yaw: float) -> np.ndarray:
-    """Computes smooth horizontal heading yaws along path tangents, holding last valid yaw when stationary."""
     tangents = np.gradient(path_roots, axis=0)
     yaws = np.full(len(path_roots), fallback_yaw, dtype=np.float32)
     last_yaw = fallback_yaw
@@ -238,19 +220,21 @@ def build_global_path_spline(
     total_frames: int,
     fallback_yaw: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Fits a monotone cubic (PCHIP) world root path and computes smooth travel tangent yaws."""
-    # Deduplicate and sort strictly increasing anchor frame indices for PCHIP interpolation.
-    anchor_map: Dict[int, np.ndarray] = {0: start_root.astype(np.float64), total_frames - 1: end_root.astype(np.float64)}
+    """Fits a monotone cubic (PCHIP) world root path using pure-NumPy ``pchip_interpolate``."""
+    anchor_map: Dict[int, np.ndarray] = {
+        0: start_root.astype(np.float64),
+        total_frames - 1: end_root.astype(np.float64),
+    }
     for frame_idx, root_pos in waypoints:
         if 0 < frame_idx < total_frames - 1:
             anchor_map[int(frame_idx)] = root_pos.astype(np.float64)
 
     xs = np.array(sorted(anchor_map.keys()), dtype=np.float64)
-    ys = np.stack([anchor_map[int(k)] for k in xs], axis=0)  # (K, 3)
+    ys = np.stack([anchor_map[int(k)] for k in xs], axis=0)
     grid = np.arange(total_frames, dtype=np.float64)
 
     if len(xs) >= 3:
-        path_roots = np.stack([PchipInterpolator(xs, ys[:, axis])(grid) for axis in range(3)], axis=-1)
+        path_roots = pchip_interpolate(xs, ys, grid)
     else:
         frac = (grid / max(total_frames - 1, 1))[:, None]
         path_roots = (1.0 - frac) * ys[0:1] + frac * ys[-1:]
@@ -266,7 +250,6 @@ def resample_path_curve(
     total_frames: int,
     fallback_yaw: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Resamples a Blender XZ curve + radii + Ctrl+T facing tilts + optional progress F-Curve onto [0, total_frames - 1]."""
     path_roots, _ = build_global_path_spline(start_root, end_root, waypoints, total_frames, fallback_yaw)
 
     pts_xz = np.asarray(path_curve["points_xz_m"], dtype=np.float64)
@@ -301,7 +284,6 @@ def resample_path_curve(
         curve_r = np.full(total_frames, float(radii_raw[0]), dtype=np.float64)
         curve_tilt = np.full(total_frames, float(tilts_raw[0]), dtype=np.float64)
 
-    # Blend out any small Start/End endpoint mismatch smoothly so hard-locked boundary poses never pop.
     blend_n = min(8, max(1, total_frames // 4))
     if total_frames >= 2:
         ramp_s = 0.5 * (1.0 + np.cos(math.pi * np.arange(blend_n, dtype=np.float64) / float(blend_n)))
@@ -320,7 +302,7 @@ def resample_path_curve(
 
 
 def generate_chained_motion(
-    inbetweener: KeyframeInbetweener,
+    inbetweener,
     start_root: np.ndarray,
     start_rots: np.ndarray,
     end_root: np.ndarray,
@@ -328,10 +310,10 @@ def generate_chained_motion(
     end_weight_vec: np.ndarray,
     resolved_inbetweens: Sequence[dict],
     total_frames: int,
-    mean: torch.Tensor,
-    std: torch.Tensor,
+    mean: np.ndarray,
+    std: np.ndarray,
     parents: List[int],
-    offsets_m: torch.Tensor,
+    offsets_m: np.ndarray,
     foot_indices: List[int],
     left_hip_idx: Optional[int],
     right_hip_idx: Optional[int],
@@ -343,24 +325,19 @@ def generate_chained_motion(
     cfg_scale: float = 1.75,
     steps: int = 20,
     seed: int = 42,
-    style_vec: Optional[torch.Tensor] = None,
-    style_mask: Optional[torch.Tensor] = None,
+    style_vec: Optional[np.ndarray] = None,
+    style_mask: Optional[np.ndarray] = None,
     resolved_handles: Optional[Sequence[dict]] = None,
     path_curve: Optional[dict] = None,
     joint_names: Optional[List[str]] = None,
+    window_noises: Optional[Sequence[np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows.
-
-    Uses lookahead over-generation on non-final windows: each window generates `lookahead` frames
-    past its handoff seam (`keep_end`) and discards the tail, so the overlap frames handed to the
-    next window come from full-speed mid-window cruising rather than endpoint deceleration.
-    """
-    device = mean.device
+    """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows."""
     num_joints = len(parents)
     num_contacts = len(foot_indices)
     feat_dim = int(mean.shape[0])
 
-    _, start_yaw, _ = compute_canonical_transform(
+    _, start_yaw, _ = compute_canonical_transform_np(
         start_root, start_rots, parents, offsets_m, left_hip_idx, right_hip_idx
     )
     waypoints = [
@@ -381,7 +358,6 @@ def generate_chained_motion(
         has_progress = False
         has_custom_tilt = False
 
-    # Reserve `lookahead` frames inside the model's max window_size when chaining (>1 window).
     if total_frames <= window_size:
         eff_lookahead = 0
         keep_window_size = window_size
@@ -408,8 +384,6 @@ def generate_chained_motion(
         else:
             max_gen_end = min(total_frames - 1, win_start + window_size - 1)
             gen_end = min(total_frames - 1, keep_end + eff_lookahead)
-            # Extend lookahead slightly (within model window_size) if a user in-between or 3D handle sits just past it,
-            # so this window directly anticipates the upcoming constraint before handoff.
             for item in resolved_inbetweens:
                 gf = int(item["target_f"])
                 if gen_end < gf <= max_gen_end:
@@ -423,82 +397,65 @@ def generate_chained_motion(
 
         ref_root = start_root if win_idx == 0 else global_root[win_start]
         ref_rots = start_rots if win_idx == 0 else global_rots[win_start]
-        xz0, ref_yaw, rot_y = compute_canonical_transform(
+        xz0, ref_yaw, rot_y = compute_canonical_transform_np(
             ref_root, ref_rots, parents, offsets_m, left_hip_idx, right_hip_idx
         )
 
-        keyframe_poses = torch.zeros((1, gen_len, feat_dim), device=device)
-        weight_mask = torch.zeros((1, gen_len, feat_dim), device=device)
+        keyframe_poses = np.zeros((1, gen_len, feat_dim), dtype=np.float32)
+        weight_mask = np.zeros((1, gen_len, feat_dim), dtype=np.float32)
 
-        # 1. Start frame (window 0) or cruising overlap handoff (window k > 0).
         if win_idx == 0:
             c_root, c_rots = apply_canonical_to_pose(start_root, start_rots, xz0, rot_y)
-            feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
-            keyframe_poses[0, 0] = torch.from_numpy(feat).to(device)
+            keyframe_poses[0, 0] = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
             weight_mask[0, 0, :] = 1.0
             min_inb_global = 1
         else:
             for offset in range(overlap):
                 gf = win_start + offset
                 c_root, c_rots = apply_canonical_to_pose(global_root[gf], global_rots[gf], xz0, rot_y)
-                feat = pack_canonical_pose(
+                keyframe_poses[0, offset] = pack_canonical_pose(
                     c_root, c_rots, parents, offsets_m, foot_indices, contacts_override=global_contacts[gf]
                 )
-                keyframe_poses[0, offset] = torch.from_numpy(feat).to(device)
                 weight_mask[0, offset, :] = 1.0
             min_inb_global = win_start + overlap
 
-        # 2. Place any user in-between keyframes falling inside [min_inb_global, gen_end] (incl. lookahead).
         end_has_user_inb = False
         for item in resolved_inbetweens:
             gf = int(item["target_f"])
             if min_inb_global <= gf <= gen_end:
                 lf = gf - win_start
                 c_root, c_rots = apply_canonical_to_pose(item["world_root"], item["world_rots"], xz0, rot_y)
-                feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
-                keyframe_poses[0, lf] = torch.from_numpy(feat).to(device)
-                weight_mask[0, lf] = torch.from_numpy(item["weight_vec"]).to(device)
+                keyframe_poses[0, lf] = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
+                weight_mask[0, lf] = item["weight_vec"]
                 if lf == gen_len - 1:
                     end_has_user_inb = True
 
-        # 3. Window End target: real End Pose if gen_end reaches total_frames - 1, else spline lookahead target.
         if gen_end == total_frames - 1:
             c_root, c_rots = apply_canonical_to_pose(end_root, end_rots, xz0, rot_y)
-            feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
-            keyframe_poses[0, -1] = torch.from_numpy(feat).to(device)
-            weight_mask[0, -1] = torch.from_numpy(end_weight_vec).to(device)
+            keyframe_poses[0, -1] = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
+            weight_mask[0, -1] = end_weight_vec
         elif not end_has_user_inb:
-            # Preserve rig pelvis pitch from start_rots while rotating heading yaw onto the curve tangent.
             guide_rots = start_rots.copy()
             guide_rots[0] = yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
             c_root, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
-            feat = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
-            keyframe_poses[0, -1] = torch.from_numpy(feat).to(device)
+            keyframe_poses[0, -1] = pack_canonical_pose(c_root, c_rots, parents, offsets_m, foot_indices)
             weight_mask[0, -1, 0:3] = 1.0
             if auto_turn_path:
                 weight_mask[0, -1, 3:9] = 0.45
         else:
-            # gen_end is a discarded lookahead frame that landed on a user in-between: ALWAYS hard-lock
-            # root XYZ (w == 1.0) so this window never loses its destination when the user softened root_weight.
-            # (The next window will still apply the user's exact soft root_weight at this frame.)
-            if float(weight_mask[0, -1, 0].item()) < 0.1:
-                c_root = ((path_roots[gen_end] - xz0) @ rot_y.T).astype(np.float32)
-                keyframe_poses[0, -1, 0:3] = torch.from_numpy(c_root).to(device)
+            if float(weight_mask[0, -1, 0]) < 0.1:
+                keyframe_poses[0, -1, 0:3] = ((path_roots[gen_end] - xz0) @ rot_y.T).astype(np.float32)
             weight_mask[0, -1, 0:3] = 1.0
-            if auto_turn_path and float(weight_mask[0, -1, 3].item()) < 0.45:
-                if float(weight_mask[0, -1, 3].item()) < 0.05:
+            if auto_turn_path and float(weight_mask[0, -1, 3]) < 0.45:
+                if float(weight_mask[0, -1, 3]) < 0.05:
                     guide_rots = start_rots.copy()
                     guide_rots[0] = yaw_matrix(float(path_yaws[gen_end] - start_yaw)) @ start_rots[0]
                     _, c_rots = apply_canonical_to_pose(path_roots[gen_end], guide_rots, xz0, rot_y)
-                    keyframe_poses[0, -1, 3:9] = torch.from_numpy(
-                        mat_to_rot6d(torch.from_numpy(c_rots[0])).numpy().astype(np.float32)
-                    ).to(device)
+                    keyframe_poses[0, -1, 3:9] = mat_to_rot6d_np(c_rots[0]).astype(np.float32)
                 weight_mask[0, -1, 3:9] = 0.45
 
-        # 3b. Build canonical XZ path polyline, native Floor Path-XZ weights, and pacing weights.
         win_path_world = path_roots[win_start : gen_end + 1].copy()
         if win_idx > 0:
-            # Smoothly blend out any small overlap-start offset over the first 16 frames (no handoff kink).
             start_off_xz = global_root[win_start, [0, 2]] - path_roots[win_start, [0, 2]]
             blend_n = min(16, gen_len)
             ramp = np.linspace(1.0, 0.0, blend_n, dtype=np.float32)
@@ -511,9 +468,8 @@ def generate_chained_motion(
         use_curve = path_radii is not None and path_strength > 1e-4
         if use_curve or win_path_arc > 0.25:
             canon_path_xyz = ((win_path_world - xz0) @ rot_y.T).astype(np.float32)
-            canon_path_xz_t: Optional[torch.Tensor] = torch.from_numpy(canon_path_xyz[:, [0, 2]]).unsqueeze(0).to(device)
+            canon_path_xz: Optional[np.ndarray] = canon_path_xyz[None, :, [0, 2]]
 
-            # Native Floor Path-XZ conditioning (channels 0 & 2 only; Root Y stays free for crouch/bounce).
             if use_curve:
                 lf_start = 1 if win_idx == 0 else overlap
                 for lf in range(lf_start, gen_len - 1):
@@ -529,7 +485,7 @@ def generate_chained_motion(
                         weight_mask[0, lf, 2] = w_xz
 
                 win_r = np.clip(0.06 * path_radii[win_start : gen_end + 1] / max(path_strength, 0.25), 0.015, 0.60)
-                corridor_r_arg = torch.from_numpy(win_r.astype(np.float32)).view(1, gen_len, 1).to(device)
+                corridor_r_arg: object = win_r.astype(np.float32).reshape(1, gen_len, 1)
                 path_guide_str = 0.75 * path_strength
                 pace_deadzone = 0.08 if has_progress else 0.15
                 pace_guide_str = (0.75 if has_progress else 0.45) * path_strength
@@ -539,7 +495,6 @@ def generate_chained_motion(
                 pace_deadzone = 0.15
                 pace_guide_str = 0.45
 
-            # Relax along-path pacing gently around softened user waypoints (0.1 < root_w < 1.0).
             pace_w_np = np.ones(gen_len, dtype=np.float32)
             lf_grid = np.arange(gen_len, dtype=np.float32)
             for item in resolved_inbetweens:
@@ -548,36 +503,32 @@ def generate_chained_motion(
                 if win_start <= gf <= gen_end and 0.1 < rw < 0.999:
                     lf_u = float(gf - win_start)
                     pace_w_np *= 1.0 - (1.0 - rw) * np.exp(-0.5 * ((lf_grid - lf_u) / 12.0) ** 2)
-            pace_weights_t: Optional[torch.Tensor] = torch.from_numpy(pace_w_np).view(1, gen_len, 1).to(device)
+            pace_weights_arr: Optional[np.ndarray] = pace_w_np.reshape(1, gen_len, 1)
         else:
-            canon_path_xz_t = None
-            pace_weights_t = None
+            canon_path_xz = None
+            pace_weights_arr = None
             corridor_r_arg = 0.06
             path_guide_str = 0.75
             pace_deadzone = 0.15
             pace_guide_str = 0.45
 
-        # Build optional canonical pelvis-yaw guidance when the user tilted the curve (Ctrl+T) or auto-turn is on.
-        win_path_yaw_t: Optional[torch.Tensor] = None
-        win_yaw_w_t: Optional[torch.Tensor] = None
+        win_path_yaw: Optional[np.ndarray] = None
+        win_yaw_w: Optional[np.ndarray] = None
         yaw_guide_str = 0.0
         if use_curve and (has_custom_tilt or auto_turn_path):
             canon_yaw_np = (path_yaws[win_start : gen_end + 1] - float(ref_yaw)).astype(np.float32)
-            # Smoothly fade yaw guidance to 0 within +-6 frames of any hard-locked pelvis rotation frame.
             yaw_w_np = np.ones(gen_len, dtype=np.float32)
-            hard_pelvis = (weight_mask[0, :, 3:9].amin(dim=-1).cpu().numpy() >= 0.999)
+            hard_pelvis = np.min(weight_mask[0, :, 3:9], axis=-1) >= 0.999
             hard_idx = np.where(hard_pelvis)[0]
             if len(hard_idx) > 0:
-                fade_span = 6.0
                 dist_to_lock = np.min(np.abs(np.arange(gen_len)[:, None] - hard_idx[None, :]), axis=1)
-                yaw_w_np = np.clip(dist_to_lock / fade_span, 0.0, 1.0).astype(np.float32)
-            win_path_yaw_t = torch.from_numpy(canon_yaw_np).unsqueeze(0).to(device)
-            win_yaw_w_t = torch.from_numpy(yaw_w_np).view(1, gen_len, 1).to(device)
+                yaw_w_np = np.clip(dist_to_lock / 6.0, 0.0, 1.0).astype(np.float32)
+            win_path_yaw = canon_yaw_np[None, :]
+            win_yaw_w = yaw_w_np.reshape(1, gen_len, 1)
             yaw_guide_str = (0.85 if has_custom_tilt else 0.40) * path_strength
 
-        # 3c. Pack canonical 3D end-effector handles and slice per-frame style curves for this window.
-        win_eff_targets: Optional[torch.Tensor] = None
-        win_eff_weights: Optional[torch.Tensor] = None
+        win_eff_targets: Optional[np.ndarray] = None
+        win_eff_weights: Optional[np.ndarray] = None
         if resolved_handles and joint_names is not None:
             num_eff = len(EFFECTOR_NAMES)
             eff_tgt_np = np.zeros((gen_len, num_eff, 3), dtype=np.float32)
@@ -603,8 +554,8 @@ def generate_chained_motion(
                         eff_tgt_np[lf, e_idx] = ((p_world - xz0) @ rot_y.T).astype(np.float32)
                         eff_w_np[lf, e_idx] = w_val
             if float(eff_w_np.max()) > 1e-4:
-                win_eff_targets = torch.from_numpy(eff_tgt_np).unsqueeze(0).to(device)
-                win_eff_weights = torch.from_numpy(eff_w_np).unsqueeze(0).to(device)
+                win_eff_targets = eff_tgt_np[None, :, :, :]
+                win_eff_weights = eff_w_np[None, :, :]
 
         win_style_vec = (
             style_vec[:, win_start : gen_end + 1, :]
@@ -617,7 +568,7 @@ def generate_chained_motion(
             else style_mask
         )
 
-        # 4. Integrate Flow Matching ODE in this window's canonical frame and discard lookahead tail.
+        init_noise = window_noises[win_idx] if (window_noises is not None and win_idx < len(window_noises)) else None
         pred_norm = sample_inbetween_clip(
             inbetweener=inbetweener,
             target_poses_norm=(keyframe_poses - mean) / std,
@@ -627,16 +578,16 @@ def generate_chained_motion(
             seed=seed + win_idx,
             style_vec=win_style_vec,
             style_mask=win_style_mask,
-            path_xz_m=canon_path_xz_t,
+            path_xz_m=canon_path_xz,
             mean_xz=mean[[0, 2]],
             std_xz=std[[0, 2]],
             corridor_radius_m=corridor_r_arg,
             path_guide_strength=path_guide_str,
             pace_deadzone_m=pace_deadzone,
             pace_guide_strength=pace_guide_str,
-            pace_weights=pace_weights_t,
-            path_yaw_rad=win_path_yaw_t,
-            path_yaw_weights=win_yaw_w_t,
+            pace_weights=pace_weights_arr,
+            path_yaw_rad=win_path_yaw,
+            path_yaw_weights=win_yaw_w,
             yaw_guide_strength=yaw_guide_str,
             effector_targets=win_eff_targets,
             effector_weights=win_eff_weights,
@@ -645,14 +596,14 @@ def generate_chained_motion(
             offsets_m=offsets_m,
             mean=mean,
             std=std,
+            init_noise=init_noise,
         )
         pred_clip = (pred_norm * std + mean)[0, :keep_len]
-        c_root_out = pred_clip[:, :3].cpu().numpy()
-        c_rots_out = rot6d_to_mat(pred_clip[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6)).cpu().numpy()
-        w_contacts = pred_clip[:, 3 + 6 * num_joints :].clamp(0.0, 1.0).cpu().numpy()
+        c_root_out = pred_clip[:, :3]
+        c_rots_out = rot6d_to_mat_np(pred_clip[:, 3 : 3 + 6 * num_joints].reshape(-1, num_joints, 6))
+        w_contacts = np.clip(pred_clip[:, 3 + 6 * num_joints :], 0.0, 1.0)
         w_root, w_rots = uncanonicalize_clip(c_root_out, c_rots_out, xz0, rot_y)
 
-        # 5. Stitch kept segment [win_start, keep_end] with cosine + SLERP cross-fade across overlap.
         if win_idx == 0:
             global_root[win_start : keep_end + 1] = w_root
             global_rots[win_start : keep_end + 1] = w_rots
