@@ -1,20 +1,25 @@
+"""Unified DCC-agnostic inference pipeline supporting both standalone ONNX bundles and PyTorch checkpoints.
+
+- **ONNX mode (plug-and-play):** pass ``model_dir`` (containing ``model.onnx`` + ``model_meta.json``)
+  or explicit ``model_onnx`` + ``meta_json``. Never imports ``torch`` or ``scipy``.
+- **PyTorch mode (dev / training):** pass ``ckpt_pt`` (``.pt``) + ``data_pt`` (``.pt``).
+  Lazy-imports ``torch`` only when a ``.pt`` file is loaded.
+"""
+
 import argparse
 import json
 import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-import torch
-from scipy.spatial.transform import Rotation
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.bvh_io import EFFECTOR_NAMES, slerp_rotation_matrix, write_bvh
-from core.motion_style import STYLE_AXIS_NAMES, build_style_tensors_from_controls, resolve_skeleton_groups
+from inference.backends import OnnxBackend, TorchBackend
 from inference.chaining import (
     build_pose_weight_vector,
     compute_polyline_arc_length,
@@ -22,15 +27,185 @@ from inference.chaining import (
     resolve_inbetween_frames,
 )
 from inference.foot_ik import apply_foot_lock_ik
-from inference.sampler import estimate_transition_frames, load_inbetweener_from_checkpoint
+from inference.math_utils import (
+    EFFECTOR_NAMES,
+    matrix_to_quat_xyzw,
+    matrix_to_rotvec,
+    rotvec_to_matrix,
+    slerp_rotation_matrix,
+    write_bvh_np,
+)
+from inference.sampler import estimate_transition_frames
+from inference.style_controls import (
+    STYLE_AXIS_NAMES,
+    build_style_arrays_from_controls,
+    resolve_skeleton_groups,
+)
 
 MAX_CHAINED_FRAMES = 1200
 
+_DATASET_META_KEYS = (
+    "joint_names",
+    "parents",
+    "offsets_m",
+    "foot_indices",
+    "fps",
+    "window",
+    "mean",
+    "std",
+    "scale_to_m",
+    "header_text",
+    "channels",
+    "rot_orders",
+    "style_stats",
+    "style_axis_names",
+    "style_norm_stats",
+    "style_presets",
+)
 
-def pose_dict_to_arrays(
-    pose_dict: dict, joint_names: List[str]
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Extracts root_pos_m (3,) and local_rots (J, 3, 3) ordered by dataset joint_names."""
+
+def _to_numpy_f32(val: Any) -> np.ndarray:
+    if hasattr(val, "detach"):
+        return val.detach().cpu().numpy().astype(np.float32)
+    return np.asarray(val, dtype=np.float32)
+
+
+def _normalize_meta_dict(raw_meta: dict) -> dict:
+    """Converts tensor/list fields in metadata (.json or stripped .pt) into uniform float32 NumPy arrays."""
+    meta = dict(raw_meta)
+    for key in ("mean", "std", "offsets_m"):
+        if key in meta:
+            meta[key] = _to_numpy_f32(meta[key])
+    if "parents" in meta:
+        meta["parents"] = [int(p) for p in meta["parents"]]
+    if "foot_indices" in meta:
+        meta["foot_indices"] = [int(i) for i in meta["foot_indices"]]
+    if isinstance(meta.get("style_norm_stats"), dict):
+        sns = dict(meta["style_norm_stats"])
+        for key in ("speed_knots", "baseline_mean", "baseline_std"):
+            if key in sns:
+                sns[key] = _to_numpy_f32(sns[key])
+        meta["style_norm_stats"] = sns
+    return meta
+
+
+def _load_metadata_file(path: Path) -> dict:
+    """Loads compact metadata from either ``model_meta.json`` or a ``.pt`` dataset (lazy-importing torch)."""
+    if path.suffix.lower() == ".json":
+        return _normalize_meta_dict(json.loads(path.read_text(encoding="utf-8")))
+    import torch
+
+    raw_pkg = torch.load(path, map_location="cpu", weights_only=False)
+    stripped = {k: raw_pkg[k] for k in _DATASET_META_KEYS if k in raw_pkg}
+    del raw_pkg
+    return _normalize_meta_dict(stripped)
+
+
+def resolve_model_sources(req_or_msg: dict) -> Tuple[Optional[Path], Optional[Path]]:
+    """Resolves ``(model_path, meta_path)`` for either ONNX bundles or PyTorch checkpoints."""
+    model_path: Optional[Path] = None
+    meta_path: Optional[Path] = None
+
+    if req_or_msg.get("model_dir"):
+        mdir = Path(req_or_msg["model_dir"])
+        model_path = mdir / "model.onnx"
+        meta_path = mdir / "model_meta.json"
+
+    if req_or_msg.get("model_onnx"):
+        model_path = Path(req_or_msg["model_onnx"])
+    elif model_path is None and req_or_msg.get("ckpt_pt"):
+        model_path = Path(req_or_msg["ckpt_pt"])
+
+    if req_or_msg.get("meta_json"):
+        meta_path = Path(req_or_msg["meta_json"])
+    elif meta_path is None and req_or_msg.get("data_pt"):
+        meta_path = Path(req_or_msg["data_pt"])
+    elif meta_path is None and model_path is not None and model_path.suffix.lower() == ".onnx":
+        sibling = model_path.parent / "model_meta.json"
+        if sibling.exists():
+            meta_path = sibling
+
+    return model_path, meta_path
+
+
+class InferenceCache:
+    """Keeps metadata and the active model backend (ONNX or PyTorch) hot across DCC requests."""
+
+    def __init__(self, device_pref: str = "auto"):
+        self.device_pref = device_pref
+        self._meta_key: Optional[Tuple[str, int]] = None
+        self._meta: Optional[dict] = None
+        self._model_key: Optional[Tuple[str, int, str]] = None
+        self._backend: Optional[Any] = None
+        self._ckpt_meta: Dict[str, Any] = {}
+
+    def resolve_device_label(self, override: Optional[str] = None, backend_hint: str = "onnx") -> str:
+        pref = (override or self.device_pref or "auto").lower()
+        if pref == "cpu":
+            return "cpu"
+        if backend_hint == "onnx":
+            try:
+                import onnxruntime as ort
+
+                return "dml" if "DmlExecutionProvider" in ort.get_available_providers() else "cpu"
+            except ImportError:
+                return "cpu"
+        import torch
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    def get_metadata(self, meta_path: Path) -> dict:
+        resolved = meta_path.resolve()
+        mtime = resolved.stat().st_mtime_ns
+        key = (str(resolved), mtime)
+        if self._meta_key != key or self._meta is None:
+            self._meta = _load_metadata_file(resolved)
+            self._meta_key = key
+        return self._meta
+
+    # Backward-compatible alias for earlier callers.
+    get_dataset = get_metadata
+
+    def get_backend(
+        self,
+        model_path: Path,
+        meta: Optional[dict] = None,
+        device_override: Optional[str] = None,
+    ) -> Tuple[Any, dict]:
+        resolved = model_path.resolve()
+        mtime = resolved.stat().st_mtime_ns
+        is_onnx = resolved.suffix.lower() == ".onnx"
+        pref = (device_override or self.device_pref or "auto").lower()
+        key = (str(resolved), mtime, pref)
+
+        if self._model_key != key or self._backend is None:
+            if is_onnx:
+                style_dim = int((meta or {}).get("style_dim", 12))
+                self._backend = OnnxBackend(resolved, style_dim=style_dim, device_pref=pref)
+                self._ckpt_meta = dict(meta or {})
+            else:
+                self._backend = TorchBackend.from_checkpoint_path(resolved, device_pref=pref)
+                self._ckpt_meta = _normalize_meta_dict(self._backend.ckpt_meta)
+            self._model_key = key
+
+        return self._backend, self._ckpt_meta
+
+
+def list_dataset_metadata(meta_path: Path, cache: Optional[InferenceCache] = None) -> dict:
+    """Returns sorted preset names, joint names, continuous style metadata, and effector handle names."""
+    pkg = cache.get_metadata(meta_path) if cache is not None else _load_metadata_file(meta_path)
+    style_presets = pkg.get("style_presets", {})
+    return {
+        "styles": ["None"] + sorted(style_presets.keys()),
+        "joint_names": list(pkg["joint_names"]),
+        "style_axis_names": list(pkg.get("style_axis_names", STYLE_AXIS_NAMES)),
+        "style_presets": style_presets,
+        "effector_names": list(EFFECTOR_NAMES),
+    }
+
+
+def pose_dict_to_arrays(pose_dict: dict, joint_names: List[str]) -> Tuple[np.ndarray, np.ndarray]:
+    """Extracts root_pos_m (3,) and local_rots (J, 3, 3) ordered by skeleton joint_names."""
     root_pos_m = np.array(pose_dict["root_pos_m"], dtype=np.float32)
     bone_mats: Dict[str, list] = pose_dict["local_rots"]
     num_joints = len(joint_names)
@@ -42,13 +217,12 @@ def pose_dict_to_arrays(
 
 
 def apply_smooth_boundary_easing(
-    world_root_m: np.ndarray,    # (N, 3)
-    world_rots: np.ndarray,      # (N, J, 3, 3)
-    weight_mask: np.ndarray,     # (N, D) continuous weights in [0, 1]
+    world_root_m: np.ndarray,
+    world_rots: np.ndarray,
+    weight_mask: np.ndarray,
     ease_frames: int = 6,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Spreads any leftover seam residual at hard-locked (w == 1) frames smoothly over +-ease_frames
-    using a raised-cosine curve so custom OOD poses never 1-frame pop."""
+    """Spreads any leftover seam residual at hard-locked (w == 1) frames smoothly over +-ease_frames."""
     num_frames, num_joints = world_rots.shape[0], world_rots.shape[1]
     if ease_frames <= 0 or num_frames < 4:
         return world_root_m, world_rots
@@ -56,7 +230,6 @@ def apply_smooth_boundary_easing(
     out_root = world_root_m.copy()
     out_rots = world_rots.copy()
 
-    # 1. Smoothly ease any leftover root position residual at hard-locked root frames.
     root_hard_frames = np.where(weight_mask[:, :3].min(axis=-1) >= 0.999)[0].tolist()
     root_delta_accum = np.zeros_like(out_root)
     for idx_pos, lock_f in enumerate(root_hard_frames):
@@ -84,7 +257,6 @@ def apply_smooth_boundary_easing(
             root_delta_accum[lock_f + offset] += alpha * residual
     out_root = out_root + root_delta_accum
 
-    # 2. Smoothly ease any leftover per-bone rotation seam residual in shortest-arc axis-angle space.
     for joint_idx in range(num_joints):
         col_start = 3 + 6 * joint_idx
         bone_hard_frames = np.where(weight_mask[:, col_start : col_start + 6].min(axis=-1) >= 0.999)[0].tolist()
@@ -100,7 +272,7 @@ def apply_smooth_boundary_easing(
             else:
                 est_rot = slerp_rotation_matrix(world_rots[lock_f - 1, joint_idx], world_rots[lock_f + 1, joint_idx], 0.5)
 
-            delta_rotvec = Rotation.from_matrix(world_rots[lock_f, joint_idx] @ est_rot.T).as_rotvec().astype(np.float32)
+            delta_rotvec = matrix_to_rotvec(world_rots[lock_f, joint_idx] @ est_rot.T)
             if float(np.linalg.norm(delta_rotvec)) < 1e-4:
                 continue
 
@@ -118,101 +290,21 @@ def apply_smooth_boundary_easing(
 
         for frame_idx in range(num_frames):
             if float(np.linalg.norm(rotvec_accum[frame_idx])) > 1e-5:
-                delta_m = Rotation.from_rotvec(rotvec_accum[frame_idx]).as_matrix().astype(np.float32)
+                delta_m = rotvec_to_matrix(rotvec_accum[frame_idx])
                 out_rots[frame_idx, joint_idx] = delta_m @ out_rots[frame_idx, joint_idx]
 
     return out_root.astype(np.float32), out_rots.astype(np.float32)
 
 
-_DATASET_META_KEYS = (
-    "joint_names",
-    "parents",
-    "offsets_m",
-    "foot_indices",
-    "fps",
-    "window",
-    "mean",
-    "std",
-    "scale_to_m",
-    "header_text",
-    "channels",
-    "rot_orders",
-    "style_stats",
-    "style_axis_names",
-    "style_norm_stats",
-    "style_presets",
-)
-
-
-def _strip_dataset_to_metadata(pkg: dict) -> dict:
-    """Drops multi-GB training tensors, keeping only compact inference metadata (~1 MB)."""
-    return {k: pkg[k] for k in _DATASET_META_KEYS if k in pkg}
-
-
-class InferenceCache:
-    """Keeps stripped dataset metadata and model weights warm across DCC requests,
-    auto-reloading whenever a file's mtime changes (e.g. updated best.pt during training)."""
-
-    def __init__(self, device_pref: str = "auto"):
-        self.device_pref = device_pref
-        self._dataset_key: Optional[Tuple[str, int]] = None
-        self._dataset_meta: Optional[dict] = None
-        self._ckpt_key: Optional[Tuple[str, int, str]] = None
-        self._ckpt_meta: Optional[dict] = None
-        self._model = None
-
-    def resolve_device(self, override: Optional[str] = None) -> torch.device:
-        pref = (override or self.device_pref or "auto").lower()
-        if pref == "cpu":
-            return torch.device("cpu")
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    def get_dataset(self, data_pt: Path) -> dict:
-        resolved = data_pt.resolve()
-        mtime = resolved.stat().st_mtime_ns
-        key = (str(resolved), mtime)
-        if self._dataset_key != key or self._dataset_meta is None:
-            raw_pkg = torch.load(resolved, weights_only=False)
-            self._dataset_meta = _strip_dataset_to_metadata(raw_pkg)
-            self._dataset_key = key
-            del raw_pkg
-        return self._dataset_meta
-
-    def get_model(self, ckpt_pt: Path, device: torch.device):
-        resolved = ckpt_pt.resolve()
-        mtime = resolved.stat().st_mtime_ns
-        key = (str(resolved), mtime, str(device))
-        if self._ckpt_key != key or self._model is None or self._ckpt_meta is None:
-            raw_ckpt = torch.load(resolved, map_location=device, weights_only=False)
-            self._model = load_inbetweener_from_checkpoint(raw_ckpt, device)
-            self._ckpt_meta = {k: v for k, v in raw_ckpt.items() if k != "model"}
-            self._ckpt_key = key
-            del raw_ckpt
-        return self._model, self._ckpt_meta
-
-
-def list_dataset_metadata(data_pt: Path, cache: Optional[InferenceCache] = None) -> dict:
-    """Returns sorted preset names, joint names, continuous style metadata, and effector handle names."""
-    pkg = cache.get_dataset(data_pt) if cache is not None else _strip_dataset_to_metadata(torch.load(data_pt, weights_only=False))
-    style_presets = pkg.get("style_presets", {})
-    return {
-        "styles": ["None"] + sorted(style_presets.keys()),
-        "joint_names": pkg["joint_names"],
-        "style_axis_names": list(pkg.get("style_axis_names", STYLE_AXIS_NAMES)),
-        "style_presets": style_presets,
-        "effector_names": list(EFFECTOR_NAMES),
-    }
-
-
 def _pack_motion_payload(
-    world_root_m: np.ndarray,   # (N, 3) BVH Y-up meters
-    local_rots: np.ndarray,     # (N, J, 3, 3) BVH local rotation matrices
+    world_root_m: np.ndarray,
+    local_rots: np.ndarray,
     joint_names: List[str],
     fps: float,
 ) -> dict:
     """Packs compact motion arrays (root XYZ + per-bone WXYZ quaternions) for direct DCC keyframe bake."""
     num_frames, num_joints = local_rots.shape[0], local_rots.shape[1]
-    quats_xyzw = Rotation.from_matrix(local_rots.reshape(-1, 3, 3)).as_quat().reshape(num_frames, num_joints, 4)
+    quats_xyzw = matrix_to_quat_xyzw(local_rots.reshape(-1, 3, 3)).reshape(num_frames, num_joints, 4)
     quats_wxyz = np.concatenate([quats_xyzw[..., 3:4], quats_xyzw[..., 0:3]], axis=-1).astype(np.float32)
     return {
         "fps": float(fps),
@@ -222,37 +314,44 @@ def _pack_motion_payload(
     }
 
 
-def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> dict:
-    """Executes one DCC-agnostic motion in-betweening request (single-window or chained) and exports BVH/motion."""
+def run_inference_request(
+    req: dict,
+    cache: Optional[InferenceCache] = None,
+    window_noises: Optional[List[np.ndarray]] = None,
+) -> dict:
+    """Executes one DCC-agnostic motion in-betweening request via ONNX Runtime or PyTorch."""
     t_start = time.perf_counter()
-    data_pt = Path(req["data_pt"])
-    ckpt_pt = Path(req["ckpt_pt"])
+    model_path, meta_path = resolve_model_sources(req)
+    if model_path is None or meta_path is None:
+        raise ValueError("Request must provide 'model_dir', ('model_onnx'+'meta_json'), or ('ckpt_pt'+'data_pt').")
+
     out_bvh = Path(req["out_bvh"]) if req.get("out_bvh") else None
     write_bvh_file = out_bvh is not None and bool(req.get("write_bvh", True))
+    device_pref = str(req.get("device", "auto")).lower()
 
     if cache is not None:
-        device = cache.resolve_device(req.get("device"))
-        dataset_pkg = cache.get_dataset(data_pt)
-        inbetweener, checkpoint = cache.get_model(ckpt_pt, device)
+        dataset_meta = cache.get_metadata(meta_path)
+        inbetweener, ckpt_meta = cache.get_backend(model_path, meta=dataset_meta, device_override=device_pref)
     else:
-        dev_pref = str(req.get("device", "auto")).lower()
-        device = torch.device("cpu") if dev_pref == "cpu" else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        dataset_pkg = torch.load(data_pt, weights_only=False)
-        checkpoint = torch.load(ckpt_pt, map_location=device, weights_only=False)
-        inbetweener = load_inbetweener_from_checkpoint(checkpoint, device)
+        dataset_meta = _load_metadata_file(meta_path)
+        if model_path.suffix.lower() == ".onnx":
+            inbetweener = OnnxBackend(model_path, style_dim=int(dataset_meta["style_dim"]), device_pref=device_pref)
+            ckpt_meta = dataset_meta
+        else:
+            inbetweener = TorchBackend.from_checkpoint_path(model_path, device_pref=device_pref)
+            ckpt_meta = _normalize_meta_dict(inbetweener.ckpt_meta)
 
-    joint_names: List[str] = dataset_pkg["joint_names"]
-    parents: List[int] = dataset_pkg["parents"]
-    offsets_m: torch.Tensor = dataset_pkg["offsets_m"]
-    foot_indices: List[int] = dataset_pkg["foot_indices"]
-    fps = float(dataset_pkg.get("fps", 30.0))
-    feat_dim = int(checkpoint["feat_dim"])
-    model_max_frames = int(checkpoint.get("max_frames", dataset_pkg.get("window", 120)))
-    min_frames = int(checkpoint.get("min_frames", 24))
+    joint_names: List[str] = list(dataset_meta["joint_names"])
+    parents: List[int] = list(dataset_meta["parents"])
+    offsets_m: np.ndarray = dataset_meta["offsets_m"]
+    foot_indices: List[int] = list(dataset_meta["foot_indices"])
+    fps = float(dataset_meta.get("fps", 30.0))
+    feat_dim = int(ckpt_meta.get("feat_dim", dataset_meta["mean"].shape[0]))
+    model_max_frames = int(ckpt_meta.get("max_frames", dataset_meta.get("window", 120)))
+    min_frames = int(ckpt_meta.get("min_frames", 24))
     skel = resolve_skeleton_groups(joint_names)
     left_hip_idx, right_hip_idx = int(skel["left_hip"]), int(skel["right_hip"])
 
-    # 1. Parse Start, End, and all In-Between world poses (Y-up meters) and constraint weights.
     start_root, start_rots = pose_dict_to_arrays(req["start_pose"], joint_names)
     end_root, end_rots = pose_dict_to_arrays(req["end_pose"], joint_names)
     end_weight_vec, end_all_hard = build_pose_weight_vector(
@@ -260,7 +359,7 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
     )
 
     parsed_inbetweens: List[dict] = []
-    waypoint_roots: List[torch.Tensor] = []
+    waypoint_roots: List[np.ndarray] = []
     for inb in req.get("inbetweens", []):
         inb_root, inb_rots = pose_dict_to_arrays(inb["pose"], joint_names)
         root_w = float(np.clip(inb.get("root_weight", 1.0), 0.0, 1.0))
@@ -275,9 +374,8 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             "all_hard": all_hard,
         })
         if root_w > 0.1:
-            waypoint_roots.append(torch.from_numpy(inb_root))
+            waypoint_roots.append(inb_root)
 
-    # 2. Parse optional floor path curve and determine total clip length.
     raw_path_curve = req.get("path_curve")
     path_curve = (
         raw_path_curve
@@ -295,7 +393,7 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
     )
 
     style_name = req.get("style", "None")
-    resolved_style = style_name if style_name in dataset_pkg.get("style_stats", {}) else None
+    resolved_style = style_name if style_name in dataset_meta.get("style_stats", {}) else None
     enable_chaining = bool(req.get("enable_chaining", True))
     max_total_frames = MAX_CHAINED_FRAMES if enable_chaining else model_max_frames
     requested_frames = int(req.get("frames", 0))
@@ -305,10 +403,10 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         num_frames = max(12, min(max_total_frames, requested_frames))
     else:
         num_frames = estimate_transition_frames(
-            torch.from_numpy(start_root),
-            torch.from_numpy(end_root),
+            start_root,
+            end_root,
             resolved_style,
-            dataset_pkg,
+            dataset_meta,
             min_frames=min_frames,
             max_frames=max_total_frames,
             fps=fps,
@@ -317,17 +415,16 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             path_dist_override_m=curve_dist_m,
         )
 
-    # 3. Resolve continuous masked motion style conditioning.
-    path_points = [start_root] + [w.numpy() for w in waypoint_roots] + [end_root]
+    path_points = [start_root] + waypoint_roots + [end_root]
     path_dist_m = (
         float(curve_dist_m)
         if curve_dist_m is not None
         else sum(math.hypot(float(b[0] - a[0]), float(b[2] - a[2])) for a, b in zip(path_points[:-1], path_points[1:]))
     )
-    axis_names = checkpoint.get("style_axis_names", dataset_pkg.get("style_axis_names", STYLE_AXIS_NAMES))
-    norm_stats = checkpoint.get("style_norm_stats") or dataset_pkg.get("style_norm_stats")
-    presets = checkpoint.get("style_presets") or dataset_pkg.get("style_presets", {})
-    style_vec, style_mask, style_summary = build_style_tensors_from_controls(
+    axis_names = ckpt_meta.get("style_axis_names", dataset_meta.get("style_axis_names", STYLE_AXIS_NAMES))
+    norm_stats = ckpt_meta.get("style_norm_stats") or dataset_meta.get("style_norm_stats")
+    presets = ckpt_meta.get("style_presets") or dataset_meta.get("style_presets", {})
+    style_vec, style_mask, style_summary = build_style_arrays_from_controls(
         axis_names=axis_names,
         norm_stats=norm_stats,
         presets=presets,
@@ -339,11 +436,9 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         path_dist_m=path_dist_m,
         duration_sec=float(num_frames) / fps,
         num_frames=num_frames,
-        device=device,
     )
     print(f"[DCC MotionStyle] {style_summary}")
 
-    # 4. Resolve arc-length in-between frames and track hard-locked keyframes for Foot-Lock IK.
     resolved_frames = resolve_inbetween_frames(start_root, end_root, parsed_inbetweens, num_frames, path_curve=path_curve)
     hard_locked_frames = [0]
     if end_all_hard:
@@ -353,7 +448,6 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         if item["all_hard"]:
             hard_locked_frames.append(target_f)
 
-    # 4b. Parse optional sparse 3D end-effector handles (1-based Blender frames -> 0-based [1, num_frames - 2]).
     effector_names = [n.lower() for n in EFFECTOR_NAMES]
     effector_name_to_idx = {name: idx for idx, name in enumerate(effector_names)}
     resolved_handles: List[dict] = []
@@ -390,9 +484,8 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             "weights": weights_arr,
         })
 
-    # 5. Generate single-window (<= 120f) or lookahead-chained motion (> 120f).
-    mean = checkpoint.get("mean", dataset_pkg["mean"]).to(device)
-    std = checkpoint.get("std", dataset_pkg["std"]).to(device)
+    mean = ckpt_meta.get("mean", dataset_meta["mean"])
+    std = ckpt_meta.get("std", dataset_meta["std"])
     chain_overlap = int(np.clip(req.get("chain_overlap", 4), 2, 8))
     chain_lookahead = int(np.clip(req.get("chain_lookahead", 24), 0, 40))
     auto_turn_path = bool(req.get("auto_turn_path", True))
@@ -426,9 +519,9 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         resolved_handles=resolved_handles,
         path_curve=path_curve,
         joint_names=joint_names,
+        window_noises=window_noises,
     )
 
-    # 6. Run global Smooth Boundary Easing + Foot-Lock IK once across the full stitched timeline.
     if bool(req.get("boundary_ease", True)):
         world_root_m, world_rots = apply_smooth_boundary_easing(
             world_root_m=world_root_m,
@@ -444,21 +537,20 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
             pred_contacts=pred_contacts,
             joint_names=joint_names,
             parents=parents,
-            offsets_m=offsets_m.cpu().numpy(),
+            offsets_m=offsets_m,
             foot_indices=foot_indices,
             locked_frames=tuple(sorted(set(hard_locked_frames))),
             blend_frames=4,
             fps=fps,
         )
 
-    # 7. Export BVH (optional when direct DCC keyframe baking is active).
     if write_bvh_file and out_bvh is not None:
-        write_bvh(
+        write_bvh_np(
             out_bvh,
-            dataset_pkg["header_text"],
-            dataset_pkg["channels"],
-            dataset_pkg["rot_orders"],
-            world_root_m / float(dataset_pkg["scale_to_m"]),
+            dataset_meta["header_text"],
+            dataset_meta["channels"],
+            dataset_meta["rot_orders"],
+            world_root_m / float(dataset_meta["scale_to_m"]),
             world_rots,
             frame_time=1.0 / fps,
         )
@@ -472,12 +564,14 @@ def run_inference_request(req: dict, cache: Optional[InferenceCache] = None) -> 
         "style": style_summary,
         "num_inbetweens": len(parsed_inbetweens),
         "num_handles": len(resolved_handles),
-        "device": device.type,
+        "backend": inbetweener.backend_name,
+        "device": inbetweener.device_label,
+        "provider": inbetweener.provider,
         "elapsed_ms": round(elapsed_ms, 1),
     }
     if bool(req.get("return_motion_data", False)):
         resp["motion"] = _pack_motion_payload(world_root_m, world_rots, joint_names, fps)
-    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary}) in {elapsed_ms:.0f}ms")
+    print(f"[DCC Infer] Generated {num_frames}f ({num_windows} window(s), style={style_summary}, {inbetweener.provider}) in {elapsed_ms:.0f}ms")
     return resp
 
 
@@ -493,19 +587,31 @@ def run_inference_from_json(request_path: Path) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DCC-agnostic inference CLI for Blender, Maya, etc.")
+    parser = argparse.ArgumentParser(description="Unified DCC-agnostic inference CLI (ONNX Runtime or PyTorch).")
     parser.add_argument("--request", type=Path, default=None, help="JSON request exported by a DCC UI")
-    parser.add_argument("--list_styles", action="store_true", help="Print JSON list of styles & joints in --data_pt")
-    parser.add_argument("--data_pt", type=Path, default=None, help="Preprocessed dataset .pt for --list_styles")
+    parser.add_argument("--model_dir", type=Path, default=None, help="Override folder containing model.onnx & model_meta.json")
+    parser.add_argument("--device", choices=("auto", "cpu", "dml", "cuda"), default=None, help="Override execution device")
+    parser.add_argument("--list_styles", action="store_true", help="Print JSON list of styles & joints")
+    parser.add_argument("--data_pt", type=Path, default=None, help="Dataset .pt or model_meta.json for --list_styles")
     args = parser.parse_args()
 
     if args.list_styles:
-        assert args.data_pt is not None, "--data_pt required with --list_styles"
-        print(json.dumps(list_dataset_metadata(args.data_pt)))
+        meta_src = args.data_pt or (args.model_dir / "model_meta.json" if args.model_dir else None)
+        assert meta_src is not None, "Provide --model_dir or --data_pt with --list_styles"
+        print(json.dumps(list_dataset_metadata(meta_src)))
         return
 
     assert args.request is not None, "Provide --request <path.json>"
-    run_inference_from_json(args.request)
+    req = json.loads(args.request.read_text(encoding="utf-8"))
+    if args.model_dir is not None:
+        req["model_dir"] = str(args.model_dir)
+    if args.device is not None:
+        req["device"] = args.device
+    resp = run_inference_request(req)
+    if req.get("response_json"):
+        response_path = Path(req["response_json"])
+        response_path.parent.mkdir(parents=True, exist_ok=True)
+        response_path.write_text(json.dumps(resp, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
