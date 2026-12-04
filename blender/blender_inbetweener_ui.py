@@ -11,15 +11,30 @@ bl_info = {
 import atexit
 import json
 import math
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Quaternion, Vector, geometry
 
-# Default workspace paths (editable in Settings tab).
-DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
+# Detect self-contained plug-and-play release layout (<addon>/runtime + <addon>/model + <addon>/inference).
+_ADDON_DIR = Path(__file__).resolve().parent
+_BUNDLED_PYTHON = _ADDON_DIR / "runtime" / "python.exe"
+_BUNDLED_MODEL_DIR = _ADDON_DIR / "model"
+_BUNDLED_WORKER = _ADDON_DIR / "inference" / "worker.py"
+IS_BUNDLED_RELEASE = (
+    _BUNDLED_PYTHON.exists()
+    and (_BUNDLED_MODEL_DIR / "model.onnx").exists()
+    and (_BUNDLED_MODEL_DIR / "model_meta.json").exists()
+    and _BUNDLED_WORKER.exists()
+)
+
+# Default developer workspace paths (auto-detected from repo root when run from source).
+_REPO_ROOT = _ADDON_DIR.parent if (_ADDON_DIR.parent / "inference" / "worker.py").exists() else _ADDON_DIR
+DEFAULT_PROJECT_DIR = str(_REPO_ROOT)
 DEFAULT_DATA_PT = r"data\full_100style_lafan_v2.pt"
 DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan_v2\best.pt"
 
@@ -156,6 +171,11 @@ class _WarmWorkerClient:
             raise FileNotFoundError(f"Missing worker script: {worker_script}")
 
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        worker_env = os.environ.copy()
+        if Path(python_exe).resolve() == _BUNDLED_PYTHON.resolve() if _BUNDLED_PYTHON.exists() else False:
+            # Isolate bundled embeddable Python from any host PYTHONPATH / user site-packages.
+            worker_env["PYTHONNOUSERSITE"] = "1"
+            worker_env.pop("PYTHONPATH", None)
         self.proc = subprocess.Popen(
             [python_exe, "-u", str(worker_script)],
             stdin=subprocess.PIPE,
@@ -164,6 +184,7 @@ class _WarmWorkerClient:
             text=True,
             bufsize=1,
             cwd=str(project_dir),
+            env=worker_env,
             creationflags=creation_flags,
         )
         self.config = cfg
@@ -177,7 +198,12 @@ class _WarmWorkerClient:
         if ready.get("status") != "ready":
             self.stop()
             raise RuntimeError(f"Unexpected worker handshake: {ready}")
-        self.status = "Ready (CUDA)" if ready.get("cuda_available") else "Ready (CPU)"
+        if ready.get("dml_available"):
+            self.status = "Ready (GPU)"
+        elif ready.get("cuda_available"):
+            self.status = "Ready (CUDA)"
+        else:
+            self.status = "Ready (CPU)"
 
     def request(self, python_exe: str, project_dir: str, payload: dict) -> dict:
         self.ensure_started(python_exe, project_dir)
@@ -204,23 +230,76 @@ _WORKER = _WarmWorkerClient()
 atexit.register(_WORKER.stop)
 
 
+def _resolve_runtime_config(s):
+    """Returns ``(python_exe, worker_dir, model_payload, error_msg)`` for bundled ONNX or developer mode."""
+    if IS_BUNDLED_RELEASE and not getattr(s, "use_custom_paths", False):
+        return (
+            str(_BUNDLED_PYTHON),
+            str(_ADDON_DIR),
+            {"model_dir": str(_BUNDLED_MODEL_DIR)},
+            None,
+        )
+
+    ckpt_path = _resolve_path(s.project_dir, s.ckpt_pt)
+    if ckpt_path.is_dir() and (ckpt_path / "model.onnx").exists() and (ckpt_path / "model_meta.json").exists():
+        return (s.python_exe, s.project_dir, {"model_dir": str(ckpt_path)}, None)
+    if ckpt_path.suffix.lower() == ".onnx" and ckpt_path.exists():
+        meta_path = _resolve_path(s.project_dir, s.data_pt)
+        if meta_path.suffix.lower() != ".json" or not meta_path.exists():
+            meta_path = ckpt_path.parent / "model_meta.json"
+        if not meta_path.exists():
+            return (s.python_exe, s.project_dir, {}, f"Missing model_meta.json for {ckpt_path}")
+        return (
+            s.python_exe,
+            s.project_dir,
+            {"model_onnx": str(ckpt_path), "meta_json": str(meta_path)},
+            None,
+        )
+
+    data_pt = _resolve_path(s.project_dir, s.data_pt)
+    if not data_pt.exists() or not ckpt_path.exists():
+        return (
+            s.python_exe,
+            s.project_dir,
+            {},
+            f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_path}",
+        )
+    return (
+        s.python_exe,
+        s.project_dir,
+        {"data_pt": str(data_pt), "ckpt_pt": str(ckpt_path)},
+        None,
+    )
+
+
+def _resolve_out_bvh_path(s) -> Path:
+    """Returns a writable BVH output path (avoids writing inside Blender's extension directory)."""
+    if IS_BUNDLED_RELEASE and not getattr(s, "use_custom_paths", False):
+        if s.save_bvh and bpy.data.filepath:
+            out_dir = Path(bpy.data.filepath).resolve().parent
+        else:
+            out_dir = Path(tempfile.gettempdir()) / "ml_inbetweener"
+    else:
+        out_dir = Path(s.project_dir) / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / "pred_blender.bvh"
+
+
 def _ensure_worker_warm(s) -> bool:
-    """Starts the persistent worker (if idle) and preloads dataset metadata + checkpoint once."""
+    """Starts the persistent worker (if idle) and preloads model metadata + weights once."""
     if _WORKER.is_alive():
         return True
-    data_pt = _resolve_path(s.project_dir, s.data_pt)
-    ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
-    if not data_pt.exists() or not ckpt_pt.exists():
-        s.last_status = "Set valid Dataset & Checkpoint in Settings"
+    python_exe, worker_dir, model_payload, err = _resolve_runtime_config(s)
+    if err:
+        s.last_status = "Set valid Model / Paths in Settings"
         return False
     try:
         resp = _WORKER.request(
-            s.python_exe,
-            s.project_dir,
+            python_exe,
+            worker_dir,
             {
                 "cmd": "preload",
-                "data_pt": str(data_pt),
-                "ckpt_pt": str(ckpt_pt),
+                **model_payload,
                 "device": s.worker_device.lower(),
             },
         )
@@ -862,19 +941,24 @@ class INBTW_Settings(bpy.types.PropertyGroup):
         default="POSES",
         update=_on_ui_tab_update,
     )
+    use_custom_paths: bpy.props.BoolProperty(
+        name="Custom / Developer Paths",
+        default=not IS_BUNDLED_RELEASE,
+        description="Override bundled ONNX engine with custom Python, ONNX folder, or PyTorch .pt paths",
+    )
     python_exe: bpy.props.StringProperty(
         name="Python",
         default=r"C:\Users\vince\AppData\Local\Microsoft\WindowsApps\python.exe",
-        description="Python executable with PyTorch + CUDA installed",
+        description="Python executable with ONNX Runtime or PyTorch installed",
     )
     project_dir: bpy.props.StringProperty(name="Project Dir", default=DEFAULT_PROJECT_DIR, subtype="DIR_PATH")
-    data_pt: bpy.props.StringProperty(name="Dataset (.pt)", default=DEFAULT_DATA_PT)
-    ckpt_pt: bpy.props.StringProperty(name="Checkpoint (.pt)", default=DEFAULT_CKPT_PT)
+    data_pt: bpy.props.StringProperty(name="Dataset / Meta", default=DEFAULT_DATA_PT)
+    ckpt_pt: bpy.props.StringProperty(name="Model (.onnx/.pt)", default=DEFAULT_CKPT_PT)
     worker_device: bpy.props.EnumProperty(
         name="Worker Device",
         items=[
-            ("AUTO", "Auto (CUDA)", "Use CUDA GPU if available (~180 MB VRAM)"),
-            ("CPU", "CPU Only", "Run inference on CPU (leaves 100% of GPU VRAM free for training)"),
+            ("AUTO", "Auto (GPU)", "Use GPU acceleration if available (DirectML / CUDA)"),
+            ("CPU", "CPU Only", "Run inference on CPU (leaves 100% of GPU VRAM free)"),
         ],
         default="AUTO",
     )
@@ -1103,6 +1187,7 @@ class INBTW_OT_SpawnPoseRig(bpy.types.Operator):
     def execute(self, context):
         s = context.scene.inbetweener_settings
         candidates = [
+            _BUNDLED_MODEL_DIR / "reference_rig.bvh",
             _resolve_path(s.project_dir, r"outputs\pose_a.bvh"),
             _resolve_path(s.project_dir, r"data\phase1_roundtrip_check.bvh"),
             _resolve_path(s.project_dir, r"100STYLE\Neutral\Neutral_FW.bvh"),
@@ -1520,8 +1605,7 @@ def _extract_handles_payload(context, s, handle_range=None) -> list:
 def _build_inference_request(
     context,
     s,
-    data_pt: Path,
-    ckpt_pt: Path,
+    model_payload: dict,
     out_bvh: Path,
     write_bvh: bool,
     start_pose: dict,
@@ -1535,8 +1619,7 @@ def _build_inference_request(
     handle_range=None,
 ) -> dict:
     request_data = {
-        "data_pt": str(data_pt),
-        "ckpt_pt": str(ckpt_pt),
+        **model_payload,
         "out_bvh": str(out_bvh),
         "write_bvh": bool(write_bvh),
         "return_motion_data": True,
@@ -1695,7 +1778,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
         self._pending_conflicts = []
         _tag_view3d_redraw(context)
 
-    def _run_range_regen(self, context, s, data_pt: Path, ckpt_pt: Path, out_bvh: Path):
+    def _run_range_regen(self, context, s, python_exe: str, worker_dir: str, model_payload: dict, out_bvh: Path):
         scene = context.scene
         gen_obj = bpy.data.objects.get("Generated_Motion")
         if gen_obj is None or gen_obj.type != "ARMATURE":
@@ -1760,8 +1843,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
         request_data = _build_inference_request(
             context=context,
             s=s,
-            data_pt=data_pt,
-            ckpt_pt=ckpt_pt,
+            model_payload=model_payload,
             out_bvh=out_bvh,
             write_bvh=False,
             start_pose=start_pose,
@@ -1777,8 +1859,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         try:
             resp = _WORKER.request(
-                s.python_exe,
-                s.project_dir,
+                python_exe,
+                worker_dir,
                 {"cmd": "infer", "request": request_data},
             )
         except Exception as exc:
@@ -1805,16 +1887,11 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
     def execute(self, context):
         s = context.scene.inbetweener_settings
-        proj = Path(s.project_dir)
-        data_pt = _resolve_path(s.project_dir, s.data_pt)
-        ckpt_pt = _resolve_path(s.project_dir, s.ckpt_pt)
-        out_dir = proj / "outputs"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_bvh = out_dir / "pred_blender.bvh"
-
-        if not data_pt.exists() or not ckpt_pt.exists():
-            self.report({"ERROR"}, f"Missing dataset or checkpoint:\n{data_pt}\n{ckpt_pt}")
+        python_exe, worker_dir, model_payload, err = _resolve_runtime_config(s)
+        if err:
+            self.report({"ERROR"}, err)
             return {"CANCELLED"}
+        out_bvh = _resolve_out_bvh_path(s)
 
         if self.increment_seed:
             s.seed = (int(s.seed) + 1) % 1000000
@@ -1827,7 +1904,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         if s.use_regen_range:
-            return self._run_range_regen(context, s, data_pt, ckpt_pt, out_bvh)
+            return self._run_range_regen(context, s, python_exe, worker_dir, model_payload, out_bvh)
 
         if s.start_armature is None or s.end_armature is None:
             self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons in the Poses tab.")
@@ -1867,8 +1944,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
         request_data = _build_inference_request(
             context=context,
             s=s,
-            data_pt=data_pt,
-            ckpt_pt=ckpt_pt,
+            model_payload=model_payload,
             out_bvh=out_bvh,
             write_bvh=bool(s.save_bvh or not reuse_existing),
             start_pose=start_pose,
@@ -1882,8 +1958,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         try:
             resp = _WORKER.request(
-                s.python_exe,
-                s.project_dir,
+                python_exe,
+                worker_dir,
                 {"cmd": "infer", "request": request_data},
             )
         except Exception as exc:
@@ -2545,9 +2621,15 @@ def _draw_tab_settings(layout, s):
         crow.prop(s, "chain_overlap")
 
     pbox = layout.box()
-    pbox.label(text="Model & Paths", icon="FILE_FOLDER")
-    for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt", "worker_device"):
-        pbox.prop(s, prop)
+    pbox.label(text="Engine & Model", icon="FILE_FOLDER")
+    pbox.prop(s, "worker_device")
+    if IS_BUNDLED_RELEASE:
+        if not s.use_custom_paths:
+            pbox.label(text="Bundled ONNX Engine (Ready)", icon="CHECKMARK")
+        pbox.prop(s, "use_custom_paths")
+    if not IS_BUNDLED_RELEASE or s.use_custom_paths:
+        for prop in ("python_exe", "project_dir", "data_pt", "ckpt_pt"):
+            pbox.prop(s, prop)
     pbox.prop(s, "save_bvh")
     if _WORKER.is_alive():
         pbox.operator("inbetweener.stop_worker", icon="CANCEL")

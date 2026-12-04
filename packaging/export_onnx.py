@@ -471,6 +471,17 @@ def export_checkpoint_to_onnx(
     meta["source_ckpt"] = ckpt_path.name
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
+    # Emit a tiny 1-frame neutral rest-pose BVH so plug-and-play DCC plugins can spawn a reference rig offline.
+    if "header_text" in meta and "channels" in meta:
+        total_ch = sum(len(ch) for ch in meta["channels"])
+        fps = float(meta.get("fps", 30.0))
+        ref_bvh_path = out_dir / "reference_rig.bvh"
+        zero_row = " ".join("0.00000" for _ in range(total_ch))
+        ref_bvh_path.write_text(
+            meta["header_text"].rstrip() + f"\nMOTION\nFrames: 1\nFrame Time: {1.0 / fps:.7f}\n{zero_row}\n",
+            encoding="utf-8",
+        )
+
     onnx_mb = onnx_path.stat().st_size / (1024 * 1024)
     meta_kb = meta_path.stat().st_size / 1024
     print(f"[Export] Wrote {onnx_path} ({onnx_mb:.2f} MB) and {meta_path} ({meta_kb:.1f} KB) in {time.perf_counter() - t0:.1f}s")
