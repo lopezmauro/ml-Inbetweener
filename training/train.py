@@ -14,8 +14,11 @@ from core.model import KeyframeInbetweener
 from core.motion_style import (
     STYLE_AXIS_NAMES,
     aggregate_per_frame_style_features,
+    compute_rest_leg_length,
     norm_stats_to_device,
     normalize_style_features,
+    recompute_upper_body_signals_gpu,
+    resolve_skeleton_groups,
     sample_per_frame_style_mask,
 )
 from training.losses import compute_losses
@@ -121,6 +124,13 @@ def load_training_dataset(data_pt: Path, device: torch.device, balance_movements
         "std": std_cpu.to(device),
         "parents": pkg["parents"],
         "joint_names": pkg["joint_names"],
+        "skeleton_groups": resolve_skeleton_groups(pkg["joint_names"]),
+        "rest_leg_length": float(
+            pkg.get(
+                "rest_leg_length",
+                compute_rest_leg_length(pkg["parents"], pkg["offsets_m"].cpu().numpy(), pkg["joint_names"]),
+            )
+        ),
         "offsets_m": pkg["offsets_m"].to(device),
         "foot_indices": pkg["foot_indices"],
         "fps": float(pkg.get("fps", 30.0)),
@@ -156,8 +166,6 @@ def train_one_epoch(
     else:
         perm = torch.randperm(num_train, device=train_raw.device)
 
-    arm_axis_idx = data["style_axis_names"].index("arm_energy") if "arm_energy" in data["style_axis_names"] else -1
-    lean_axis_idx = data["style_axis_names"].index("torso_lean") if "torso_lean" in data["style_axis_names"] else -1
     clip_z = float(data["style_norm_stats"].get("clip_z", 3.0))
     epoch_loss = 0.0
 
@@ -189,21 +197,25 @@ def train_one_epoch(
 
         optimizer.zero_grad(set_to_none=True)
         batch_signals = train_signals[batch_ids].to(device, non_blocking=True)
+        # Recompute upper-body signals on augmented clips so arm_energy / arm_spread / torso_lean stay decoupled from legs.
+        if cur_aug_prob > 0.0:
+            was_aug = (clean_raw - clean_raw_orig).abs().amax(dim=(1, 2)) > 1e-5
+            if was_aug.any():
+                batch_signals = recompute_upper_body_signals_gpu(
+                    batch_signals,
+                    clean_raw,
+                    was_aug,
+                    data["parents"],
+                    data["offsets_m"],
+                    data["skeleton_groups"],
+                    data["rest_leg_length"],
+                    fps=data["fps"],
+                )
         # ~1s locally-smoothed per-frame style curves (B, N, K) so transitions (walk->crouch->sprint) stay crisp.
         raw_feats, valid_mask, local_speed = aggregate_per_frame_style_features(
             batch_signals, frame_pad_mask=frame_pad_mask, fps=data["fps"]
         )
         style_vec = normalize_style_features(raw_feats, valid_mask, local_speed, data["style_norm_stats"])
-
-        # Mask upper-body style axes whenever synthetic pose augmentation edited upper-body joints.
-        if cur_aug_prob > 0.0 and (arm_axis_idx >= 0 or lean_axis_idx >= 0):
-            was_aug = (clean_raw - clean_raw_orig).abs().amax(dim=(1, 2)) > 1e-5
-            if was_aug.any():
-                valid_mask = valid_mask.clone()
-                if arm_axis_idx >= 0:
-                    valid_mask[was_aug, :, arm_axis_idx] = False
-                if lean_axis_idx >= 0:
-                    valid_mask[was_aug, :, lean_axis_idx] = False
 
         style_mask = sample_per_frame_style_mask(
             valid_mask, cfg_drop_prob=effective_cfg_drop, sparse_prob=0.25, subset_prob=0.30
@@ -423,7 +435,7 @@ def main() -> None:
     )
 
     optimizer = torch.optim.AdamW(inbetweener.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     num_train = len(data["train_motions_raw"])

@@ -25,6 +25,7 @@ from core.motion_style import (
     FAST_FORWARD_STYLES,
     FRAME_SIGNAL_NAMES,
     STYLE_AXIS_NAMES,
+    THEATRICAL_OUTLIER_STYLES,
     aggregate_per_frame_style_features,
     aggregate_raw_style_features,
     compute_rest_leg_length,
@@ -292,46 +293,66 @@ def main():
         )
 
         window_starts = list(range(0, len(root_pos_m) - args.window + 1, args.stride))
-        valid_starts: List[int] = []
+        valid_windows: List[Tuple[int, float]] = []  # (win_start, floor_y_shift)
         for win_start in window_starts:
             win_end = win_start + args.window
+            y_shift = 0.0
             if is_lafan:
-                # Keep flat-ground locomotion, deep crouches (>=0.42m), & ground jumps (<=1.35m);
-                # reject stairs/platforms where the lowest foot stays elevated (>0.15m) over any 1s slice.
-                win_y = root_pos_m[win_start:win_end, 1]
-                if float(win_y.min()) < 0.42 or float(win_y.max()) > 1.35:
-                    lafan_skipped_windows += 1
-                    continue
+                # Keep flat-ground locomotion, deep crouches (>=0.40m above local floor), & ground jumps (<=1.35m);
+                # reject stairs/ramps where the lowest foot shifts by >0.12m across 1s slices.
                 win_foot_y = world_pos_np[win_start:win_end, foot_indices, 1].min(axis=-1)
                 slice_mins = [float(s.min()) for s in np.array_split(win_foot_y, 4)]
-                if max(slice_mins) > 0.15:
+                if (max(slice_mins) - min(slice_mins)) > 0.12:
                     lafan_skipped_windows += 1
                     continue
-            valid_starts.append(win_start)
+                win_floor_y = float(np.percentile(win_foot_y, 2.0))
+                rel_hip_y = root_pos_m[win_start:win_end, 1] - win_floor_y
+                if float(rel_hip_y.min()) < 0.40 or float(rel_hip_y.max()) > 1.35:
+                    lafan_skipped_windows += 1
+                    continue
+                if abs(win_floor_y - 0.015) > 0.02:
+                    y_shift = win_floor_y - 0.015
+            valid_windows.append((win_start, y_shift))
 
-        if not valid_starts:
+        if not valid_windows:
             continue
-        val_split_idx = max(1, int(len(valid_starts) * 0.9))
+        val_split_idx = max(1, int(len(valid_windows) * 0.9))
 
-        for win_idx, win_start in enumerate(valid_starts):
+        for win_idx, (win_start, y_shift) in enumerate(valid_windows):
             win_end = win_start + args.window
+            win_root = root_pos_m[win_start:win_end].copy()
+            win_wp = world_pos_np[win_start:win_end]
+            win_contacts = contacts[win_start:win_end]
+            win_signals = clip_frame_signals[win_start:win_end]
+            if y_shift != 0.0:
+                win_root[:, 1] -= y_shift
+                win_wp = win_wp.copy()
+                win_wp[:, :, 1] -= y_shift
+                win_contacts = compute_foot_contacts(win_wp, foot_indices, fps=30.0)
+                win_signals = win_signals.copy()
+                win_signals[:, 3] = win_root[:, 1] / max(rest_leg_length, 0.5)
+                win_la_y = win_wp[:, int(skel["left_ankle"]), 1]
+                win_ra_y = win_wp[:, int(skel["right_ankle"]), 1]
+                win_ank_floor = float(np.percentile(np.concatenate([win_la_y, win_ra_y]), 2.0))
+                win_signals[:, 9] = np.maximum(win_la_y, win_ra_y) - win_ank_floor
+
             canon_root_pos, canon_local_rots = canonicalize_clip(
-                root_pos_m[win_start:win_end],
+                win_root,
                 local_rots[win_start:win_end],
-                world_pos_np[win_start:win_end],
+                win_wp,
                 left_hip_idx,
                 right_hip_idx,
             )
             rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_local_rots)).numpy().reshape(args.window, -1)
-            window_features = np.concatenate([canon_root_pos, rot6d_flat, contacts[win_start:win_end]], axis=-1)
+            window_features = np.concatenate([canon_root_pos, rot6d_flat, win_contacts], axis=-1)
             windows_list.append(window_features)
-            frame_signals_list.append(clip_frame_signals[win_start:win_end].astype(np.float16))
+            frame_signals_list.append(win_signals.astype(np.float16))
             style_ids.append(style_to_id[style_name])
             movement_ids.append(movement_to_id[movement])
             val_mask.append(win_idx >= val_split_idx)
 
     if lafan_skipped_windows > 0:
-        print(f"[LAFAN1 Filter] Skipped {lafan_skipped_windows} elevated-platform / floor-crawl windows (kept HipY in [0.42, 1.35]m).")
+        print(f"[LAFAN1 Filter] Skipped {lafan_skipped_windows} stairs/ramp/floor-crawl windows (kept flat HipY in [0.40, 1.35]m).")
 
     motions = torch.from_numpy(np.stack(windows_list, axis=0))  # (M, N, D)
     frame_style_signals = torch.from_numpy(np.stack(frame_signals_list, axis=0))  # (M, N, S) float16
@@ -339,24 +360,41 @@ def main():
     movement_ids_tensor = torch.tensor(movement_ids, dtype=torch.long)
     is_val = torch.tensor(val_mask, dtype=torch.bool)
 
-    # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames.
+    # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames,
+    # excluding theatrical 100STYLE gimmicks from baseline stats (while keeping them in training).
+    outlier_style_ids = {
+        sid for name, sid in style_to_id.items() if name in THEATRICAL_OUTLIER_STYLES
+    }
     train_sig_all = frame_style_signals[~is_val]
+    train_sids_all = style_ids_tensor[~is_val]
+    train_clean_win = torch.tensor(
+        [int(sid) not in outlier_style_ids for sid in train_sids_all.tolist()], dtype=torch.bool
+    )
     fit_raw_chunks: List[torch.Tensor] = []
     fit_val_chunks: List[torch.Tensor] = []
     fit_spd_chunks: List[torch.Tensor] = []
+    fit_clean_chunks: List[torch.Tensor] = []
     sample_step = max(1, (len(train_sig_all) * 8) // 60000)
     with torch.no_grad():
         for i in range(0, len(train_sig_all), 512):
             rf_b, vm_b, sp_b = aggregate_per_frame_style_features(train_sig_all[i : i + 512], fps=30.0)
+            cl_b = train_clean_win[i : i + 512].unsqueeze(1).expand(rf_b.shape[0], rf_b.shape[1])
             fit_raw_chunks.append(rf_b[:, ::15].reshape(-1, rf_b.shape[-1])[::sample_step])
             fit_val_chunks.append(vm_b[:, ::15].reshape(-1, vm_b.shape[-1])[::sample_step])
             fit_spd_chunks.append(sp_b[:, ::15].reshape(-1)[::sample_step])
+            fit_clean_chunks.append(cl_b[:, ::15].reshape(-1)[::sample_step])
+    fit_clean_mask = torch.cat(fit_clean_chunks, dim=0)
+    print(
+        f"[Style Stats Fit] Using {int(fit_clean_mask.sum())}/{len(fit_clean_mask)} non-theatrical train slices "
+        f"(excluded {len(outlier_style_ids)} theatrical outlier styles from normalization baselines)."
+    )
     style_norm_stats = fit_style_norm_stats(
         torch.cat(fit_raw_chunks, dim=0),
         torch.cat(fit_val_chunks, dim=0),
         torch.cat(fit_spd_chunks, dim=0),
         num_knots=20,
         kernel_sigma_mps=0.22,
+        sample_mask=fit_clean_mask,
     )
 
     # Precompute clip-level normalized summaries in chunks (keeps peak RAM tiny on full 100STYLE+LAFAN1).

@@ -1,22 +1,23 @@
-"""Continuous, animation-derived motion style representation.
+"""Continuous, animation-derived motion style representation (v2, 12 axes).
 
-Extracts 11 interpretable, physical motion style axes directly from 3D skeleton
+Extracts 12 interpretable, physical motion style axes directly from 3D skeleton
 kinematics (no arbitrary discrete style IDs):
 
 Primary Animator Controls (7):
-  0. body_energy  : Leg & torso angular drive (speed-residualized)
-  1. arm_energy   : Arm swing / upper-limb activity (speed-residualized)
-  2. bounce       : Vertical pelvis spring / oscillation (speed-residualized)
-  3. stiffness    : Fluid/smooth <-> snappy/stiff dimensionless sharpness (speed-residualized)
-  4. sway         : Straight/rigid <-> rolling hip & shoulder swagger (speed-residualized)
-  5. crouch       : Low/sneaky <-> tall/upright hip height ratio (geometric posture)
+  0. body_energy  : Cadence-balanced leg & torso angular drive (log, speed-residualized)
+  1. arm_energy   : Arm swing / upper-limb activity (log, speed-residualized)
+  2. bounce       : Vertical pelvis spring / oscillation (log, speed-residualized)
+  3. stiffness    : Cadence-corrected timing sharpness (- smooth/fluid, + snappy/abrupt)
+  4. sway         : Pitch-invariant shoulder-vs-hip twist & roll swagger (log, speed-residualized)
+  5. crouch       : Log-compressed pelvis height ratio (- deep stealth crouch, + tall/on-toes)
   6. step_size    : Small/quick steps <-> long/loping strides (speed-residualized cadence)
 
-Advanced Controls (4):
+Advanced Controls (5):
   7. torso_lean   : Leaned back <-> hunched/bent forward spine pitch (geometric posture)
-  8. foot_lift    : Shuffling/dragging <-> high-knee foot clearance (speed-residualized)
-  9. stance_width : Narrow/tightrope <-> wide/heavyset ankle separation (geometric posture)
+  8. foot_lift    : Shuffling/dragging <-> high-knee foot clearance (log, speed-residualized)
+  9. stance_width : Narrow/tightrope <-> wide/heavyset ankle separation (log, geometric posture)
  10. asymmetry    : Signed L/R limp (-1 favor left, 0 symmetric, +1 favor right)
+ 11. arm_spread   : Tucked/close to torso <-> outstretched/wide arm span (geometric posture)
 
 Per-frame scalar signals are saved during preprocessing so variable-length
 training crops [0 : clip_length] aggregate exact sub-clip statistics on GPU.
@@ -28,7 +29,7 @@ from scipy.spatial.transform import Rotation
 import torch
 import torch.nn.functional as F
 
-# Canonical 11-axis ordering shared across preprocessing, training, inference, and DCC UI.
+# Canonical 12-axis ordering shared across preprocessing, training, inference, and DCC UI.
 STYLE_AXIS_NAMES: List[str] = [
     "body_energy",
     "arm_energy",
@@ -41,6 +42,7 @@ STYLE_AXIS_NAMES: List[str] = [
     "foot_lift",
     "stance_width",
     "asymmetry",
+    "arm_spread",
 ]
 
 # Axes normalized relative to a smooth baseline curve f(speed) so walk <-> run
@@ -57,6 +59,40 @@ SPEED_RESIDUALIZED_AXES: Tuple[str, ...] = (
 )
 SPEED_RESIDUALIZED_MASK: List[bool] = [name in SPEED_RESIDUALIZED_AXES for name in STYLE_AXIS_NAMES]
 
+# Theatrical non-locomotion 100STYLE styles kept in training data but excluded when fitting
+# normalization baselines so extreme gimmicks never skew normal locomotion sliders.
+THEATRICAL_OUTLIER_STYLES = frozenset({
+    "Aeroplane",
+    "ArmsAboveHead",
+    "BeatChest",
+    "Chicken",
+    "Dinosaur",
+    "Flapping",
+    "FlickLegs",
+    "HandsBetweenLegs",
+    "KarateChop",
+    "Kick",
+    "LawnMower",
+    "LeftHop",
+    "Morris",
+    "Punch",
+    "RightHop",
+    "Roadrunner",
+    "Rocket",
+    "SpinAntiClock",
+    "SpinClock",
+    "Star",
+    "Superman",
+    "Sweep",
+    "Swimming",
+    "SwingArmsRound",
+    "SwingShoulders",
+    "Teapot",
+    "TwoFootJump",
+    "Waving",
+    "WhirlArms",
+})
+
 # Per-frame raw kinematic signals stored in .pt (float16) for exact sub-clip aggregation.
 FRAME_SIGNAL_NAMES: List[str] = [
     "root_speed",          # 0: horizontal root speed (m/s)
@@ -65,8 +101,8 @@ FRAME_SIGNAL_NAMES: List[str] = [
     "root_y_norm",         # 3: pelvis Y / rest_leg_length
     "all_ang_vel",         # 4: RMS full-body angular velocity (rad/s)
     "all_ang_acc",         # 5: RMS full-body angular acceleration (rad/s^2)
-    "pelvis_roll",         # 6: signed pelvis lateral roll in heading frame (rad)
-    "chest_rel_yaw",       # 7: signed chest-vs-pelvis twist yaw (rad)
+    "pelvis_roll",         # 6: lateral hip-line roll arcsin(hip_left_unit.y) (rad)
+    "chest_rel_yaw",       # 7: pitch-invariant shoulder-vs-hip twist around spine axis (rad)
     "torso_pitch",         # 8: signed forward spine pitch (rad, + = bent forward)
     "swing_foot_clear",    # 9: max(L_ankle_y, R_ankle_y) - floor_y (m)
     "stance_width",        # 10: lateral ankle separation |(L-R) . right| (m)
@@ -74,6 +110,8 @@ FRAME_SIGNAL_NAMES: List[str] = [
     "right_touchdown",     # 12: debounced right foot touchdown impulse (0 or 1)
     "lr_asym_vel",         # 13: (L_leg_vel - R_leg_vel) / (L_leg_vel + R_leg_vel + 0.5)
     "lr_asym_height",      # 14: (L_ankle_y - R_ankle_y) (m)
+    "shoulder_roll",       # 15: lateral shoulder-line roll arcsin(sh_left_unit.y) (rad)
+    "arm_spread",          # 16: mean wrist distance from torso midpoint / rest_leg_length
 ]
 
 NUM_STYLE_AXES = len(STYLE_AXIS_NAMES)
@@ -163,6 +201,11 @@ def resolve_skeleton_groups(joint_names: Sequence[str]) -> Dict[str, object]:
     chest_candidates = [i for i, s in enumerate(low_names) if "chest" in s or "spine" in s]
     chest_top = chest_candidates[-1] if chest_candidates else min(1, len(joint_names) - 1)
 
+    left_shoulder = _first_match(lambda s: "left" in s and ("shoulder" in s or "upperarm" in s or "arm" in s), chest_top)
+    right_shoulder = _first_match(lambda s: "right" in s and ("shoulder" in s or "upperarm" in s or "arm" in s), chest_top)
+    left_wrist = _first_match(lambda s: "left" in s and ("wrist" in s or "hand" in s), left_shoulder)
+    right_wrist = _first_match(lambda s: "right" in s and ("wrist" in s or "hand" in s), right_shoulder)
+
     return {
         "arm_idx": arm_idx,
         "body_idx": body_idx,
@@ -172,6 +215,10 @@ def resolve_skeleton_groups(joint_names: Sequence[str]) -> Dict[str, object]:
         "right_hip": right_hip,
         "left_ankle": left_ankle,
         "right_ankle": right_ankle,
+        "left_shoulder": left_shoulder,
+        "right_shoulder": right_shoulder,
+        "left_wrist": left_wrist,
+        "right_wrist": right_wrist,
         "chest_top": chest_top,
     }
 
@@ -251,6 +298,10 @@ def extract_clip_frame_signals(
     right_hip = int(groups["right_hip"])
     left_ankle = int(groups["left_ankle"])
     right_ankle = int(groups["right_ankle"])
+    left_shoulder = int(groups["left_shoulder"])
+    right_shoulder = int(groups["right_shoulder"])
+    left_wrist = int(groups["left_wrist"])
+    right_wrist = int(groups["right_wrist"])
     chest_top = int(groups["chest_top"])
 
     # 1. Horizontal root speed (m/s).
@@ -276,42 +327,48 @@ def extract_clip_frame_signals(
     fwd[:, 1] = 0.0
     fwd_norm = np.linalg.norm(fwd, axis=-1, keepdims=True)
     fwd = np.where(fwd_norm > 1e-5, fwd / np.maximum(fwd_norm, 1e-5), np.array([0.0, 0.0, 1.0], dtype=np.float32))
-    # Right-handed Y-up: right_vec = cross(up, fwd) points toward character's +left (or -right); sign is consistent.
+    # Right-handed Y-up: left_horiz = cross(up, fwd) points toward character's +left.
     left_horiz = np.cross(up, fwd)
 
     # 4. Pelvis height ratio (crouch/height) and torso forward pitch.
-    root_y_norm = root_pos_m[:, 1] / max(rest_leg_length, 0.5)
+    leg_scale = max(rest_leg_length, 0.5)
+    root_y_norm = root_pos_m[:, 1] / leg_scale
     spine_vec = world_pos_m[:, chest_top] - world_pos_m[:, 0]
     spine_fwd = np.sum(spine_vec * fwd, axis=-1)
     spine_up = np.maximum(spine_vec[:, 1], 1e-4)
     torso_pitch = np.arctan2(spine_fwd, spine_up)  # + = bent forward, - = leaned back
 
-    # 5. Dynamic pelvis roll & chest-vs-pelvis relative twist yaw (for swagger/sway).
-    pelvis_up = world_rots[:, 0, :, 1]  # local +Y axis of hips in world space
-    pelvis_roll = np.arcsin(np.clip(np.sum(pelvis_up * left_horiz, axis=-1), -1.0, 1.0))
+    # 5. Pitch-invariant pelvis/shoulder lateral roll & shoulder-vs-hip counter-twist around spine axis.
+    hip_left_unit = hip_left_vec / np.maximum(np.linalg.norm(hip_left_vec, axis=-1, keepdims=True), 1e-5)
+    pelvis_roll = np.arcsin(np.clip(hip_left_unit[:, 1], -1.0, 1.0))
 
-    # Relative rotation from Hips to top Chest in horizontal plane gives torso counter-twist.
-    chest_fwd = world_rots[:, chest_top, :, 2].copy()
-    chest_fwd[:, 1] = 0.0
-    cf_norm = np.linalg.norm(chest_fwd, axis=-1, keepdims=True)
-    chest_fwd = np.where(cf_norm > 1e-5, chest_fwd / np.maximum(cf_norm, 1e-5), fwd)
-    pelvis_fwd = world_rots[:, 0, :, 2].copy()
-    pelvis_fwd[:, 1] = 0.0
-    pf_norm = np.linalg.norm(pelvis_fwd, axis=-1, keepdims=True)
-    pelvis_fwd = np.where(pf_norm > 1e-5, pelvis_fwd / np.maximum(pf_norm, 1e-5), fwd)
-    # Signed angle from pelvis_fwd to chest_fwd around +Y.
-    cross_y = pelvis_fwd[:, 2] * chest_fwd[:, 0] - pelvis_fwd[:, 0] * chest_fwd[:, 2]
-    dot_xz = np.sum(pelvis_fwd * chest_fwd, axis=-1)
-    chest_rel_yaw = np.arctan2(cross_y, np.clip(dot_xz, -1.0, 1.0))
+    sh_left_vec = world_pos_m[:, left_shoulder] - world_pos_m[:, right_shoulder]
+    sh_left_unit = sh_left_vec / np.maximum(np.linalg.norm(sh_left_vec, axis=-1, keepdims=True), 1e-5)
+    shoulder_roll = np.arcsin(np.clip(sh_left_unit[:, 1], -1.0, 1.0))
 
-    # 6. Foot clearance & lateral stance width.
+    spine_axis = spine_vec / np.maximum(np.linalg.norm(spine_vec, axis=-1, keepdims=True), 1e-5)
+    hip_perp = hip_left_unit - np.sum(hip_left_unit * spine_axis, axis=-1, keepdims=True) * spine_axis
+    hip_perp = hip_perp / np.maximum(np.linalg.norm(hip_perp, axis=-1, keepdims=True), 1e-5)
+    sh_perp = sh_left_unit - np.sum(sh_left_unit * spine_axis, axis=-1, keepdims=True) * spine_axis
+    sh_perp = sh_perp / np.maximum(np.linalg.norm(sh_perp, axis=-1, keepdims=True), 1e-5)
+    twist_sin = np.sum(np.cross(hip_perp, sh_perp) * spine_axis, axis=-1)
+    twist_cos = np.clip(np.sum(hip_perp * sh_perp, axis=-1), -1.0, 1.0)
+    chest_rel_yaw = np.arctan2(twist_sin, twist_cos)
+
+    # 6. Arm spread: mean wrist distance from torso midpoint normalized by leg length.
+    torso_mid = 0.5 * (world_pos_m[:, 0] + world_pos_m[:, chest_top])
+    l_wrist_dist = np.linalg.norm(world_pos_m[:, left_wrist] - torso_mid, axis=-1)
+    r_wrist_dist = np.linalg.norm(world_pos_m[:, right_wrist] - torso_mid, axis=-1)
+    arm_spread = (0.5 * (l_wrist_dist + r_wrist_dist)) / leg_scale
+
+    # 7. Foot clearance & lateral stance width.
     left_ankle_pos = world_pos_m[:, left_ankle]
     right_ankle_pos = world_pos_m[:, right_ankle]
     floor_y = float(np.percentile(np.concatenate([left_ankle_pos[:, 1], right_ankle_pos[:, 1]]), 2.0))
     swing_foot_clear = np.maximum(left_ankle_pos[:, 1], right_ankle_pos[:, 1]) - floor_y
     stance_width = np.abs(np.sum((left_ankle_pos - right_ankle_pos) * left_horiz, axis=-1))
 
-    # 7. Left & right foot contacts + debounced touchdown impulses.
+    # 8. Left & right foot contacts + debounced touchdown impulses.
     left_cols = [c for c, j in enumerate(foot_indices) if "left" in joint_names[j].lower()]
     right_cols = [c for c, j in enumerate(foot_indices) if "right" in joint_names[j].lower()]
     left_ankle_cols = [c for c in left_cols if "ankle" in joint_names[foot_indices[c]].lower() or "foot" in joint_names[foot_indices[c]].lower()] or left_cols
@@ -323,7 +380,7 @@ def extract_clip_frame_signals(
     left_td = _debounced_touchdowns(left_planted, min_gap)
     right_td = _debounced_touchdowns(right_planted, min_gap)
 
-    # 8. Signed L/R asymmetry signals (- = left leg slower/lower/dragged, + = right leg slower/lower/dragged).
+    # 9. Signed L/R asymmetry signals (- = left leg slower/lower/dragged, + = right leg slower/lower/dragged).
     left_leg_vel = np.sqrt(np.mean(ang_speed[:, left_leg_idx] ** 2, axis=-1))
     right_leg_vel = np.sqrt(np.mean(ang_speed[:, right_leg_idx] ** 2, axis=-1))
     lr_asym_vel = (left_leg_vel - right_leg_vel) / (left_leg_vel + right_leg_vel + 0.5)
@@ -346,25 +403,115 @@ def extract_clip_frame_signals(
             right_td,
             lr_asym_vel,
             lr_asym_height,
+            shoulder_roll,
+            arm_spread,
         ],
         axis=-1,
     ).astype(np.float32)
     return signals
 
 
+@torch.no_grad()
+def recompute_upper_body_signals_gpu(
+    batch_signals: torch.Tensor,          # (B, N, NUM_FRAME_SIGNALS) float16/float32 (modified in-place on aug_mask)
+    clean_raw: torch.Tensor,              # (B, N, D_flat) unnormalized augmented clips
+    aug_mask: torch.Tensor,               # (B,) bool mask of clips edited by upper-body augmentation
+    parents: Sequence[int],
+    offsets_m: torch.Tensor,              # (J, 3) on device
+    groups: Dict[str, object],
+    rest_leg_length: float,
+    fps: float = 30.0,
+) -> torch.Tensor:
+    """Recomputes arm/torso kinematic signals on GPU for augmented clips so arm_energy & arm_spread stay decoupled."""
+    if not aug_mask.any():
+        return batch_signals
+
+    from core.bvh_io import forward_kinematics, rot6d_to_mat
+
+    out = batch_signals.clone()
+    sub = clean_raw[aug_mask].float()
+    num_joints = len(parents)
+    root_pos = sub[:, :, :3]
+    local_rots = rot6d_to_mat(sub[:, :, 3 : 3 + 6 * num_joints].reshape(sub.shape[0], sub.shape[1], num_joints, 6))
+
+    # 1. Exact SO(3) geodesic angular speed on arm joints.
+    arm_idx = groups["arm_idx"]
+    arm_rots = local_rots[:, :, arm_idx]  # (M, N, A, 3, 3)
+    arm_vel = torch.zeros((sub.shape[0], sub.shape[1]), dtype=torch.float32, device=sub.device)
+    if sub.shape[1] >= 2:
+        r_rel = torch.matmul(arm_rots[:, :-1].transpose(-1, -2), arm_rots[:, 1:])
+        trace = r_rel[..., 0, 0] + r_rel[..., 1, 1] + r_rel[..., 2, 2]
+        ang = torch.acos(((trace - 1.0) * 0.5).clamp(-1.0 + 1e-6, 1.0 - 1e-6)) * fps
+        arm_vel[:, 1:] = torch.sqrt((ang * ang).mean(dim=-1))
+        arm_vel[:, 0] = arm_vel[:, 1]
+
+    # 2. World positions for torso_pitch, chest_rel_yaw, shoulder_roll, and arm_spread.
+    wp, _ = forward_kinematics(root_pos, local_rots, list(parents), offsets_m)
+    left_hip, right_hip = int(groups["left_hip"]), int(groups["right_hip"])
+    left_sh, right_sh = int(groups["left_shoulder"]), int(groups["right_shoulder"])
+    left_wr, right_wr = int(groups["left_wrist"]), int(groups["right_wrist"])
+    chest_top = int(groups["chest_top"])
+
+    up = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=sub.device).view(1, 1, 3)
+    hip_left = wp[:, :, left_hip] - wp[:, :, right_hip]
+    fwd = torch.cross(hip_left, up.expand_as(hip_left), dim=-1)
+    fwd[..., 1] = 0.0
+    fwd_n = fwd.norm(dim=-1, keepdim=True)
+    fallback_fwd = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32, device=sub.device).view(1, 1, 3)
+    fwd = torch.where(fwd_n > 1e-5, fwd / fwd_n.clamp(min=1e-5), fallback_fwd.expand_as(fwd))
+
+    spine_vec = wp[:, :, chest_top] - wp[:, :, 0]
+    torso_pitch = torch.atan2((spine_vec * fwd).sum(dim=-1), spine_vec[..., 1].clamp(min=1e-4))
+
+    hip_u = F.normalize(hip_left, dim=-1, eps=1e-5)
+    sh_u = F.normalize(wp[:, :, left_sh] - wp[:, :, right_sh], dim=-1, eps=1e-5)
+    sh_roll = torch.asin(sh_u[..., 1].clamp(-1.0, 1.0))
+
+    sp_ax = F.normalize(spine_vec, dim=-1, eps=1e-5)
+    hip_p = F.normalize(hip_u - (hip_u * sp_ax).sum(dim=-1, keepdim=True) * sp_ax, dim=-1, eps=1e-5)
+    sh_p = F.normalize(sh_u - (sh_u * sp_ax).sum(dim=-1, keepdim=True) * sp_ax, dim=-1, eps=1e-5)
+    chest_rel_yaw = torch.atan2(
+        (torch.cross(hip_p, sh_p, dim=-1) * sp_ax).sum(dim=-1),
+        (hip_p * sh_p).sum(dim=-1).clamp(-1.0, 1.0),
+    )
+
+    torso_mid = 0.5 * (wp[:, :, 0] + wp[:, :, chest_top])
+    leg_scale = max(float(rest_leg_length), 0.5)
+    arm_spread = 0.5 * (
+        (wp[:, :, left_wr] - torso_mid).norm(dim=-1) + (wp[:, :, right_wr] - torso_mid).norm(dim=-1)
+    ) / leg_scale
+
+    dtype = out.dtype
+    out[aug_mask, :, 2] = arm_vel.to(dtype)
+    out[aug_mask, :, 7] = chest_rel_yaw.to(dtype)
+    out[aug_mask, :, 8] = torso_pitch.to(dtype)
+    out[aug_mask, :, 15] = sh_roll.to(dtype)
+    out[aug_mask, :, 16] = arm_spread.to(dtype)
+    return out
+
+
 def _assemble_style_axes(mean_fn, std_fn, sig: torch.Tensor, cadence_hz: torch.Tensor) -> torch.Tensor:
-    """Packs the 11 raw motion style axes from per-frame signals using clip-level or local reduction fns."""
-    body_energy = mean_fn(sig[..., 1])
-    arm_energy = mean_fn(sig[..., 2])
-    crouch = mean_fn(sig[..., 3])
-    bounce = std_fn(sig[..., 3])
-    stiffness = mean_fn(sig[..., 5]) / (mean_fn(sig[..., 4]) + 0.05)
-    sway = torch.sqrt(std_fn(sig[..., 6]) ** 2 + std_fn(sig[..., 7]) ** 2 + 1e-8)
+    """Packs the 12 raw motion style axes from per-frame signals using clip-level or local reduction fns."""
+    cad_safe = cadence_hz.clamp(min=0.8)
+    body_energy = torch.log1p(mean_fn(sig[..., 1]).clamp(min=0.0) / torch.sqrt(cad_safe))
+    arm_energy = torch.log1p(mean_fn(sig[..., 2]).clamp(min=0.0))
+    crouch = -torch.log((1.0 - mean_fn(sig[..., 3])).clamp(min=0.03))
+    bounce = torch.log1p(std_fn(sig[..., 3]).clamp(min=0.0) * 20.0)
+    stiffness = torch.log(
+        mean_fn(sig[..., 5]).clamp(min=0.0)
+        / ((mean_fn(sig[..., 4]).clamp(min=0.0) + 0.05) * cad_safe.pow(0.25))
+        + 1e-4
+    )
+    sway_mag = torch.sqrt(
+        std_fn(sig[..., 6]) ** 2 + std_fn(sig[..., 7]) ** 2 + std_fn(sig[..., 15]) ** 2 + 1e-8
+    )
+    sway = torch.log1p(sway_mag * 10.0)
     torso_lean = mean_fn(sig[..., 8])
-    foot_lift = mean_fn(sig[..., 9])
-    stance_width = mean_fn(sig[..., 10])
+    foot_lift = torch.log1p(mean_fn(sig[..., 9]).clamp(min=0.0) * 10.0)
+    stance_width = torch.log1p(mean_fn(sig[..., 10]).clamp(min=0.0) * 5.0)
     step_size_raw = -cadence_hz  # Negated so + = longer / fewer steps at the same speed.
     asymmetry = mean_fn(sig[..., 13]) + mean_fn(sig[..., 14])
+    arm_spread = mean_fn(sig[..., 16])
     return torch.stack(
         [
             body_energy,
@@ -378,6 +525,7 @@ def _assemble_style_axes(mean_fn, std_fn, sig: torch.Tensor, cadence_hz: torch.T
             foot_lift,
             stance_width,
             asymmetry,
+            arm_spread,
         ],
         dim=-1,
     )
@@ -452,16 +600,23 @@ def aggregate_per_frame_style_features(
 
 
 def fit_style_norm_stats(
-    train_raw_feats: torch.Tensor,    # (M_train, 11)
-    train_valid_mask: torch.Tensor,   # (M_train, 11) bool
-    train_speeds: torch.Tensor,       # (M_train,) m/s
+    train_raw_feats: torch.Tensor,              # (M_train, NUM_STYLE_AXES)
+    train_valid_mask: torch.Tensor,             # (M_train, NUM_STYLE_AXES) bool
+    train_speeds: torch.Tensor,                 # (M_train,) m/s
     num_knots: int = 16,
     kernel_sigma_mps: float = 0.16,
+    sample_mask: Optional[torch.Tensor] = None, # (M_train,) bool — e.g. exclude theatrical outliers from stats
 ) -> Dict[str, object]:
-    """Fits smooth local-linear speed-residualization curves and global geometric stats."""
+    """Fits robust local-linear speed-residualization curves and global geometric stats."""
     feats_np = train_raw_feats.cpu().numpy().astype(np.float64)
     valid_np = train_valid_mask.cpu().numpy().astype(bool)
     speeds_np = train_speeds.cpu().numpy().astype(np.float64)
+    if sample_mask is not None:
+        sm = sample_mask.cpu().numpy().astype(bool)
+        if sm.sum() >= 64:
+            feats_np = feats_np[sm]
+            valid_np = valid_np[sm]
+            speeds_np = speeds_np[sm]
 
     v_low = float(np.percentile(speeds_np, 0.5))
     v_high = float(np.percentile(speeds_np, 99.5))
@@ -490,7 +645,7 @@ def fit_style_norm_stats(
             baseline_std[:, axis_idx] = g_sd
             continue
 
-        # Local-linear regression (LOESS) at each speed knot removes boundary slope bias cleanly.
+        # Robust local-linear regression (1-step Huber IRLS LOESS) at each speed knot.
         for k_idx, knot_v in enumerate(speed_knots):
             dv = spds - knot_v
             sigma = kernel_sigma_mps
@@ -503,13 +658,21 @@ def fit_style_norm_stats(
             if s0 > 1e-6 and float(np.sum(w * dv * dv)) > 1e-8:
                 slope, intercept = np.polyfit(dv, vals, deg=1, w=np.sqrt(w))
                 resid = vals - (intercept + slope * dv)
+                # One Huber reweighting pass keeps the baseline centered on typical locomotion.
+                huber = np.minimum(1.0, (2.0 * g_sd) / np.maximum(np.abs(resid), 1e-6))
+                w_rob = w * huber
+                if float(w_rob.sum()) > 1e-6 and float(np.sum(w_rob * dv * dv)) > 1e-8:
+                    slope, intercept = np.polyfit(dv, vals, deg=1, w=np.sqrt(w_rob))
+                    resid = vals - (intercept + slope * dv)
             elif s0 > 1e-6:
                 intercept = float(np.sum(w * vals)) / s0
                 resid = vals - intercept
             else:
                 intercept, resid = g_med, vals - g_med
 
-            local_var = float(np.sum((w / max(s0, 1e-8)) * (resid ** 2)))
+            w_norm = w / max(s0, 1e-8)
+            clipped_resid = np.clip(resid, -3.5 * g_sd, 3.5 * g_sd)
+            local_var = float(np.sum(w_norm * (clipped_resid ** 2)))
             baseline_mean[k_idx, axis_idx] = intercept
             baseline_std[k_idx, axis_idx] = max(float(np.sqrt(max(local_var, 0.0))), 0.25 * g_sd, 1e-4)
 

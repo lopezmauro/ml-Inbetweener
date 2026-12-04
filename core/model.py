@@ -162,7 +162,7 @@ class KeyframeInbetweener(nn.Module):
     def __init__(
         self,
         feat_dim: int,
-        style_dim: int = 11,
+        style_dim: int = 12,
         d_model: int = 384,
         n_layers: int = 6,
         n_heads: int = 6,

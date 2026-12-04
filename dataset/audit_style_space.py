@@ -58,7 +58,11 @@ def main() -> None:
         lows = ", ".join(f"{s}({v:+.2f})" for v, s in ranked[: args.top_k])
         highs = ", ".join(f"{s}({v:+.2f})" for v, s in ranked[-args.top_k :][::-1])
         tag = "speed-res" if SPEED_RESIDUALIZED_MASK[a_idx] else "geometric"
-        print(f"\n[{a_idx:02d}] {a_name:<13s} ({tag}, valid={100.0 * ok.mean() / train_mask.mean():.1f}%, r_speed={r_speed:+.3f})")
+        q1, q5, q50, q95, q99 = np.percentile(vecs[ok, a_idx], [1, 5, 50, 95, 99])
+        print(
+            f"\n[{a_idx:02d}] {a_name:<13s} ({tag}, valid={100.0 * ok.mean() / train_mask.mean():.1f}%, "
+            f"r_speed={r_speed:+.3f} | p1={q1:+.2f} p5={q5:+.2f} p50={q50:+.2f} p95={q95:+.2f} p99={q99:+.2f})"
+        )
         print(f"   LOW (-): {lows}")
         print(f"  HIGH (+): {highs}")
 

@@ -20,8 +20,8 @@ from mathutils import Matrix, Quaternion, Vector, geometry
 
 # Default workspace paths (editable in Settings tab).
 DEFAULT_PROJECT_DIR = r"C:\Users\vince\Documents\dev\ml-Inbetweener"
-DEFAULT_DATA_PT = r"data\full_100style_lafan.pt"
-DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan\best.pt"
+DEFAULT_DATA_PT = r"data\full_100style_lafan_v2.pt"
+DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan_v2\best.pt"
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -63,40 +63,41 @@ HANDLE_EASE_ITEMS = [
 # Continuous motion style axes (matches core/motion_style.py STYLE_AXIS_NAMES).
 PRIMARY_MOTION_AXES = (
     ("body_energy", "Body Energy", "Leg & torso drive (- subdued, + vigorous)"),
-    ("arm_energy", "Arm Energy", "Arm swing activity (- tucked/still, + wide/wild)"),
+    ("arm_energy", "Arm Energy", "Arm swing activity (- quiet/still, + vigorous swing)"),
     ("bounce", "Bounce", "Vertical pelvis spring (- flat/heavy, + bouncy/light)"),
-    ("stiffness", "Stiffness", "Timing sharpness (- smooth/fluid, + snappy/stiff)"),
-    ("sway", "Swagger / Sway", "Hip & shoulder roll (- straight/rigid, + loose/swagger)"),
-    ("crouch", "Crouch", "Hip height (- low/crouched, + tall/on-toes)"),
+    ("stiffness", "Stiffness", "Timing sharpness (- smooth/fluid, + snappy/abrupt)"),
+    ("sway", "Swagger / Sway", "Hip & shoulder roll/twist (- straight/rigid, + loose/swagger)"),
+    ("crouch", "Crouch", "Hip height (- deep crouch, + tall/on-toes)"),
 )
 ADVANCED_MOTION_AXES = (
     ("torso_lean", "Torso Lean", "Spine pitch (- leaned back, + hunched forward)"),
     ("foot_lift", "Foot Lift", "Swing foot clearance (- shuffling/dragging, + high knees)"),
     ("stance_width", "Stance Width", "Lateral ankle spacing (- narrow/tightrope, + wide)"),
     ("asymmetry", "Limp / Asym", "Signed L/R limp (- favor left, 0 symmetric, + favor right)"),
+    ("arm_spread", "Arm Spread", "Wrist distance from torso (- tucked/close, + outstretched/wide)"),
 )
 ALL_SLIDER_AXES = PRIMARY_MOTION_AXES + ADVANCED_MOTION_AXES
 
-# Curated generic Motion Feel presets backed by high-SNR clusters in the 11D style space.
+# Curated generic Motion Feel presets backed by high-SNR clusters in the v2 12D style space.
 # Only each preset's defining axes are pinned; all other axes stay on Auto.
 CURATED_FEEL_PRESETS = (
     ("None", "Auto (None)", "Unpin all axes — let keyframes and speed drive locomotion", {}),
-    ("HappySkip", "Happy / Skip", "Light, buoyant skipping feel", {"bounce": 2.2, "foot_lift": 2.1, "crouch": 1.3, "arm_energy": 1.5}),
-    ("Marching", "Marching", "Crisp, high-arm upright march", {"arm_energy": 2.5, "body_energy": 2.1, "foot_lift": 1.8, "torso_lean": -0.8}),
-    ("HighKnees", "High Knees", "Exaggerated playful knee lift", {"foot_lift": 2.5, "body_energy": 2.3, "crouch": 0.9}),
-    ("HopBouncy", "Hop / Bouncy", "Springy, high-bounce short hops", {"bounce": 2.5, "body_energy": 1.8, "stiffness": 1.4, "step_size": -1.4}),
-    ("ProudStrut", "Proud / Strut", "Chest-up, fluid confident strut", {"torso_lean": -1.4, "stiffness": -0.9, "arm_energy": 0.6, "sway": 0.6}),
-    ("SwaggerLoose", "Swagger / Loose", "Loose shoulder roll and relaxed flow", {"sway": 2.2, "stiffness": -1.2, "torso_lean": -0.6, "step_size": 0.6}),
-    ("AngryDrive", "Angry / Heavy Drive", "Aggressive arm drive and heavy planted feet", {"arm_energy": 2.2, "body_energy": 0.8, "foot_lift": -0.5, "bounce": -0.3}),
-    ("Depressed", "Depressed / Slumped", "Low energy, flat heavy shuffle", {"body_energy": -0.8, "arm_energy": -0.8, "bounce": -0.5, "foot_lift": -0.5, "torso_lean": 0.6}),
-    ("OldHunched", "Old / Hunched", "Forward hunch with short careful steps", {"torso_lean": 2.5, "step_size": -0.7, "arm_energy": -0.6, "stance_width": -0.6}),
-    ("SneakyCrouch", "Sneaky / Crouched", "Low crouched hips and forward stealth lean", {"crouch": -1.8, "torso_lean": 2.2, "arm_energy": -0.7, "body_energy": -0.5}),
-    ("TiptoeLight", "Tiptoe / Light", "Tall on-toes balance with quiet arms", {"crouch": 1.5, "stiffness": 0.5, "arm_energy": -0.5, "step_size": -0.3}),
-    ("RoboticStiff", "Robotic / Stiff", "Rigid, short clipped mechanical steps", {"stiffness": 0.9, "step_size": -1.3, "body_energy": -0.6, "foot_lift": -0.6, "bounce": -0.5}),
-    ("WideHeavy", "Wide / Heavy Stance", "Broad, grounded wide-legged gait", {"stance_width": 2.5, "stiffness": 0.8, "arm_energy": -0.5, "body_energy": -0.5}),
-    ("BigStrides", "Big Strides", "Long, deep lunging strides", {"step_size": 1.0, "crouch": -1.3, "bounce": 1.0}),
-    ("LimpLeft", "Limp (Favor Left)", "Asymmetric gait favoring the left leg", {"asymmetry": -1.2, "stiffness": 0.8, "foot_lift": -0.5, "body_energy": -0.5}),
-    ("LimpRight", "Limp (Favor Right)", "Asymmetric gait favoring the right leg", {"asymmetry": 1.2, "stiffness": 0.8, "foot_lift": -0.5, "body_energy": -0.5}),
+    ("HappySkip", "Happy / Skip", "Light, buoyant skipping feel", {"bounce": 2.4, "foot_lift": 2.4, "crouch": 1.3, "arm_energy": 1.5, "arm_spread": -0.6}),
+    ("Marching", "Marching", "Crisp, bent-arm pumping upright march", {"arm_energy": 2.4, "arm_spread": -1.4, "body_energy": 1.3, "foot_lift": 1.6, "torso_lean": -1.0, "step_size": -0.2}),
+    ("HighKnees", "High Knees", "Exaggerated playful knee lift with relaxed arms", {"foot_lift": 2.5, "body_energy": 2.1, "arm_energy": 0.1, "arm_spread": 0.2, "crouch": 0.9, "step_size": 0.5}),
+    ("HopBouncy", "Hop / Bouncy", "Springy, high-bounce short hops", {"bounce": 2.5, "body_energy": 1.2, "stiffness": 0.8, "step_size": -0.9}),
+    ("ProudStrut", "Proud / Strut", "Chest-up, fluid confident strut", {"torso_lean": -1.4, "stiffness": -0.7, "arm_energy": 0.8, "sway": 1.2, "arm_spread": -0.4}),
+    ("SwaggerLoose", "Swagger / Loose", "Loose shoulder roll and relaxed flow", {"sway": 2.2, "stiffness": -0.8, "torso_lean": -0.8, "step_size": 0.5, "arm_spread": 0.6}),
+    ("AngryDrive", "Angry / Heavy Drive", "Aggressive arm drive and heavy planted feet", {"arm_energy": 2.1, "arm_spread": -0.5, "body_energy": 0.3, "foot_lift": -0.6, "bounce": -0.3, "stiffness": 0.4}),
+    ("Depressed", "Depressed / Slumped", "Low energy, flat heavy shuffle", {"body_energy": -0.7, "arm_energy": -0.8, "bounce": -0.4, "foot_lift": -0.5, "torso_lean": 0.6}),
+    ("OldHunched", "Old / Hunched", "Forward hunch with short careful steps", {"torso_lean": 2.5, "step_size": -0.6, "arm_energy": -0.9, "arm_spread": -1.5, "stance_width": -0.7, "body_energy": -0.6}),
+    ("SneakyCrouch", "Sneaky / Crouched", "Deep crouched hips and forward stealth lean", {"crouch": -2.2, "torso_lean": 2.0, "arm_energy": -0.8, "body_energy": -0.4, "sway": -0.5}),
+    ("TiptoeLight", "Tiptoe / Light", "Tall on-toes balance with quiet arms", {"crouch": 1.6, "stiffness": 0.4, "arm_energy": -0.5, "step_size": -0.2}),
+    ("RoboticStiff", "Robotic / Stiff", "Rigid, short clipped mechanical steps", {"stiffness": 0.8, "sway": -0.8, "step_size": -1.0, "body_energy": -0.7, "foot_lift": -0.6, "bounce": -0.4, "arm_spread": -1.8}),
+    ("WideHeavy", "Wide / Heavy Stance", "Broad, grounded wide-legged gait", {"stance_width": 2.4, "stiffness": 0.7, "arm_energy": -0.4, "body_energy": -0.5, "arm_spread": 0.8}),
+    ("BigStrides", "Big Strides", "Long, deep lunging strides", {"step_size": 1.1, "body_energy": 0.6, "crouch": -0.9, "bounce": 1.2}),
+    ("LimpLeft", "Limp (Favor Left)", "Asymmetric gait favoring the left leg", {"asymmetry": -0.6, "stiffness": 0.7, "foot_lift": -0.5, "body_energy": -0.5}),
+    ("LimpRight", "Limp (Favor Right)", "Asymmetric gait favoring the right leg", {"asymmetry": 0.6, "stiffness": 0.7, "foot_lift": -0.5, "body_energy": -0.5}),
 )
 FEEL_ENUM_ITEMS = [(key, label, desc) for key, label, desc, _ in CURATED_FEEL_PRESETS]
 FEEL_PRESET_MAP = {key: coords for key, _, _, coords in CURATED_FEEL_PRESETS}
