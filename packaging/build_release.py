@@ -77,6 +77,27 @@ and export it via `packaging/export_onnx.py`.
 """
 
 
+MAYA_INSTALL_README = """ML Motion Inbetweener — Autodesk Maya (Windows Plug-and-Play)
+=============================================================
+
+1. Extract this folder (`ml_inbetweener_maya`) to a permanent location on your PC
+   (for example: Documents/maya/modules/ml_inbetweener_maya).
+2. Open Autodesk Maya (2022, 2023, 2024, 2025, or 2026).
+3. Drag and drop `drag_and_drop_install.py` directly into Maya's 3D viewport.
+
+That's it! Maya will register the module, add an "Inbetweener" button to your active
+shelf, and launch the tool immediately. No Python packages, PyTorch, or dataset files
+need to be installed.
+
+Quick Start inside Maya:
+  1. Click "Spawn Start + End Rigs" in the Poses tab.
+  2. Pose or move the two skeletons (and optionally add In-Betweens, a NURBS Path Curve,
+     or 3D Effector Handle Locators).
+  3. Pick a Motion Feel preset or tweak sliders in the Feel tab.
+  4. Click "Generate Motion".
+"""
+
+
 def _make_blender_manifest(version: str) -> str:
     return f"""schema_version = "1.0.0"
 
@@ -289,8 +310,147 @@ def build_blender_zip(
     return zip_path
 
 
+def _verify_bundled_worker_isolated(addon_dir: Path, tmp_path: Path) -> None:
+    """Runs isolated offline handshake + CPU inference using ONLY ``addon_dir/runtime/python.exe``."""
+    bundled_py = addon_dir / "runtime" / "python.exe"
+    worker_py = addon_dir / "inference" / "worker.py"
+    model_dir = addon_dir / "model"
+
+    # Completely isolate the child process from the host Python environment!
+    clean_env = {
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+        "PATH": os.environ.get("SYSTEMROOT", r"C:\Windows") + r"\System32",
+        "TEMP": str(tmp_path),
+        "TMP": str(tmp_path),
+        "PYTHONNOUSERSITE": "1",
+    }
+    proc = subprocess.Popen(
+        [str(bundled_py), "-u", str(worker_py)],
+        cwd=str(addon_dir),
+        env=clean_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready_line = proc.stdout.readline()
+        assert ready_line, f"Bundled worker exited early: {proc.stderr.read()}"
+        ready = json.loads(ready_line)
+        assert ready.get("status") == "ready", f"Unexpected ready payload: {ready}"
+        assert ready.get("onnx_available") is True
+        assert ready.get("torch_available") is False, "Host torch leaked into isolated bundled runtime!"
+        print(f"  [OK] Isolated handshake: onnx=True, torch=False, dml_available={ready.get('dml_available')}")
+
+        def _send(msg: dict) -> dict:
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, f"Worker closed unexpectedly: {proc.stderr.read()}"
+            resp = json.loads(line)
+            assert resp.get("status") == "ok", f"Worker error on {msg.get('cmd')}: {resp}"
+            return resp
+
+        styles_resp = _send({"cmd": "list_styles", "model_dir": str(model_dir)})
+        preload_resp = _send({"cmd": "preload", "model_dir": str(model_dir), "device": "cpu"})
+        print(
+            f"  [OK] Preloaded {len(styles_resp['joint_names'])} joints, "
+            f"{len(styles_resp['styles'])} styles on {preload_resp['provider']} ({preload_resp['elapsed_ms']:.0f}ms)"
+        )
+
+        joint_names = styles_resp["joint_names"]
+        ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        pose_a = {"root_pos_m": [0.0, 0.92, 0.0], "local_rots": {j: ident for j in joint_names}}
+        pose_b = {"root_pos_m": [0.0, 0.92, 1.5], "local_rots": {j: ident for j in joint_names}}
+        infer_resp = _send(
+            {
+                "cmd": "infer",
+                "request": {
+                    "model_dir": str(model_dir),
+                    "device": "cpu",
+                    "frames": 36,
+                    "steps": 6,
+                    "seed": 42,
+                    "write_bvh": True,
+                    "out_bvh": str(tmp_path / "test_out.bvh"),
+                    "return_motion_data": True,
+                    "start_pose": pose_a,
+                    "end_pose": pose_b,
+                },
+            }
+        )
+        assert (tmp_path / "test_out.bvh").exists()
+        assert len(infer_resp["motion"]["root_pos_m"]) == 36
+        print(
+            f"  [OK] Isolated CPU inference: {infer_resp['frames']}f via {infer_resp['provider']} "
+            f"in {infer_resp['elapsed_ms']:.0f}ms"
+        )
+        _send({"cmd": "shutdown"})
+    finally:
+        proc.wait(timeout=5)
+        assert proc.returncode == 0
+
+
+def build_maya_zip(
+    model_dir: Path,
+    runtime_dir: Path,
+    out_dir: Path,
+    version: str,
+) -> Path:
+    """Assembles the plug-and-play Windows Maya Module ZIP (Maya 2022-2026)."""
+    t0 = time.perf_counter()
+    if not (model_dir / "model.onnx").exists() or not (model_dir / "model_meta.json").exists():
+        raise FileNotFoundError(f"Expected model.onnx and model_meta.json inside {model_dir}")
+    ref_bvh = _ensure_reference_rig_bvh(model_dir)
+
+    with tempfile.TemporaryDirectory(prefix="ml_inbetweener_maya_stage_") as tmp:
+        stage = Path(tmp) / "ml_inbetweener_maya"
+        stage.mkdir(parents=True, exist_ok=True)
+
+        # 1. Drag-and-drop viewport installer, .mod descriptor, and install README.
+        shutil.copy2(ROOT_DIR / "maya" / "drag_and_drop_install.py", stage / "drag_and_drop_install.py")
+        (stage / "ml_inbetweener.mod").write_text(f"+ ml_inbetweener {version} .\nscripts: scripts\n", encoding="utf-8")
+        (stage / "README_INSTALL.txt").write_text(MAYA_INSTALL_README, encoding="utf-8")
+
+        # 2. License notices.
+        if (ROOT_DIR / "LICENSE").exists():
+            shutil.copy2(ROOT_DIR / "LICENSE", stage / "LICENSE")
+        (stage / "MODEL_LICENSE.txt").write_text(MODEL_LICENSE_TEXT, encoding="utf-8")
+
+        # 3. Maya Python scripts (PySide2/PySide6 compatible).
+        shutil.copytree(
+            ROOT_DIR / "maya" / "scripts",
+            stage / "scripts",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+        # 4. Shared unified pure-NumPy inference engine.
+        inf_dst = stage / "inference"
+        inf_dst.mkdir(parents=True, exist_ok=True)
+        for fname in INFERENCE_RUNTIME_FILES:
+            shutil.copy2(ROOT_DIR / "inference" / fname, inf_dst / fname)
+
+        # 5. Shared self-contained ONNX model bundle.
+        model_dst = stage / "model"
+        model_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(model_dir / "model.onnx", model_dst / "model.onnx")
+        shutil.copy2(model_dir / "model_meta.json", model_dst / "model_meta.json")
+        shutil.copy2(ref_bvh, model_dst / "reference_rig.bvh")
+
+        # 6. Shared embedded Python + numpy + onnxruntime-directml runtime.
+        shutil.copytree(runtime_dir, stage / "runtime")
+
+        zip_path = out_dir / f"ml-inbetweener-maya-win64-v{version}.zip"
+        print(f"[Package] Zipping Maya release -> {zip_path}")
+        _zip_directory(stage, zip_path, root_folder_name="ml_inbetweener_maya")
+
+    zip_mb = zip_path.stat().st_size / (1024 * 1024)
+    print(f"[Package] Built {zip_path} ({zip_mb:.2f} MB) in {time.perf_counter() - t0:.1f}s")
+    return zip_path
+
+
 def verify_blender_zip_isolated(zip_path: Path) -> None:
-    """Unzips the release into a clean temp dir and runs inference using ONLY its bundled Python (CPU)."""
+    """Unzips the Blender release into a clean temp dir and runs inference using ONLY its bundled Python (CPU)."""
     print(f"[Self-Test] Verifying isolated offline execution of {zip_path.name} (CPU)...")
     with tempfile.TemporaryDirectory(prefix="ml_inbetweener_test_") as tmp:
         tmp_path = Path(tmp)
@@ -298,96 +458,72 @@ def verify_blender_zip_isolated(zip_path: Path) -> None:
             zf.extractall(tmp_path)
 
         addon_dir = tmp_path / "ml_inbetweener"
-        bundled_py = addon_dir / "runtime" / "python.exe"
-        worker_py = addon_dir / "inference" / "worker.py"
-        model_dir = addon_dir / "model"
-
         for required in (
             addon_dir / "blender_manifest.toml",
             addon_dir / "__init__.py",
-            bundled_py,
-            worker_py,
-            model_dir / "model.onnx",
-            model_dir / "model_meta.json",
-            model_dir / "reference_rig.bvh",
+            addon_dir / "runtime" / "python.exe",
+            addon_dir / "inference" / "worker.py",
+            addon_dir / "model" / "model.onnx",
+            addon_dir / "model" / "model_meta.json",
+            addon_dir / "model" / "reference_rig.bvh",
         ):
-            assert required.exists(), f"Missing expected release file: {required}"
+            assert required.exists(), f"Missing expected Blender release file: {required}"
 
-        # Completely isolate the child process from the host Python environment!
-        clean_env = {
-            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
-            "PATH": os.environ.get("SYSTEMROOT", r"C:\Windows") + r"\System32",
-            "TEMP": str(tmp_path),
-            "TMP": str(tmp_path),
-            "PYTHONNOUSERSITE": "1",
-        }
-        proc = subprocess.Popen(
-            [str(bundled_py), "-u", str(worker_py)],
-            cwd=str(addon_dir),
-            env=clean_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        _verify_bundled_worker_isolated(addon_dir, tmp_path)
+    print("[Self-Test] PASS — Blender release ZIP is 100% self-contained and offline-ready!")
+
+
+def verify_maya_zip_isolated(zip_path: Path) -> None:
+    """Unzips the Maya release, checks script syntax & bundled detection, and runs isolated CPU inference."""
+    import py_compile
+
+    print(f"[Self-Test] Verifying isolated offline execution of {zip_path.name} (CPU)...")
+    with tempfile.TemporaryDirectory(prefix="ml_inbetweener_maya_test_") as tmp:
+        tmp_path = Path(tmp)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(tmp_path)
+
+        mod_dir = tmp_path / "ml_inbetweener_maya"
+        for required in (
+            mod_dir / "drag_and_drop_install.py",
+            mod_dir / "ml_inbetweener.mod",
+            mod_dir / "README_INSTALL.txt",
+            mod_dir / "scripts" / "ml_inbetweener" / "__init__.py",
+            mod_dir / "scripts" / "ml_inbetweener" / "qt_compat.py",
+            mod_dir / "scripts" / "ml_inbetweener" / "worker_client.py",
+            mod_dir / "scripts" / "ml_inbetweener" / "maya_bridge.py",
+            mod_dir / "scripts" / "ml_inbetweener" / "ui.py",
+            mod_dir / "runtime" / "python.exe",
+            mod_dir / "inference" / "worker.py",
+            mod_dir / "model" / "model.onnx",
+            mod_dir / "model" / "model_meta.json",
+        ):
+            assert required.exists(), f"Missing expected Maya release file: {required}"
+
+        # Syntax-check every Maya script in the extracted module.
+        for py_file in (mod_dir / "scripts").rglob("*.py"):
+            py_compile.compile(str(py_file), doraise=True)
+        py_compile.compile(str(mod_dir / "drag_and_drop_install.py"), doraise=True)
+
+        # Verify worker_client auto-detects IS_BUNDLED_RELEASE inside the unzipped module.
+        probe = subprocess.check_output(
+            [
+                str(mod_dir / "runtime" / "python.exe"),
+                "-c",
+                "import sys; sys.path.insert(0, 'scripts'); "
+                "from ml_inbetweener import worker_client as wc; "
+                "assert wc.IS_BUNDLED_RELEASE, 'IS_BUNDLED_RELEASE was False!'; "
+                "py_exe, wdir, payload, err = wc.resolve_runtime_config(); "
+                "assert err is None and 'model_dir' in payload; "
+                "print('MAYA_CLIENT_OK', wc.IS_BUNDLED_RELEASE)",
+            ],
+            cwd=str(mod_dir),
             text=True,
         )
-        try:
-            ready_line = proc.stdout.readline()
-            assert ready_line, f"Bundled worker exited early: {proc.stderr.read()}"
-            ready = json.loads(ready_line)
-            assert ready.get("status") == "ready", f"Unexpected ready payload: {ready}"
-            assert ready.get("onnx_available") is True
-            assert ready.get("torch_available") is False, "Host torch leaked into isolated bundled runtime!"
-            print(f"  [OK] Isolated handshake: onnx=True, torch=False, dml_available={ready.get('dml_available')}")
+        print(f"  [OK] {probe.strip()}")
 
-            def _send(msg: dict) -> dict:
-                proc.stdin.write(json.dumps(msg) + "\n")
-                proc.stdin.flush()
-                line = proc.stdout.readline()
-                assert line, f"Worker closed unexpectedly: {proc.stderr.read()}"
-                resp = json.loads(line)
-                assert resp.get("status") == "ok", f"Worker error on {msg.get('cmd')}: {resp}"
-                return resp
-
-            styles_resp = _send({"cmd": "list_styles", "model_dir": str(model_dir)})
-            preload_resp = _send({"cmd": "preload", "model_dir": str(model_dir), "device": "cpu"})
-            print(
-                f"  [OK] Preloaded {len(styles_resp['joint_names'])} joints, "
-                f"{len(styles_resp['styles'])} styles on {preload_resp['provider']} ({preload_resp['elapsed_ms']:.0f}ms)"
-            )
-
-            # Build a minimal valid 2-pose inference request (works even without outputs/blender_request.json).
-            joint_names = styles_resp["joint_names"]
-            ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-            pose_a = {"root_pos_m": [0.0, 0.92, 0.0], "local_rots": {j: ident for j in joint_names}}
-            pose_b = {"root_pos_m": [0.0, 0.92, 1.5], "local_rots": {j: ident for j in joint_names}}
-            infer_resp = _send(
-                {
-                    "cmd": "infer",
-                    "request": {
-                        "model_dir": str(model_dir),
-                        "device": "cpu",
-                        "frames": 36,
-                        "steps": 6,
-                        "seed": 42,
-                        "write_bvh": True,
-                        "out_bvh": str(tmp_path / "test_out.bvh"),
-                        "return_motion_data": True,
-                        "start_pose": pose_a,
-                        "end_pose": pose_b,
-                    },
-                }
-            )
-            assert (tmp_path / "test_out.bvh").exists()
-            assert len(infer_resp["motion"]["root_pos_m"]) == 36
-            print(
-                f"  [OK] Isolated CPU inference: {infer_resp['frames']}f via {infer_resp['provider']} "
-                f"in {infer_resp['elapsed_ms']:.0f}ms"
-            )
-            _send({"cmd": "shutdown"})
-        finally:
-            proc.wait(timeout=5)
-            assert proc.returncode == 0
-    print("[Self-Test] PASS — release ZIP is 100% self-contained and offline-ready!")
+        _verify_bundled_worker_isolated(mod_dir, tmp_path)
+    print("[Self-Test] PASS — Maya release ZIP is 100% self-contained and offline-ready!")
 
 
 def parse_args() -> argparse.Namespace:
@@ -402,6 +538,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data_pt", type=Path, default=None, help="Dataset .pt for metadata extraction when using --ckpt")
     parser.add_argument("--meta_json", type=Path, default=None, help="Existing model_meta.json when using --ckpt")
     parser.add_argument("--precision", choices=("fp16", "fp32"), default="fp16", help="ONNX export precision (default: fp16)")
+    parser.add_argument(
+        "--target",
+        choices=("blender", "maya", "all"),
+        default="all",
+        help="Which DCC plug-and-play ZIP(s) to build (default: all)",
+    )
     parser.add_argument("--version", type=str, default="0.3.0", help="Release version string (default: 0.3.0)")
     parser.add_argument("--out_dir", type=Path, default=Path("dist/releases"), help="Output folder for release ZIPs")
     parser.add_argument(
@@ -437,10 +579,16 @@ def main() -> None:
         )
 
     runtime_dir = _prepare_win64_runtime(cache_dir, force_rebuild=args.rebuild_runtime)
-    blender_zip = build_blender_zip(model_dir=model_dir, runtime_dir=runtime_dir, out_dir=out_dir, version=args.version)
 
-    if not args.no_test:
-        verify_blender_zip_isolated(blender_zip)
+    if args.target in ("blender", "all"):
+        blender_zip = build_blender_zip(model_dir=model_dir, runtime_dir=runtime_dir, out_dir=out_dir, version=args.version)
+        if not args.no_test:
+            verify_blender_zip_isolated(blender_zip)
+
+    if args.target in ("maya", "all"):
+        maya_zip = build_maya_zip(model_dir=model_dir, runtime_dir=runtime_dir, out_dir=out_dir, version=args.version)
+        if not args.no_test:
+            verify_maya_zip_isolated(maya_zip)
 
 
 if __name__ == "__main__":
