@@ -145,9 +145,16 @@ def _solve_two_bone_ik_frame(
     target_vec = target_ankle_pos - hip_pos
     target_dist_raw = float(np.linalg.norm(target_vec))
     cur_leg_dist = float(np.linalg.norm(ankle_pos - hip_pos))
+    total_len = len_thigh + len_shin
     min_reach = abs(len_thigh - len_shin) + 1e-3
-    max_reach = max((len_thigh + len_shin) * 0.992, min(cur_leg_dist, (len_thigh + len_shin) * 0.998))
-    target_dist = float(np.clip(target_dist_raw, min_reach, max_reach))
+    # C1-continuous soft-IK reach curve prevents hard knee-pop wall near full leg extension.
+    soft_reach = total_len * 0.960
+    max_reach = max(total_len * 0.996, min(cur_leg_dist, total_len * 0.9985))
+    if target_dist_raw <= soft_reach:
+        target_dist = max(min_reach, target_dist_raw)
+    else:
+        span = max(max_reach - soft_reach, 1e-5)
+        target_dist = soft_reach + span * (1.0 - float(np.exp(-(target_dist_raw - soft_reach) / span)))
     target_dir = target_vec / max(target_dist_raw, 1e-8)
     clamped_target_vec = target_dir * target_dist
 
@@ -223,6 +230,22 @@ def _smooth_pelvis_drops(raw_drops: np.ndarray, locked_set: set, radius: int = 4
     return smooth
 
 
+def _smooth_delta_curve(delta: np.ndarray, locked_set: set, passes: int = 2) -> np.ndarray:
+    """Light 3-tap temporal low-pass on IK correction offsets while keeping hard-locked frames exact."""
+    out = delta.astype(np.float32).copy()
+    num_frames = len(out)
+    if num_frames < 3:
+        return out
+    for _ in range(passes):
+        nxt = out.copy()
+        nxt[1:-1] = 0.18 * out[:-2] + 0.64 * out[1:-1] + 0.18 * out[2:]
+        for lf in locked_set:
+            if 0 <= lf < num_frames:
+                nxt[lf] = 0.0
+        out = nxt
+    return out
+
+
 def _plan_leg_lock(
     side: str,
     hip_idx: int,
@@ -239,7 +262,7 @@ def _plan_leg_lock(
     max_pull_m: float,
     max_pelvis_drop_m: float,
 ) -> Optional[Tuple[dict, np.ndarray]]:
-    """Pass 1 (per leg): detects stances (incl. toe-off), builds ankle targets, and measures pelvis-drop need."""
+    """Pass 1 (per leg): detects stances, plans continuous foot-roll ankle targets, and measures pelvis-drop need."""
     num_frames = world_pos.shape[0]
     toe_idx = _find_toe_child(ankle_idx, joint_names, parents)
     ankle_pos = world_pos[:, ankle_idx, :]
@@ -279,11 +302,11 @@ def _plan_leg_lock(
     if not intervals:
         return None
 
-    target_pos = ankle_pos.copy()
+    delta_pos = np.zeros_like(ankle_pos, dtype=np.float32)
     blend_weight = np.zeros(num_frames, dtype=np.float32)
     len_thigh = float(np.linalg.norm(world_pos[0, knee_idx] - world_pos[0, hip_idx]))
     len_shin = float(np.linalg.norm(world_pos[0, ankle_idx] - world_pos[0, knee_idx]))
-    safe_leg_reach = (len_thigh + len_shin) * 0.988
+    safe_leg_reach = (len_thigh + len_shin) * 0.970
 
     for start_f, end_f in intervals:
         interval_frames = np.arange(start_f, end_f + 1)
@@ -292,7 +315,7 @@ def _plan_leg_lock(
             flat_frames = interval_frames
 
         med_xz = np.median(ankle_pos[flat_frames][:, [0, 2]], axis=0)
-        med_y = float(min(np.median(ankle_pos[flat_frames, 1]), ankle_floor_y + 0.02))
+        med_y = float(min(np.median(ankle_pos[flat_frames, 1]), ankle_floor_y + 0.015))
         locked_in_span = [
             lf for lf in range(start_f, end_f + 1)
             if lf in locked_set and float(np.linalg.norm(ankle_pos[lf, [0, 2]] - med_xz)) < 0.25
@@ -309,47 +332,78 @@ def _plan_leg_lock(
                 toe_anchor = toe_pos[ref_lf].copy()
             else:
                 toe_med_xz = np.median(toe_pos[flat_frames][:, [0, 2]], axis=0)
-                toe_med_y = float(min(np.median(toe_pos[flat_frames, 1]), toe_floor_y + 0.015))
+                toe_med_y = float(max(toe_floor_y, min(np.median(toe_pos[flat_frames, 1]), toe_floor_y + 0.012)))
                 toe_anchor = np.array([toe_med_xz[0], toe_med_y, toe_med_xz[1]], dtype=np.float32)
+
+            # Continuous heel-to-toe foot-roll target (eliminates binary toe-off teleport & toe underground dip).
             for f in range(start_f, end_f + 1):
-                target_pos[f] = ankle_anchor if ankle_near_floor[f] else (toe_anchor - (toe_pos[f] - ankle_pos[f]))
+                toe_rel = toe_pos[f] - ankle_pos[f]
+                toe_pivoted_ankle = toe_anchor - toe_rel
+                lift_m = max(0.0, float(ankle_pos[f, 1]) - (ankle_floor_y + 0.012))
+                roll_u = min(1.0, lift_m / 0.055)
+                flat_w = 0.5 * (1.0 + float(np.cos(np.pi * roll_u)))
+
+                tgt = flat_w * ankle_anchor + (1.0 - flat_w) * toe_pivoted_ankle
+                # Keep toe from dipping below floor while heel pitches forward into toe-off.
+                min_ankle_y = float(toe_anchor[1] - toe_rel[1])
+                if tgt[1] < min_ankle_y:
+                    tgt[1] = min_ankle_y
+                delta_pos[f] = tgt - ankle_pos[f]
         else:
-            target_pos[start_f : end_f + 1] = ankle_anchor
+            delta_pos[start_f : end_f + 1] = ankle_anchor - ankle_pos[start_f : end_f + 1]
+
+        # Clamp raw stance offset smoothly so far outliers never over-pull the leg.
+        for f in range(start_f, end_f + 1):
+            d_norm = float(np.linalg.norm(delta_pos[f]))
+            if d_norm > max_pull_m:
+                delta_pos[f] *= max_pull_m / d_norm
         blend_weight[start_f : end_f + 1] = 1.0
 
+        # Blend the residual offset (not absolute position) into/out of stance so swing velocity stays natural.
+        delta_start = delta_pos[start_f].copy()
+        delta_end = delta_pos[end_f].copy()
         for offset in range(1, blend_frames + 1):
-            alpha = 0.5 * (1.0 + np.cos(np.pi * offset / (blend_frames + 1)))
+            alpha = 0.5 * (1.0 + float(np.cos(np.pi * offset / (blend_frames + 1))))
             pre_f, post_f = start_f - offset, end_f + offset
-            if pre_f >= 0 and blend_weight[pre_f] < alpha:
-                target_pos[pre_f] = ankle_pos[pre_f] + alpha * (target_pos[start_f] - ankle_pos[pre_f])
-                blend_weight[pre_f] = float(alpha)
-            if post_f < num_frames and blend_weight[post_f] < alpha:
-                target_pos[post_f] = ankle_pos[post_f] + alpha * (target_pos[end_f] - ankle_pos[post_f])
-                blend_weight[post_f] = float(alpha)
+            if pre_f >= 0 and blend_weight[pre_f] < 0.999:
+                if blend_weight[pre_f] > 1e-4:
+                    w_sum = blend_weight[pre_f] + alpha
+                    delta_pos[pre_f] = (delta_pos[pre_f] * blend_weight[pre_f] + (alpha * delta_start) * alpha) / w_sum
+                    blend_weight[pre_f] = max(float(blend_weight[pre_f]), alpha)
+                else:
+                    delta_pos[pre_f] = alpha * delta_start
+                    blend_weight[pre_f] = alpha
+            if post_f < num_frames and blend_weight[post_f] < 0.999:
+                if blend_weight[post_f] > 1e-4:
+                    w_sum = blend_weight[post_f] + alpha
+                    delta_pos[post_f] = (delta_pos[post_f] * blend_weight[post_f] + (alpha * delta_end) * alpha) / w_sum
+                    blend_weight[post_f] = max(float(blend_weight[post_f]), alpha)
+                else:
+                    delta_pos[post_f] = alpha * delta_end
+                    blend_weight[post_f] = alpha
 
     for locked_f in locked_set:
         if 0 <= locked_f < num_frames:
-            needs_taper = float(np.linalg.norm(target_pos[locked_f] - ankle_pos[locked_f])) > 0.01
+            needs_taper = float(np.linalg.norm(delta_pos[locked_f])) > 0.01
             blend_weight[locked_f] = 0.0
-            target_pos[locked_f] = ankle_pos[locked_f]
+            delta_pos[locked_f] = 0.0
             if needs_taper:
                 for offset in range(1, 3):
                     scale = float(offset) / 3.0
                     for nf in (locked_f - offset, locked_f + offset):
                         if 0 <= nf < num_frames and blend_weight[nf] > 1e-4:
-                            target_pos[nf] = ankle_pos[nf] + scale * (target_pos[nf] - ankle_pos[nf])
+                            delta_pos[nf] *= scale
                             blend_weight[nf] *= scale
+
+    delta_pos = _smooth_delta_curve(delta_pos, locked_set, passes=2)
+    target_pos = ankle_pos + delta_pos
 
     leg_drop = np.zeros(num_frames, dtype=np.float32)
     if max_pelvis_drop_m > 0.0:
         for f in range(num_frames):
             if blend_weight[f] <= 0.05 or f in locked_set:
                 continue
-            pull_vec = target_pos[f] - ankle_pos[f]
-            pull_dist = float(np.linalg.norm(pull_vec))
-            if pull_dist > max_pull_m:
-                pull_vec = pull_vec * (max_pull_m / pull_dist)
-            desired_tgt = ankle_pos[f] + pull_vec
+            desired_tgt = target_pos[f]
             hip_p = world_pos[f, hip_idx]
             horiz_d = float(np.hypot(desired_tgt[0] - hip_p[0], desired_tgt[2] - hip_p[2]))
             vert_d = float(hip_p[1] - desired_tgt[1])
@@ -377,9 +431,9 @@ def _solve_leg_ik(
     fixed_local_rots: np.ndarray,
     max_pull_m: float,
 ) -> None:
-    """Pass 3 (per leg): solves analytic 2-bone IK into fixed_local_rots in place."""
+    """Pass 3 (per leg): solves smooth analytic 2-bone IK into fixed_local_rots in place."""
     hip_idx, knee_idx, ankle_idx = plan["hip_idx"], plan["knee_idx"], plan["ankle_idx"]
-    target_pos, blend_weight, safe_leg_reach = plan["target_pos"], plan["blend_weight"], plan["safe_leg_reach"]
+    target_pos, blend_weight = plan["target_pos"], plan["blend_weight"]
     ankle_pos = world_pos[:, ankle_idx, :]
     hip_parent = parents[hip_idx]
 
@@ -393,12 +447,6 @@ def _solve_leg_ik(
         if pull_dist > max_pull_m:
             pull_vec = pull_vec * (max_pull_m / pull_dist)
         safe_target = ankle_pos[f] + pull_vec
-
-        cur_reach = float(np.linalg.norm(ankle_pos[f] - world_pos[f, hip_idx]))
-        tgt_reach = float(np.linalg.norm(safe_target - world_pos[f, hip_idx]))
-        if tgt_reach > max(safe_leg_reach, cur_reach) and tgt_reach > cur_reach + 1e-5:
-            reach_scale = max(0.0, (max(safe_leg_reach, cur_reach) - cur_reach) / (tgt_reach - cur_reach))
-            safe_target = ankle_pos[f] + reach_scale * (safe_target - ankle_pos[f])
 
         parent_rot = world_rot[f, hip_parent] if hip_parent >= 0 else np.eye(3, dtype=np.float32)
         new_hip_l, new_knee_l, new_ankle_l = _solve_two_bone_ik_frame(
