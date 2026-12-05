@@ -13,16 +13,19 @@ import json
 import math
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
+import numpy as np
 import blf
 import bpy
 import gpu
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 from bpy_extras.view3d_utils import location_3d_to_region_2d
 from gpu_extras.batch import batch_for_shader
-from mathutils import Matrix, Quaternion, Vector, geometry
+from mathutils import Euler, Matrix, Quaternion, Vector, geometry
 
 # Detect self-contained plug-and-play release layout (<addon>/runtime + <addon>/model + <addon>/inference).
 _ADDON_DIR = Path(__file__).resolve().parent
@@ -976,6 +979,831 @@ def bake_motion_to_armature(
     arm_obj.update_tag()
 
 
+# --- Target Rig Mapping & Retargeting Bridge ---
+
+_MAPPING_GROUPS = (
+    ("Core", (
+        ("Hips", "Hips / COG"),
+        ("Chest", "Spine 1"),
+        ("Chest2", "Spine 2"),
+        ("Chest3", "Spine 3"),
+        ("Chest4", "Chest (Top)"),
+        ("Neck", "Neck"),
+        ("Head", "Head"),
+    )),
+    ("Left Arm", (
+        ("LeftCollar", "Collar"),
+        ("LeftShoulder", "Upper Arm"),
+        ("LeftElbow", "Forearm"),
+        ("LeftWrist", "Hand / Wrist"),
+    )),
+    ("Right Arm", (
+        ("RightCollar", "Collar"),
+        ("RightShoulder", "Upper Arm"),
+        ("RightElbow", "Forearm"),
+        ("RightWrist", "Hand / Wrist"),
+    )),
+    ("Left Leg", (
+        ("LeftHip", "Thigh"),
+        ("LeftKnee", "Shin / Calf"),
+        ("LeftAnkle", "Foot / Ankle"),
+        ("LeftToe", "Toe / Ball"),
+    )),
+    ("Right Leg", (
+        ("RightHip", "Thigh"),
+        ("RightKnee", "Shin / Calf"),
+        ("RightAnkle", "Foot / Ankle"),
+        ("RightToe", "Toe / Ball"),
+    )),
+)
+
+_LIMB_UI_SPEC = (
+    ("left_arm", "Left Arm", "Hand IK", "Elbow Pole", "map_left_arm_mode", "map_left_arm_ik", "map_left_arm_pole"),
+    ("right_arm", "Right Arm", "Hand IK", "Elbow Pole", "map_right_arm_mode", "map_right_arm_ik", "map_right_arm_pole"),
+    ("left_leg", "Left Leg", "Foot IK", "Knee Pole", "map_left_leg_mode", "map_left_leg_ik", "map_left_leg_pole"),
+    ("right_leg", "Right Leg", "Foot IK", "Knee Pole", "map_right_leg_mode", "map_right_leg_ik", "map_right_leg_pole"),
+)
+
+
+def _get_retarget_module(s=None):
+    """Imports shared pure-NumPy inference.retarget from bundled addon or dev project dir."""
+    candidates = [_ADDON_DIR, _REPO_ROOT]
+    if s is not None and getattr(s, "project_dir", ""):
+        candidates.append(Path(s.project_dir))
+    for root in candidates:
+        if (root / "inference" / "retarget.py").exists():
+            root_str = str(root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            break
+    from inference import retarget as retarget_mod
+    return retarget_mod
+
+
+def _collect_rig_rest_transforms_bvh(arm_obj, use_current_pose: bool = False):
+    """Collects world head positions & orthonormalized 3x3 rotations in BVH Y-up meters."""
+    mat_w = arm_obj.matrix_world
+    rot_w = mat_w.to_quaternion().to_matrix()
+    rest_pos = {}
+    rest_rot = {}
+    if use_current_pose:
+        arm_eval = arm_obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mat_w = arm_eval.matrix_world
+        rot_w = mat_w.to_quaternion().to_matrix()
+        for pb in arm_eval.pose.bones:
+            p_bvh = M_BL_TO_BVH @ (mat_w @ pb.head)
+            r_bvh = M_BL_TO_BVH @ (rot_w @ pb.matrix.to_3x3().to_quaternion().to_matrix())
+            rest_pos[pb.name] = [float(p_bvh.x), float(p_bvh.y), float(p_bvh.z)]
+            rest_rot[pb.name] = [[float(r_bvh[r][c]) for c in range(3)] for r in range(3)]
+    else:
+        for b in arm_obj.data.bones:
+            p_bvh = M_BL_TO_BVH @ (mat_w @ b.head_local)
+            r_bvh = M_BL_TO_BVH @ (rot_w @ b.matrix_local.to_3x3().to_quaternion().to_matrix())
+            rest_pos[b.name] = [float(p_bvh.x), float(p_bvh.y), float(p_bvh.z)]
+            rest_rot[b.name] = [[float(r_bvh[r][c]) for c in range(3)] for r in range(3)]
+    return rest_pos, rest_rot
+
+
+def _collect_rig_ik_props(arm_obj) -> dict:
+    """Reads numeric/bool custom properties on pose bones related to IK/FK switches."""
+    out = {}
+    for pb in arm_obj.pose.bones:
+        props = {}
+        for k in pb.keys():
+            kl = str(k).lower()
+            if any(w in kl for w in ("ik", "fk", "pole", "spine")):
+                v = pb[k]
+                if isinstance(v, (int, float, bool)):
+                    props[str(k)] = float(v)
+        if props:
+            out[pb.name] = props
+    return out
+
+
+def _ensure_mapping_rows(s) -> None:
+    """Ensures s.rig_mappings contains one row per canonical 23-joint entry."""
+    rt = _get_retarget_module(s)
+    existing = {item.canonical_bone for item in s.rig_mappings}
+    for jname in rt.CANONICAL_JOINTS:
+        if jname not in existing:
+            item = s.rig_mappings.add()
+            item.canonical_bone = jname
+
+
+def _get_mapping_item(s, canonical_name: str):
+    for item in s.rig_mappings:
+        if item.canonical_bone == canonical_name:
+            return item
+    return None
+
+
+def _apply_mapping_profile_to_settings(s, profile: dict) -> None:
+    """Populates Blender UI mapping properties from a portable retarget profile dict."""
+    _ensure_mapping_rows(s)
+    s.mapping_template = str(profile.get("template", "Custom"))
+    s.mapping_split_controls = bool(profile.get("split_deform_control", False))
+    read_map = profile.get("read_map", {})
+    write_map = profile.get("write_map", read_map)
+    for item in s.rig_mappings:
+        cname = item.canonical_bone
+        item.read_bone = str(read_map.get(cname, ""))
+        item.write_bone = str(write_map.get(cname, item.read_bone))
+
+    limb_modes = profile.get("limb_modes", {})
+    ik_controls = profile.get("ik_controls", {})
+    for limb, _, _, _, mode_prop, ik_prop, pole_prop in _LIMB_UI_SPEC:
+        setattr(s, mode_prop, "IK" if str(limb_modes.get(limb, "FK")).upper() == "IK" else "FK")
+        ctl = ik_controls.get(limb, {})
+        setattr(s, ik_prop, str(ctl.get("target", "")))
+        setattr(s, pole_prop, str(ctl.get("pole", "")))
+
+    s.mapping_rig_props_json = json.dumps(profile.get("rig_prop_overrides", []))
+
+
+def _build_mapping_profile_from_settings(s) -> dict:
+    """Builds a portable retarget profile dict from current Blender UI mapping properties."""
+    read_map = {}
+    write_map = {}
+    for item in s.rig_mappings:
+        if item.read_bone:
+            read_map[item.canonical_bone] = item.read_bone
+        wb = item.write_bone if s.mapping_split_controls else item.read_bone
+        if wb:
+            write_map[item.canonical_bone] = wb
+    limb_modes = {}
+    ik_controls = {}
+    for limb, _, _, _, mode_prop, ik_prop, pole_prop in _LIMB_UI_SPEC:
+        limb_modes[limb] = str(getattr(s, mode_prop, "FK")).upper()
+        ik_controls[limb] = {
+            "target": str(getattr(s, ik_prop, "")),
+            "pole": str(getattr(s, pole_prop, "")),
+        }
+    try:
+        overrides = json.loads(s.mapping_rig_props_json) if s.mapping_rig_props_json else []
+    except Exception:
+        overrides = []
+    return {
+        "template": s.mapping_template or "Custom",
+        "split_deform_control": bool(s.mapping_split_controls),
+        "read_map": read_map,
+        "write_map": write_map,
+        "limb_modes": limb_modes,
+        "ik_controls": ik_controls,
+        "rig_prop_overrides": overrides,
+    }
+
+
+def _calibrate_target_rig_from_settings(s):
+    """Computes RigCalibration for s.target_rig and refreshes s.mapping_status badge."""
+    arm = s.target_rig
+    if arm is None or arm.type != "ARMATURE":
+        s.mapping_status = "Assign a Target Rig"
+        return None
+    rt = _get_retarget_module(s)
+    profile = _build_mapping_profile_from_settings(s)
+    if s.mapping_use_custom_tpose and s.mapping_custom_tpose_json:
+        snap = json.loads(s.mapping_custom_tpose_json)
+        rest_pos, rest_rot = snap["rest_pos"], snap["rest_rot"]
+        auto_tpose = False
+    else:
+        rest_pos, rest_rot = _collect_rig_rest_transforms_bvh(arm, use_current_pose=False)
+        auto_tpose = bool(s.mapping_auto_tpose)
+    calib = rt.calibrate_rig(
+        profile=profile,
+        rest_world_pos_m=rest_pos,
+        rest_world_rot=rest_rot,
+        auto_tpose=auto_tpose,
+    )
+    pose_tag = "Custom T-Pose" if s.mapping_use_custom_tpose else (
+        f"A-Pose {calib['arm_drop_deg']:.0f}deg" if abs(calib["arm_drop_deg"]) > 5.0 else "T-Pose"
+    )
+    yaw_tag = f" · Yaw {calib['facing_yaw_deg']:.0f}deg" if abs(calib["facing_yaw_deg"]) > 5.0 else ""
+    s.mapping_status = (
+        f"{calib['template']} · {calib['mapped_count']}/23 · {calib['leg_scale']:.2f}x · {pose_tag}{yaw_tag}"
+    )
+    return calib
+
+
+def _on_target_rig_update(self, context):
+    """Auto-maps a newly picked Target Rig when its mapping table is empty."""
+    arm = self.target_rig
+    if arm is None or arm.type != "ARMATURE":
+        self.mapping_status = "Assign a Target Rig"
+        return
+    self.mapping_use_custom_tpose = False
+    self.mapping_custom_tpose_json = ""
+    rt = _get_retarget_module(self)
+    deform_names = [b.name for b in arm.data.bones if b.use_deform]
+    profile = rt.auto_map_rig(
+        [b.name for b in arm.data.bones],
+        deform_bones=deform_names,
+        ik_props=_collect_rig_ik_props(arm),
+    )
+    _apply_mapping_profile_to_settings(self, profile)
+    _calibrate_target_rig_from_settings(self)
+
+
+def _bvh_rt_to_bl_world_mat(rot_bvh, pos_bvh=None) -> Matrix:
+    r_bvh = Matrix((
+        (float(rot_bvh[0, 0]), float(rot_bvh[0, 1]), float(rot_bvh[0, 2])),
+        (float(rot_bvh[1, 0]), float(rot_bvh[1, 1]), float(rot_bvh[1, 2])),
+        (float(rot_bvh[2, 0]), float(rot_bvh[2, 1]), float(rot_bvh[2, 2])),
+    ))
+    m = (M_BVH_TO_BL @ r_bvh).to_4x4()
+    if pos_bvh is not None:
+        m.translation = M_BVH_TO_BL @ Vector((float(pos_bvh[0]), float(pos_bvh[1]), float(pos_bvh[2])))
+    return m
+
+
+def _has_active_bone_constraints(pb) -> bool:
+    for c in pb.constraints:
+        if not c.mute and getattr(c, "influence", 1.0) > 1e-4:
+            return True
+    return False
+
+
+def _mute_driven_mesh_modifiers(arm_obj):
+    saved = []
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        driven = (obj.parent == arm_obj) or any(
+            m.type == "ARMATURE" and getattr(m, "object", None) == arm_obj for m in obj.modifiers
+        )
+        if not driven:
+            continue
+        for mod in obj.modifiers:
+            if mod.show_viewport:
+                saved.append((mod, True))
+                mod.show_viewport = False
+    return saved
+
+
+def bake_retargeted_to_blender_rig(
+    context,
+    arm_obj,
+    retarget_data: dict,
+    start_frame: int = 1,
+    boundary_ctrl_locks=None,
+    boundary_ease_frames: int = 4,
+    splice_existing: bool = False,
+    pose_only: bool = False,
+) -> None:
+    """Fast top-down lazy-depsgraph baker onto arbitrary Blender FK/IK rigs preserving rotation modes.
+
+    When ``boundary_ctrl_locks`` is provided (list of ``(frame_idx_0based, ctrl_transforms_dict)``),
+    smoothly cosine-tapers any round-trip residual so artist-posed Start/End/In-Between frames match
+    the original control transforms identically. When ``splice_existing`` is True, preserves existing
+    keyframes outside ``[start_frame, start_frame + num_frames - 1]``.
+    """
+    rt = _get_retarget_module()
+    num_frames = int(retarget_data["target_root_m"].shape[0])
+    if num_frames == 0:
+        return
+    arm_inv = arm_obj.matrix_world.inverted()
+
+    for ov in retarget_data.get("rig_prop_overrides", []):
+        pb = arm_obj.pose.bones.get(ov["bone"])
+        if pb is not None and ov["prop"] in pb:
+            pb[ov["prop"]] = ov["value"]
+
+    prev_action = arm_obj.animation_data.action if (arm_obj.animation_data is not None) else None
+    if arm_obj.animation_data is not None:
+        arm_obj.animation_data.action = None
+    for pb in arm_obj.pose.bones:
+        pb.location = (0.0, 0.0, 0.0)
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.scale = (1.0, 1.0, 1.0)
+    context.view_layer.update()
+
+    rest_mat = {b.name: b.matrix_local.copy() for b in arm_obj.data.bones}
+    rest_inv = {name: m.inverted() for name, m in rest_mat.items()}
+
+    # Handle connected/location-locked Hips (e.g. KayKit FBX root -> hips) via unconnected ancestor.
+    hips_ctrl = retarget_data["hips_ctrl"]
+    hips_loc_pb = None
+    hips_loc_rest_offset_bl = Vector((0.0, 0.0, 0.0))
+    if hips_ctrl is not None:
+        hpb = arm_obj.pose.bones.get(hips_ctrl["bone"])
+        if hpb is not None and (hpb.bone.use_connect or all(hpb.lock_location)) and hpb.parent is not None:
+            anc = hpb.parent
+            while anc is not None and (anc.bone.use_connect or all(anc.lock_location)):
+                anc = anc.parent
+            if anc is not None:
+                hips_loc_pb = anc
+                hips_loc_rest_offset_bl = (arm_obj.matrix_world @ hpb.bone.head_local) - (arm_obj.matrix_world @ anc.bone.head_local)
+
+    curves = {}
+    prev_rot = {}
+
+    def _record_loc(pb, loc_vec):
+        for i in range(3):
+            if not pb.lock_location[i]:
+                curves.setdefault((pb.name, "location", i), []).append(float(loc_vec[i]))
+
+    def _record_rot(pb, rot_mat3: Matrix):
+        mode = pb.rotation_mode
+        if mode == "QUATERNION":
+            q = rot_mat3.to_quaternion().normalized()
+            if pb.name in prev_rot and prev_rot[pb.name].dot(q) < 0.0:
+                q = -q
+            prev_rot[pb.name] = q.copy()
+            pb.rotation_quaternion = q
+            for i in range(4):
+                curves.setdefault((pb.name, "rotation_quaternion", i), []).append(float(q[i]))
+        elif mode == "AXIS_ANGLE":
+            axis, angle = rot_mat3.to_quaternion().to_axis_angle()
+            vals = (angle, axis.x, axis.y, axis.z)
+            pb.rotation_axis_angle = vals
+            for i in range(4):
+                curves.setdefault((pb.name, "rotation_axis_angle", i), []).append(float(vals[i]))
+        else:
+            prev_e = prev_rot.get(pb.name)
+            e = rot_mat3.to_euler(mode, prev_e) if prev_e is not None else rot_mat3.to_euler(mode)
+            prev_rot[pb.name] = e.copy()
+            pb.rotation_euler = e
+            for i in range(3):
+                curves.setdefault((pb.name, "rotation_euler", i), []).append(float(e[i]))
+
+    def _try_analytical_parent_pose(pb, known_pose: dict):
+        if _has_active_bone_constraints(pb):
+            return None
+        if pb.parent is None:
+            return Matrix.Identity(4)
+        cur = pb.parent
+        while cur is not None:
+            if cur.name in known_pose:
+                return known_pose[cur.name] @ rest_inv[cur.name] @ rest_mat[pb.parent.name]
+            if _has_active_bone_constraints(cur) or not cur.bone.use_inherit_rotation:
+                return None
+            cur = cur.parent
+        return rest_mat[pb.parent.name]
+
+    fk_list = retarget_data["fk_rotations"]
+    ik_targets = retarget_data["ik_targets"]
+    ik_poles = retarget_data["ik_poles"]
+
+    canon_depth = {}
+    for j_idx, jname in enumerate(rt.CANONICAL_JOINTS):
+        d = 0
+        p = rt.CANONICAL_PARENTS[j_idx]
+        while p >= 0:
+            d += 1
+            p = rt.CANONICAL_PARENTS[p]
+        canon_depth[jname] = d
+
+    fk_pre_ik = [item for item in fk_list if "toe" not in item["canonical"].lower()]
+    fk_toes = [item for item in fk_list if "toe" in item["canonical"].lower()]
+    fk_tiers = {}
+    for item in fk_pre_ik:
+        fk_tiers.setdefault(canon_depth.get(item["canonical"], 10), []).append(item)
+    fk_tier_keys = sorted(fk_tiers.keys())
+
+    muted_mods = _mute_driven_mesh_modifiers(arm_obj)
+    vl = context.view_layer
+    try:
+        for f in range(num_frames):
+            known_pose = {}
+            dirty = False
+
+            def _flush_if_needed(tier_bones):
+                nonlocal dirty
+                if not dirty:
+                    return
+                if any(pb is not None and _try_analytical_parent_pose(pb, known_pose) is None for pb in tier_bones):
+                    vl.update()
+                    dirty = False
+
+            def _apply_bone(pb, m_world: Matrix, write_loc: bool, write_rot: bool):
+                nonlocal dirty
+                m_pose_in = arm_inv @ m_world
+                r_pose = m_pose_in.to_quaternion().to_matrix().to_4x4()
+                m_parent_pose = _try_analytical_parent_pose(pb, known_pose)
+                if m_parent_pose is not None:
+                    m_zero_pose = (m_parent_pose @ rest_inv[pb.parent.name] @ rest_mat[pb.name]) if pb.parent else rest_mat[pb.name]
+                    r_pose.translation = m_pose_in.translation if write_loc else m_zero_pose.translation
+                    m_local = m_zero_pose.inverted() @ r_pose
+                else:
+                    r_pose.translation = m_pose_in.translation if write_loc else pb.matrix.translation
+                    m_local = arm_obj.convert_space(pose_bone=pb, matrix=r_pose, from_space="POSE", to_space="LOCAL")
+                known_pose[pb.name] = r_pose.copy()
+                if write_loc:
+                    pb.location = m_local.translation
+                    _record_loc(pb, m_local.translation)
+                if write_rot:
+                    _record_rot(pb, m_local.to_3x3())
+                dirty = True
+
+            if hips_ctrl is not None:
+                pb = arm_obj.pose.bones.get(hips_ctrl["bone"])
+                if pb is not None:
+                    m_w = _bvh_rt_to_bl_world_mat(hips_ctrl["rot"][f], hips_ctrl["pos_m"][f])
+                    if hips_loc_pb is not None:
+                        root_pos_bl = m_w.translation - hips_loc_rest_offset_bl
+                        m_root_w = Matrix.Translation(root_pos_bl) @ (
+                            arm_obj.matrix_world.to_quaternion().to_matrix() @ rest_mat[hips_loc_pb.name].to_3x3()
+                        ).to_4x4()
+                        _apply_bone(hips_loc_pb, m_root_w, write_loc=True, write_rot=False)
+                        _apply_bone(pb, m_w, write_loc=False, write_rot=True)
+                    else:
+                        _apply_bone(pb, m_w, write_loc=True, write_rot=True)
+
+            for dk in fk_tier_keys:
+                tier_items = fk_tiers[dk]
+                _flush_if_needed([arm_obj.pose.bones.get(it["bone"]) for it in tier_items])
+                for item in tier_items:
+                    pb = arm_obj.pose.bones.get(item["bone"])
+                    if pb is not None:
+                        _apply_bone(pb, _bvh_rt_to_bl_world_mat(item["rot"][f], None), write_loc=False, write_rot=True)
+
+            if ik_targets:
+                _flush_if_needed([arm_obj.pose.bones.get(td["bone"]) for td in ik_targets.values()])
+                for tdata in ik_targets.values():
+                    pb = arm_obj.pose.bones.get(tdata["bone"])
+                    if pb is not None:
+                        _apply_bone(pb, _bvh_rt_to_bl_world_mat(tdata["rot"][f], tdata["pos_m"][f]), write_loc=True, write_rot=True)
+
+            if ik_poles:
+                _flush_if_needed([arm_obj.pose.bones.get(pd["bone"]) for pd in ik_poles.values()])
+                for pdata in ik_poles.values():
+                    pb = arm_obj.pose.bones.get(pdata["bone"])
+                    if pb is None:
+                        continue
+                    p_bvh = pdata["pos_m"][f]
+                    p_bl_w = M_BVH_TO_BL @ Vector((float(p_bvh[0]), float(p_bvh[1]), float(p_bvh[2])))
+                    m_parent_pose = _try_analytical_parent_pose(pb, known_pose)
+                    if m_parent_pose is not None:
+                        m_zero_pose = (m_parent_pose @ rest_inv[pb.parent.name] @ rest_mat[pb.name]) if pb.parent else rest_mat[pb.name]
+                        m_pose_tgt = m_zero_pose.copy()
+                        m_pose_tgt.translation = arm_inv @ p_bl_w
+                        m_local = m_zero_pose.inverted() @ m_pose_tgt
+                    else:
+                        m_pose_tgt = pb.matrix.copy()
+                        m_pose_tgt.translation = arm_inv @ p_bl_w
+                        m_local = arm_obj.convert_space(pose_bone=pb, matrix=m_pose_tgt, from_space="POSE", to_space="LOCAL")
+                    pb.location = m_local.translation
+                    _record_loc(pb, m_local.translation)
+                    dirty = True
+
+            if fk_toes:
+                _flush_if_needed([arm_obj.pose.bones.get(it["bone"]) for it in fk_toes])
+                for item in fk_toes:
+                    pb = arm_obj.pose.bones.get(item["bone"])
+                    if pb is not None:
+                        _apply_bone(pb, _bvh_rt_to_bl_world_mat(item["rot"][f], None), write_loc=False, write_rot=True)
+    finally:
+        for mod, prev in muted_mods:
+            try:
+                mod.show_viewport = prev
+            except Exception:
+                pass
+
+    if pose_only:
+        context.view_layer.update()
+        return
+
+    # Smoothly taper any round-trip control residual onto hard-locked artist poses (0.000mm exact boundaries).
+    if boundary_ctrl_locks and num_frames >= 2:
+        _apply_boundary_ctrl_residual_easing(
+            curves, num_frames, boundary_ctrl_locks, ease_frames=max(0, int(boundary_ease_frames))
+        )
+
+    keep_start = int(start_frame)
+    keep_end = int(start_frame) + num_frames - 1
+    do_splice = bool(splice_existing and prev_action is not None)
+    if do_splice:
+        if arm_obj.animation_data is None:
+            arm_obj.animation_data_create()
+        arm_obj.animation_data.action = prev_action
+        fcurves = _get_action_fcurves(arm_obj, prev_action.name, clear=False)
+    else:
+        fcurves = _get_action_fcurves(arm_obj, f"{arm_obj.name}_Inbetweener_Action", clear=True)
+
+    frames_1based = [float(start_frame + f) for f in range(num_frames)]
+    coords = [0.0] * (2 * num_frames)
+    coords[0::2] = frames_1based
+    for (bname, prop, idx), vals in curves.items():
+        if len(vals) != num_frames:
+            continue
+        dp = f'pose.bones["{bname}"].{prop}'
+        if do_splice:
+            fc = fcurves.find(dp, index=idx) or fcurves.new(data_path=dp, index=idx)
+            _splice_fcurve_range(fc, keep_start, keep_end, vals, negate_after=False)
+        else:
+            fc = fcurves.new(data_path=dp, index=idx)
+            fc.keyframe_points.add(num_frames)
+            coords[1::2] = vals
+            fc.keyframe_points.foreach_set("co", coords)
+            fc.update()
+    arm_obj.update_tag()
+
+
+def _apply_boundary_ctrl_residual_easing(
+    curves: dict,
+    num_frames: int,
+    boundary_ctrl_locks: list,
+    ease_frames: int = 4,
+) -> None:
+    """Blends exact artist control transforms into baked F-Curve channels with a raised-cosine envelope."""
+    valid_locks = sorted(
+        [(int(f_idx), cmap) for f_idx, cmap in boundary_ctrl_locks if 0 <= int(f_idx) < num_frames and cmap],
+        key=lambda item: item[0],
+    )
+    if not valid_locks:
+        return
+    lock_frames = [f for f, _ in valid_locks]
+
+    def _spans(pos_in_list: int):
+        lf = lock_frames[pos_in_list]
+        prev_lf = lock_frames[pos_in_list - 1] if pos_in_list > 0 else -1
+        next_lf = lock_frames[pos_in_list + 1] if pos_in_list + 1 < len(lock_frames) else num_frames
+        l_span = min(ease_frames, (lf - prev_lf - 1) // 2) if prev_lf >= 0 else min(ease_frames, lf)
+        r_span = min(ease_frames, (next_lf - lf - 1) // 2) if next_lf < num_frames else min(ease_frames, num_frames - 1 - lf)
+        return l_span, r_span
+
+    def _envelope(lf: int, l_span: int, r_span: int):
+        pts = [(lf, 1.0)]
+        for off in range(1, l_span + 1):
+            pts.append((lf - off, 0.5 * (1.0 + math.cos(math.pi * off / (l_span + 1)))))
+        for off in range(1, r_span + 1):
+            pts.append((lf + off, 0.5 * (1.0 + math.cos(math.pi * off / (r_span + 1)))))
+        return pts
+
+    for pos_i, (lf, ctrl_map) in enumerate(valid_locks):
+        l_span, r_span = _spans(pos_i)
+        env = _envelope(lf, l_span, r_span)
+        for bname, cdata in ctrl_map.items():
+            # Location channels
+            orig_loc = cdata.get("loc")
+            if orig_loc is not None:
+                for ch in range(3):
+                    key = (bname, "location", ch)
+                    arr = curves.get(key)
+                    if arr is not None and len(arr) == num_frames:
+                        res = float(orig_loc[ch]) - float(arr[lf])
+                        if abs(res) > 1e-6:
+                            for f_i, alpha in env:
+                                arr[f_i] = float(arr[f_i]) + alpha * res
+
+            mode = str(cdata.get("rot_mode", "QUATERNION"))
+            orig_rot = cdata.get("rot")
+            if orig_rot is None:
+                continue
+
+            if mode == "QUATERNION":
+                q_keys = [(bname, "rotation_quaternion", ch) for ch in range(4)]
+                if all(k in curves and len(curves[k]) == num_frames for k in q_keys):
+                    q_baked = Quaternion([curves[k][lf] for k in q_keys]).normalized()
+                    q_orig = Quaternion(orig_rot).normalized()
+                    if q_orig.dot(q_baked) < 0.0:
+                        q_orig = -q_orig
+                    q_delta = (q_orig @ q_baked.inverted()).normalized()
+                    ident = Quaternion((1.0, 0.0, 0.0, 0.0))
+                    for f_i, alpha in env:
+                        q_cur = Quaternion([curves[k][f_i] for k in q_keys]).normalized()
+                        q_new = (ident.slerp(q_delta, alpha) @ q_cur).normalized()
+                        if f_i > 0:
+                            q_prev = Quaternion([curves[k][f_i - 1] for k in q_keys])
+                            if q_prev.dot(q_new) < 0.0:
+                                q_new = -q_new
+                        for ch in range(4):
+                            curves[q_keys[ch]][f_i] = float(q_new[ch])
+            elif mode != "AXIS_ANGLE":
+                e_keys = [(bname, "rotation_euler", ch) for ch in range(3)]
+                if all(k in curves and len(curves[k]) == num_frames for k in e_keys):
+                    e_baked = Euler([curves[k][lf] for k in e_keys], mode)
+                    e_orig = Euler(orig_rot, mode)
+                    e_orig.make_compatible(e_baked)
+                    res_e = [float(e_orig[ch] - e_baked[ch]) for ch in range(3)]
+                    if max(abs(r) for r in res_e) > 1e-6:
+                        for f_i, alpha in env:
+                            for ch in range(3):
+                                curves[e_keys[ch]][f_i] = float(curves[e_keys[ch]][f_i]) + alpha * res_e[ch]
+
+
+def _is_target_pose_mode(s) -> bool:
+    return bool(s.use_rig_mapping and s.target_rig is not None and s.target_pose_source == "TARGET")
+
+
+def _collect_mapped_control_bone_names(arm_obj, s) -> list:
+    """Lists all mapped write/IK/pole control bones (plus root ancestor if Hips is connected)."""
+    profile = _build_mapping_profile_from_settings(s)
+    names = set(profile.get("write_map", {}).values())
+    for ctl in profile.get("ik_controls", {}).values():
+        if ctl.get("target"):
+            names.add(ctl["target"])
+        if ctl.get("pole"):
+            names.add(ctl["pole"])
+    hips_b = profile.get("write_map", {}).get("Hips", "")
+    if hips_b and hips_b in arm_obj.pose.bones:
+        hpb = arm_obj.pose.bones[hips_b]
+        if (hpb.bone.use_connect or all(hpb.lock_location)) and hpb.parent is not None:
+            anc = hpb.parent
+            while anc is not None and (anc.bone.use_connect or all(anc.lock_location)):
+                anc = anc.parent
+            if anc is not None:
+                names.add(anc.name)
+    return sorted(n for n in names if n and n in arm_obj.pose.bones)
+
+
+def _capture_target_rig_snapshot(context, arm_obj, s, frame: int = None) -> dict:
+    """Captures evaluated deform world transforms + exact local control transforms from Target Rig."""
+    scene = context.scene
+    orig_frame = scene.frame_current
+    target_f = int(frame) if frame is not None else int(orig_frame)
+    try:
+        if frame is not None and int(frame) != int(orig_frame):
+            scene.frame_set(target_f)
+        context.view_layer.update()
+        profile = _build_mapping_profile_from_settings(s)
+        read_bones = set(profile.get("read_map", {}).values())
+        all_pos, all_rot = _collect_rig_rest_transforms_bvh(arm_obj, use_current_pose=True)
+        deform_pos = {b: all_pos[b] for b in read_bones if b in all_pos}
+        deform_rot = {b: all_rot[b] for b in read_bones if b in all_rot}
+
+        hips_read = profile.get("read_map", {}).get("Hips", "")
+        hips_p = deform_pos.get(hips_read, [0.0, 0.95, 0.0])
+        hips_xz_m = [float(hips_p[0]), float(hips_p[2])]
+
+        ctrl_transforms = {}
+        for bname in _collect_mapped_control_bone_names(arm_obj, s):
+            pb = arm_obj.pose.bones[bname]
+            mode = pb.rotation_mode
+            if mode == "QUATERNION":
+                rot_val = [float(v) for v in pb.rotation_quaternion]
+            elif mode == "AXIS_ANGLE":
+                rot_val = [float(v) for v in pb.rotation_axis_angle]
+            else:
+                rot_val = [float(v) for v in pb.rotation_euler]
+            ctrl_transforms[bname] = {
+                "loc": [float(v) for v in pb.location],
+                "rot_mode": mode,
+                "rot": rot_val,
+            }
+        return {
+            "frame": target_f,
+            "hips_xz_m": hips_xz_m,
+            "deform_pos": deform_pos,
+            "deform_rot": deform_rot,
+            "ctrl_transforms": ctrl_transforms,
+        }
+    finally:
+        if frame is not None and int(frame) != int(orig_frame):
+            scene.frame_set(orig_frame)
+
+
+def _restore_target_rig_snapshot(context, arm_obj, snap: dict) -> None:
+    """Restores a captured control snapshot back onto arm_obj in Pose Mode."""
+    for bname, cdata in snap.get("ctrl_transforms", {}).items():
+        pb = arm_obj.pose.bones.get(bname)
+        if pb is None:
+            continue
+        loc = cdata.get("loc")
+        if loc is not None:
+            for i in range(3):
+                if not pb.lock_location[i]:
+                    pb.location[i] = float(loc[i])
+        mode = str(cdata.get("rot_mode", pb.rotation_mode))
+        rot = cdata.get("rot")
+        if rot is not None:
+            if mode == "QUATERNION" and pb.rotation_mode == "QUATERNION":
+                pb.rotation_quaternion = rot
+            elif mode == "AXIS_ANGLE" and pb.rotation_mode == "AXIS_ANGLE":
+                pb.rotation_axis_angle = rot
+            elif pb.rotation_mode not in ("QUATERNION", "AXIS_ANGLE") and len(rot) == 3:
+                pb.rotation_euler = rot
+    context.view_layer.update()
+
+
+def _extract_canonical_motion_from_armature(context, gen_obj):
+    """Samples canonical (root_pos_m, local_rots, start_frame) arrays from Generated_Motion."""
+    rt = _get_retarget_module()
+    scene = context.scene
+    f0, f1 = _get_armature_frame_range(gen_obj, scene.frame_start, scene.frame_end)
+    num_f = max(1, f1 - f0 + 1)
+    num_j = len(rt.CANONICAL_JOINTS)
+    roots = np.zeros((num_f, 3), dtype=np.float32)
+    local_rots = np.repeat(np.eye(3, dtype=np.float32)[None, None, :, :], num_f, axis=0)
+    local_rots = np.repeat(local_rots, num_j, axis=1)
+
+    orig_frame = scene.frame_current
+    try:
+        for idx, f in enumerate(range(f0, f1 + 1)):
+            scene.frame_set(f)
+            pose = extract_armature_pose_bvh(context, gen_obj)
+            roots[idx] = pose["root_pos_m"]
+            for j_idx, jname in enumerate(rt.CANONICAL_JOINTS):
+                if jname in pose["local_rots"]:
+                    local_rots[idx, j_idx] = np.asarray(pose["local_rots"][jname], dtype=np.float32)
+    finally:
+        scene.frame_set(orig_frame)
+    return roots, local_rots, f0
+
+
+def _retarget_motion_dict_to_target(
+    context,
+    s,
+    motion_data: dict,
+    start_frame: int = 1,
+    target_meta: dict = None,
+) -> bool:
+    """Retargets worker motion payload (root_pos_m + local_quats_wxyz) onto s.target_rig."""
+    arm = s.target_rig
+    if not s.use_rig_mapping or arm is None or arm.type != "ARMATURE":
+        return False
+    rt = _get_retarget_module(s)
+    calib = _calibrate_target_rig_from_settings(s)
+    if calib is None or calib["mapped_count"] == 0:
+        return False
+
+    joint_names = list(motion_data["joint_names"])
+    root_pos_m = np.asarray(motion_data["root_pos_m"], dtype=np.float32)
+    quats_wxyz = np.asarray(motion_data["local_quats_wxyz"], dtype=np.float32)
+    num_f = quats_wxyz.shape[0]
+    name_to_src = {n: i for i, n in enumerate(joint_names)}
+
+    local_rots = np.repeat(np.eye(3, dtype=np.float32)[None, None, :, :], num_f, axis=0)
+    local_rots = np.repeat(local_rots, len(rt.CANONICAL_JOINTS), axis=1)
+    for j_idx, jname in enumerate(rt.CANONICAL_JOINTS):
+        src_i = name_to_src.get(jname)
+        if src_i is None:
+            continue
+        for f in range(num_f):
+            q = Quaternion((
+                float(quats_wxyz[f, src_i, 0]),
+                float(quats_wxyz[f, src_i, 1]),
+                float(quats_wxyz[f, src_i, 2]),
+                float(quats_wxyz[f, src_i, 3]),
+            )).normalized()
+            m3 = q.to_matrix()
+            local_rots[f, j_idx] = [[m3[r][c] for c in range(3)] for r in range(3)]
+
+    tmeta = target_meta or {}
+    locked_frames = []
+    boundary_ctrl_locks = []
+    if tmeta.get("start_ctrl"):
+        locked_frames.append(0)
+        boundary_ctrl_locks.append((0, tmeta["start_ctrl"]))
+    if tmeta.get("end_ctrl") and tmeta.get("end_is_hard", True):
+        locked_frames.append(num_f - 1)
+        boundary_ctrl_locks.append((num_f - 1, tmeta["end_ctrl"]))
+    for inb_f_idx, inb_ctrl in tmeta.get("inb_locks", []):
+        if 0 < int(inb_f_idx) < num_f - 1:
+            locked_frames.append(int(inb_f_idx))
+            boundary_ctrl_locks.append((int(inb_f_idx), inb_ctrl))
+
+    # In Target Rig Pose mode (target_meta present), input divided XZ by leg_scale so output MUST
+    # multiply back by leg_scale to keep 1:1 scene meters. In output-only Canonical mode, honor toggle.
+    use_scale_xz = True if target_meta is not None else bool(s.mapping_scale_root_xz)
+    retarget_data = rt.retarget_motion_to_target(
+        canon_root_m=root_pos_m,
+        canon_local_rots=local_rots,
+        calib=calib,
+        pred_contacts=None,
+        fps=float(motion_data.get("fps", 30.0)),
+        apply_target_foot_ik=bool(s.mapping_apply_foot_ik),
+        scale_root_xz=use_scale_xz,
+        anchor_start_xz_m=tmeta.get("anchor_start_xz_m"),
+        locked_frames=locked_frames,
+        target_handles=tmeta.get("raw_handles"),
+    )
+    bake_retargeted_to_blender_rig(
+        context,
+        arm,
+        retarget_data,
+        start_frame=start_frame,
+        boundary_ctrl_locks=boundary_ctrl_locks if boundary_ctrl_locks else None,
+        boundary_ease_frames=int(s.ease_frames) if s.boundary_ease else 0,
+        splice_existing=bool(tmeta.get("splice_existing", False)),
+    )
+    return True
+
+
+def _retarget_existing_generated_motion(context, s) -> bool:
+    """Retargets the current Generated_Motion clip directly onto s.target_rig without re-running inference."""
+    gen_obj = bpy.data.objects.get("Generated_Motion")
+    arm = s.target_rig
+    if gen_obj is None or arm is None or arm.type != "ARMATURE":
+        return False
+    rt = _get_retarget_module(s)
+    calib = _calibrate_target_rig_from_settings(s)
+    if calib is None or calib["mapped_count"] == 0:
+        return False
+    roots, local_rots, f0 = _extract_canonical_motion_from_armature(context, gen_obj)
+    retarget_data = rt.retarget_motion_to_target(
+        canon_root_m=roots,
+        canon_local_rots=local_rots,
+        calib=calib,
+        pred_contacts=None,
+        fps=float(context.scene.render.fps or 30.0),
+        apply_target_foot_ik=bool(s.mapping_apply_foot_ik),
+        scale_root_xz=bool(s.mapping_scale_root_xz),
+    )
+    bake_retargeted_to_blender_rig(context, arm, retarget_data, start_frame=f0)
+    return True
+
+
 def _draw_body_weights(layout, owner, prefix: str = "") -> None:
     layout.prop(owner, f"{prefix}root_weight", slider=True)
     col = layout.column(align=True)
@@ -998,6 +1826,8 @@ def _draw_axis_sliders(layout, settings, axes) -> None:
 
 class INBTW_InbetweenPose(bpy.types.PropertyGroup):
     armature: bpy.props.PointerProperty(name="Skeleton", type=bpy.types.Object, poll=_is_armature)
+    snapshot_json: bpy.props.StringProperty(name="Target Snapshot", default="", options={"HIDDEN"})
+    snapshot_label: bpy.props.StringProperty(name="Snapshot Label", default="")
     auto_frame: bpy.props.BoolProperty(name="Auto Frame", default=True, description="Place evenly by arc length")
     frame: bpy.props.IntProperty(name="Frame", default=36, min=2, max=1199)
     root_weight: bpy.props.FloatProperty(name="Root Position", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
@@ -1094,18 +1924,11 @@ class INBTW_PathTimingMarker(bpy.types.PropertyGroup):
 
 
 class INBTW_RigMappingItem(bpy.types.PropertyGroup):
-    """Maps one canonical model bone or effector to a bone/control on an arbitrary target rig."""
+    """Maps one canonical 100STYLE bone to a deform (read) bone and optional control (write) bone."""
 
     canonical_bone: bpy.props.StringProperty(name="Model Bone", default="")
-    target_bone: bpy.props.StringProperty(name="Target Control", default="")
-    drive_mode: bpy.props.EnumProperty(
-        name="Drive",
-        items=[
-            ("FK", "FK Rotation", "Retarget local bone rotation onto the target rig bone"),
-            ("IK", "IK Target", "Drive a world-space IK controller with the effector position"),
-        ],
-        default="FK",
-    )
+    read_bone: bpy.props.StringProperty(name="Deform Bone", default="")
+    write_bone: bpy.props.StringProperty(name="Control Bone", default="")
 
 
 def _on_clip_start_update(self, context):
@@ -1229,20 +2052,91 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     target_steps: bpy.props.IntProperty(name="Target Steps", default=4, min=1, max=40)
     show_advanced_motion: bpy.props.BoolProperty(name="Advanced Motion", default=False)
 
-    # Future rig retargeting / control mapping state.
+    # Target rig retargeting / control mapping state.
     use_rig_mapping: bpy.props.BoolProperty(
         name="Enable Target Rig Mapping",
         default=False,
-        description="Retarget generated motion onto a custom rig instead of the canonical skeleton",
+        description="Retarget generated motion onto a custom FK/IK character rig",
     )
     target_rig: bpy.props.PointerProperty(
         name="Target Rig",
         type=bpy.types.Object,
         poll=_is_armature,
-        description="Custom character armature to map model joints/effectors onto",
+        update=_on_target_rig_update,
+        description="Custom character armature to retarget generated motion onto",
     )
     rig_mappings: bpy.props.CollectionProperty(type=INBTW_RigMappingItem)
     active_mapping_idx: bpy.props.IntProperty(name="Active Mapping", default=0)
+    mapping_template: bpy.props.StringProperty(name="Template", default="Custom")
+    mapping_status: bpy.props.StringProperty(name="Mapping Status", default="Assign a Target Rig")
+    mapping_split_controls: bpy.props.BoolProperty(
+        name="Split Deform (Read) / Control (Write)",
+        default=False,
+        description="Use separate deform bones (e.g. DEF-*) and control bones (e.g. FK/IK controls) for complex rigs like Rigify or CloudRig",
+    )
+    mapping_auto_tpose: bpy.props.BoolProperty(
+        name="Auto A-Pose -> T-Pose",
+        default=True,
+        description="Automatically align angled A-pose rest limbs (such as Rigify) to canonical T-pose",
+    )
+    mapping_apply_foot_ik: bpy.props.BoolProperty(
+        name="Target Foot-Lock IK",
+        default=True,
+        description="Run scale-aware Foot-Lock IK in the target rig's own limb proportions to prevent foot skating",
+    )
+    mapping_scale_root_xz: bpy.props.BoolProperty(
+        name="Scale Travel by Leg Length",
+        default=True,
+        description="Scale root travel distance proportionally to target leg length so strides stay physically natural",
+    )
+    mapping_use_custom_tpose: bpy.props.BoolProperty(name="Use Custom T-Pose", default=False)
+    mapping_custom_tpose_json: bpy.props.StringProperty(name="Custom T-Pose Data", default="", options={"HIDDEN"})
+    mapping_rig_props_json: bpy.props.StringProperty(name="Rig Prop Overrides", default="[]", options={"HIDDEN"})
+
+    map_left_arm_mode: bpy.props.EnumProperty(
+        name="L Arm", items=[("FK", "FK", "Drive arm via FK bone rotations"), ("IK", "IK", "Drive arm via IK hand target & elbow pole")], default="FK"
+    )
+    map_right_arm_mode: bpy.props.EnumProperty(
+        name="R Arm", items=[("FK", "FK", "Drive arm via FK bone rotations"), ("IK", "IK", "Drive arm via IK hand target & elbow pole")], default="FK"
+    )
+    map_left_leg_mode: bpy.props.EnumProperty(
+        name="L Leg", items=[("FK", "FK", "Drive leg via FK bone rotations"), ("IK", "IK", "Drive leg via IK foot target & knee pole")], default="FK"
+    )
+    map_right_leg_mode: bpy.props.EnumProperty(
+        name="R Leg", items=[("FK", "FK", "Drive leg via FK bone rotations"), ("IK", "IK", "Drive leg via IK foot target & knee pole")], default="FK"
+    )
+    map_left_arm_ik: bpy.props.StringProperty(name="L Hand IK", default="")
+    map_left_arm_pole: bpy.props.StringProperty(name="L Elbow Pole", default="")
+    map_right_arm_ik: bpy.props.StringProperty(name="R Hand IK", default="")
+    map_right_arm_pole: bpy.props.StringProperty(name="R Elbow Pole", default="")
+    map_left_leg_ik: bpy.props.StringProperty(name="L Foot IK", default="")
+    map_left_leg_pole: bpy.props.StringProperty(name="L Knee Pole", default="")
+    map_right_leg_ik: bpy.props.StringProperty(name="R Foot IK", default="")
+    map_right_leg_pole: bpy.props.StringProperty(name="R Knee Pole", default="")
+
+    map_show_core: bpy.props.BoolProperty(name="Core", default=True)
+    map_show_arms: bpy.props.BoolProperty(name="Arms", default=True)
+    map_show_legs: bpy.props.BoolProperty(name="Legs", default=True)
+
+    # Single-Rig Target Pose Capture & Direct Timeline posing state (Step 4).
+    target_pose_source: bpy.props.EnumProperty(
+        name="Pose Source",
+        items=[
+            ("TARGET", "Target Rig", "Pose your mapped Target Rig directly via Snapshots or Timeline keyframes"),
+            ("CANONICAL", "Canonical Rigs", "Pose separate canonical 100STYLE Start/End/In-Between skeletons"),
+        ],
+        default="TARGET",
+    )
+    target_pose_from_timeline: bpy.props.BoolProperty(
+        name="Read Directly From Timeline",
+        default=False,
+        description="Read Start (clip Start F) and End (clip End F) poses directly from your Target Rig's keyed timeline on every Generate (preserves outer keys)",
+    )
+    target_start_snapshot_json: bpy.props.StringProperty(name="Start Snapshot", default="", options={"HIDDEN"})
+    target_start_frame: bpy.props.IntProperty(name="Start Captured Frame", default=1)
+    target_end_snapshot_json: bpy.props.StringProperty(name="End Snapshot", default="", options={"HIDDEN"})
+    target_end_frame: bpy.props.IntProperty(name="End Captured Frame", default=72)
+    last_timing_ref_frames: bpy.props.IntProperty(name="Last Timing Ref Frames", default=0, options={"HIDDEN"})
 
     auto_duration: bpy.props.BoolProperty(name="Auto Dur", default=True, description="Estimate clip length automatically from travel distance")
     duration_scale: bpy.props.FloatProperty(name="Scale", default=1.0, min=0.5, max=1.5, description="Speed/timing multiplier for Auto Duration")
@@ -1299,9 +2193,17 @@ for _axis_key, _axis_label, _axis_desc in ALL_SLIDER_AXES:
 
 class INBTW_UL_Inbetweens(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        rig_name = item.armature.name if item.armature else "<No Skeleton>"
+        s = getattr(context.scene, "inbetweener_settings", None)
+        if item.snapshot_json:
+            rig_name = item.snapshot_label or "Target Pose"
+            ico = "CON_ARMATURE"
+        else:
+            rig_name = item.armature.name if item.armature else "<No Skeleton>"
+            if s is not None and _is_target_pose_mode(s):
+                rig_name = f"{rig_name} (not captured)"
+            ico = "ARMATURE_DATA"
         frame_txt = "Auto" if item.auto_frame else f"F{item.frame}"
-        layout.label(text=f"{index + 1}. {rig_name}  [{frame_txt}]", icon="ARMATURE_DATA")
+        layout.label(text=f"{index + 1}. {rig_name}  [{frame_txt}]", icon=ico)
 
 
 class INBTW_UL_Handles(bpy.types.UIList):
@@ -1794,7 +2696,34 @@ class INBTW_OT_SpawnPathCurve(bpy.types.Operator):
             root_pb = next((pb for pb in arm_obj.pose.bones if pb.parent is None), None)
             return (arm_obj.matrix_world @ root_pb.head) if root_pb else arm_obj.matrix_world.translation.copy()
 
-        if s.start_armature and s.end_armature:
+        if _is_target_pose_mode(s):
+            floor_z = float(s.target_rig.matrix_world.translation.z)
+            anchors = []
+            if s.target_pose_from_timeline:
+                c0 = max(1, int(s.clip_start))
+                c1 = max(c0 + 1, int(s.clip_end))
+                s0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
+                s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
+                anchors.append(Vector((s0["hips_xz_m"][0], -s0["hips_xz_m"][1], floor_z)))
+                for item in s.inbetweens:
+                    if item.snapshot_json:
+                        isnap = json.loads(item.snapshot_json)
+                        anchors.append(Vector((isnap["hips_xz_m"][0], -isnap["hips_xz_m"][1], floor_z)))
+                anchors.append(Vector((s1["hips_xz_m"][0], -s1["hips_xz_m"][1], floor_z)))
+            elif s.target_start_snapshot_json and s.target_end_snapshot_json:
+                s0 = json.loads(s.target_start_snapshot_json)
+                s1 = json.loads(s.target_end_snapshot_json)
+                anchors.append(Vector((s0["hips_xz_m"][0], -s0["hips_xz_m"][1], floor_z)))
+                for item in s.inbetweens:
+                    if item.snapshot_json:
+                        isnap = json.loads(item.snapshot_json)
+                        anchors.append(Vector((isnap["hips_xz_m"][0], -isnap["hips_xz_m"][1], floor_z)))
+                anchors.append(Vector((s1["hips_xz_m"][0], -s1["hips_xz_m"][1], floor_z)))
+            if len(anchors) == 2:
+                anchors.insert(1, 0.5 * (anchors[0] + anchors[1]))
+            elif len(anchors) < 2:
+                anchors = [Vector((0.0, 0.0, floor_z)), Vector((0.0, -1.5, floor_z)), Vector((0.0, -3.0, floor_z))]
+        elif s.start_armature and s.end_armature:
             floor_z = 0.5 * (
                 s.start_armature.matrix_world.translation.z + s.end_armature.matrix_world.translation.z
             )
@@ -1968,6 +2897,7 @@ def _build_inference_request(
     frames_override: int = None,
     curve_frame_range=None,
     handle_range=None,
+    target_calib: dict = None,
 ) -> dict:
     request_data = {
         **model_payload,
@@ -2001,6 +2931,8 @@ def _build_inference_request(
     }
     if s.path_curve is not None and s.path_strength > 0.0:
         curve_payload = sample_blender_curve_bvh(context, s.path_curve)
+        if target_calib is not None and curve_payload.get("points_xz_m"):
+            curve_payload = _get_retarget_module(s).scale_path_curve_to_canonical(curve_payload, target_calib)
         pts_xz = curve_payload["points_xz_m"]
         if len(pts_xz) >= 2:
             curve_payload["strength"] = float(s.path_strength)
@@ -2056,8 +2988,376 @@ def _get_pelvis_world_bl(context, arm_obj) -> Vector:
     return (arm_eval.matrix_world @ root_pb.head).copy() if root_pb is not None else arm_eval.matrix_world.translation.copy()
 
 
-def _find_path_pose_conflicts(context, s, threshold_m: float = 0.35) -> list:
-    """Finds active In-Between poses whose pelvis XY sits significantly off the active Path Curve."""
+def _fit_curve_to_endpoints_xy(curve_obj, start_xy, end_xy) -> bool:
+    """Uniformly scales/rotates/translates a Bezier curve in XY so its endpoints match start_xy -> end_xy."""
+    if curve_obj is None or curve_obj.type != "CURVE" or not curve_obj.data.splines:
+        return False
+    spline = curve_obj.data.splines.active or curve_obj.data.splines[0]
+    if spline.type != "BEZIER" or len(spline.bezier_points) < 2:
+        return False
+    mw = curve_obj.matrix_world.copy()
+    mw_inv = mw.inverted()
+    bpts = spline.bezier_points
+    p0_w = mw @ bpts[0].co
+    p1_w = mw @ bpts[-1].co
+    v_old = Vector((p1_w.x - p0_w.x, p1_w.y - p0_w.y))
+    v_new = Vector((float(end_xy[0]) - float(start_xy[0]), float(end_xy[1]) - float(start_xy[1])))
+    len_old, len_new = v_old.length, v_new.length
+    if len_old < 1e-4 or len_new < 1e-4:
+        return False
+    scale = len_new / len_old
+    d_ang = math.atan2(v_new.y, v_new.x) - math.atan2(v_old.y, v_old.x)
+    ca, sa = math.cos(d_ang) * scale, math.sin(d_ang) * scale
+
+    def _xform_w(pt_w: Vector) -> Vector:
+        dx = pt_w.x - p0_w.x
+        dy = pt_w.y - p0_w.y
+        return Vector((float(start_xy[0]) + ca * dx - sa * dy, float(start_xy[1]) + sa * dx + ca * dy, pt_w.z))
+
+    for bp in bpts:
+        bp.handle_left_type = "FREE"
+        bp.handle_right_type = "FREE"
+        bp.co = mw_inv @ _xform_w(mw @ bp.co)
+        bp.handle_left = mw_inv @ _xform_w(mw @ bp.handle_left)
+        bp.handle_right = mw_inv @ _xform_w(mw @ bp.handle_right)
+    curve_obj.data.update_tag()
+    return True
+
+
+def _shift_target_snapshot_xy(context, arm_obj, s, snap: dict, dx_bl: float, dy_bl: float) -> dict:
+    """Translates a Target Rig pose snapshot in Blender world XY (updates both deform_pos and control transforms)."""
+    if abs(dx_bl) < 1e-5 and abs(dy_bl) < 1e-5:
+        return snap
+    out = json.loads(json.dumps(snap))
+    dx_bvh, dz_bvh = float(dx_bl), -float(dy_bl)
+    out["hips_xz_m"] = [float(out["hips_xz_m"][0]) + dx_bvh, float(out["hips_xz_m"][1]) + dz_bvh]
+    for bn, pos in out.get("deform_pos", {}).items():
+        pos[0] = float(pos[0]) + dx_bvh
+        pos[2] = float(pos[2]) + dz_bvh
+
+    # Identify top-level mover controls (Hips/root ancestor + IK targets + IK poles) and shift in Blender Pose space.
+    profile = _build_mapping_profile_from_settings(s)
+    movers = set()
+    hips_b = profile.get("write_map", {}).get("Hips", "")
+    if hips_b and hips_b in arm_obj.pose.bones:
+        hpb = arm_obj.pose.bones[hips_b]
+        if (hpb.bone.use_connect or all(hpb.lock_location)) and hpb.parent is not None:
+            anc = hpb.parent
+            while anc is not None and (anc.bone.use_connect or all(anc.lock_location)):
+                anc = anc.parent
+            if anc is not None:
+                movers.add(anc.name)
+        else:
+            movers.add(hips_b)
+    for limb, ctl in profile.get("ik_controls", {}).items():
+        if profile.get("limb_modes", {}).get(limb) == "IK":
+            if ctl.get("target"):
+                movers.add(ctl["target"])
+            if ctl.get("pole"):
+                movers.add(ctl["pole"])
+
+    # Temporarily restore snapshot onto arm_obj to compute exact convert_space local translations, then restore prior pose.
+    prior = _capture_target_rig_snapshot(context, arm_obj, s)
+    arm_inv = arm_obj.matrix_world.inverted()
+    delta_pose = arm_inv.to_3x3() @ Vector((float(dx_bl), float(dy_bl), 0.0))
+    try:
+        _restore_target_rig_snapshot(context, arm_obj, out)
+        # Apply Hips/root first, then IK targets & poles so space-switched children stay exact.
+        ordered_movers = sorted(movers, key=lambda n: 0 if n == hips_b or n not in {c.get("pole") for c in profile.get("ik_controls", {}).values()} else 1)
+        for bn in ordered_movers:
+            pb = arm_obj.pose.bones.get(bn)
+            if pb is None or bn not in out.get("ctrl_transforms", {}):
+                continue
+            m_pose = pb.matrix.copy()
+            m_pose.translation = m_pose.translation + delta_pose
+            m_local = arm_obj.convert_space(pose_bone=pb, matrix=m_pose, from_space="POSE", to_space="LOCAL")
+            for i in range(3):
+                if not pb.lock_location[i]:
+                    pb.location[i] = m_local.translation[i]
+            out["ctrl_transforms"][bn]["loc"] = [float(v) for v in pb.location]
+            context.view_layer.update()
+    finally:
+        _restore_target_rig_snapshot(context, arm_obj, prior)
+    return out
+
+
+def _estimate_upcoming_clip_frames(context, s, use_path_override: bool = True) -> int:
+    """Estimates the clip frame count for the upcoming Generate (mirrors inference/sampler.py)."""
+    c0 = max(1, int(s.clip_start))
+    if not s.auto_duration:
+        return max(16, int(s.clip_end) - c0 + 1)
+
+    target_mode = _is_target_pose_mode(s)
+    leg_scale = 1.0
+    if target_mode:
+        calib = _calibrate_target_rig_from_settings(s)
+        if calib is not None:
+            leg_scale = max(float(calib["leg_scale"]), 0.15)
+
+    dist_m = 0.0
+    if use_path_override and s.path_curve is not None and float(s.path_strength) > 1e-4:
+        pts_xz = sample_blender_curve_bvh(context, s.path_curve).get("points_xz_m", [])
+        if len(pts_xz) >= 2:
+            raw_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts_xz[:-1], pts_xz[1:]))
+            dist_m = raw_len / leg_scale if target_mode else raw_len
+
+    if dist_m < 1e-3:
+        p0 = p1 = None
+        if target_mode:
+            if s.target_pose_from_timeline:
+                s0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
+                s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=max(c0 + 15, int(s.clip_end)))
+                p0, p1 = s0["hips_xz_m"], s1["hips_xz_m"]
+            elif s.target_start_snapshot_json and s.target_end_snapshot_json:
+                p0 = json.loads(s.target_start_snapshot_json)["hips_xz_m"]
+                p1 = json.loads(s.target_end_snapshot_json)["hips_xz_m"]
+            if p0 is not None and p1 is not None:
+                dist_m = math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / leg_scale
+        elif s.start_armature is not None and s.end_armature is not None:
+            v0 = _get_pelvis_world_bl(context, s.start_armature)
+            v1 = _get_pelvis_world_bl(context, s.end_armature)
+            dist_m = math.hypot(v1.x - v0.x, v1.y - v0.y)
+
+    max_f = 1200 if s.enable_chaining else 120
+    return max(24, min(max_f, int(round((dist_m / 1.15) * 30.0 * float(s.duration_scale)))))
+
+
+def _get_timing_reference_frames(context, s) -> int:
+    """Returns the prior clip duration that existing In-Betweens & Handles were timed for."""
+    if int(s.last_timing_ref_frames) >= 16:
+        return int(s.last_timing_ref_frames)
+    gen_obj = bpy.data.objects.get("Generated_Motion")
+    if gen_obj is not None:
+        r0, r1 = _get_armature_frame_range(gen_obj, int(s.clip_start), int(s.clip_end))
+        if r1 > r0:
+            return int(r1 - r0 + 1)
+    c0 = max(1, int(s.clip_start))
+    c1 = max(c0 + 15, int(s.clip_end))
+    return int(c1 - c0 + 1)
+
+
+def _estimate_frames_for_conflict_action(context, s, conflicts: list, action: str) -> int:
+    """Estimates upcoming clip frames accounting for a pending FIT_PATH endpoint rescale without mutating the scene."""
+    if action == "FIT_PATH" and s.auto_duration and s.path_curve is not None and float(s.path_strength) > 1e-4:
+        ep = next((c for c in (conflicts or []) if c.get("kind") == "ENDPOINT"), None)
+        if ep is not None:
+            ps, pe = ep["path_start_xy"], ep["path_end_xy"]
+            ss, se = ep["start_xy"], ep["end_xy"]
+            len_old = math.hypot(pe[0] - ps[0], pe[1] - ps[1])
+            len_new = math.hypot(se[0] - ss[0], se[1] - ss[1])
+            if len_old > 1e-4 and len_new > 1e-4:
+                pts_xz = sample_blender_curve_bvh(context, s.path_curve).get("points_xz_m", [])
+                if len(pts_xz) >= 2:
+                    raw_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts_xz[:-1], pts_xz[1:]))
+                    fitted_len = raw_len * (len_new / len_old)
+                    target_mode = _is_target_pose_mode(s)
+                    leg_scale = 1.0
+                    if target_mode:
+                        calib = _calibrate_target_rig_from_settings(s)
+                        if calib is not None:
+                            leg_scale = max(float(calib["leg_scale"]), 0.15)
+                    dist_m = fitted_len / leg_scale if target_mode else fitted_len
+                    max_f = 1200 if s.enable_chaining else 120
+                    return max(24, min(max_f, int(round((dist_m / 1.15) * 30.0 * float(s.duration_scale)))))
+    return _estimate_upcoming_clip_frames(context, s)
+
+
+def _capture_target_inbetween_from_canonical(context, arm_obj, s, canon_arm_obj) -> dict:
+    """Retargets a canonical 100STYLE pose armature onto Target Rig (at the same scene XY) and returns a Target snapshot."""
+    rt = _get_retarget_module(s)
+    calib = _calibrate_target_rig_from_settings(s)
+    if calib is None or calib["mapped_count"] == 0:
+        raise ValueError("Target Rig has no mapped bones.")
+    pose = extract_armature_pose_bvh(context, canon_arm_obj)
+    canon_names = calib["canon_joint_names"]
+    canon_root = np.array([pose["root_pos_m"]], dtype=np.float32)
+    canon_rots = np.array(
+        [[pose["local_rots"].get(jn, np.eye(3, dtype=np.float32)) for jn in canon_names]],
+        dtype=np.float32,
+    )
+    retargeted = rt.retarget_motion_to_target(
+        canon_root_m=canon_root,
+        canon_local_rots=canon_rots,
+        calib=calib,
+        apply_target_foot_ik=False,
+        scale_root_xz=True,
+        anchor_start_xz_m=(float(pose["root_pos_m"][0]), float(pose["root_pos_m"][2])),
+    )
+    prev_action = arm_obj.animation_data.action if arm_obj.animation_data is not None else None
+    saved_pose = {}
+    for pb in arm_obj.pose.bones:
+        saved_pose[pb.name] = (
+            pb.location.copy(),
+            pb.rotation_mode,
+            pb.rotation_quaternion.copy(),
+            pb.rotation_euler.copy(),
+            tuple(pb.rotation_axis_angle),
+            pb.scale.copy(),
+        )
+    try:
+        bake_retargeted_to_blender_rig(context, arm_obj, retargeted, pose_only=True)
+        snap = _capture_target_rig_snapshot(context, arm_obj, s)
+    finally:
+        for bn, (loc, rmode, rq, re, raa, sc) in saved_pose.items():
+            pb = arm_obj.pose.bones.get(bn)
+            if pb is not None:
+                pb.location = loc
+                pb.rotation_mode = rmode
+                pb.rotation_quaternion = rq
+                pb.rotation_euler = re
+                pb.rotation_axis_angle = raa
+                pb.scale = sc
+        if arm_obj.animation_data is not None:
+            arm_obj.animation_data.action = prev_action
+        context.view_layer.update()
+    return snap
+
+
+def _get_uncaptured_canonical_inbetweens(s) -> list:
+    """Returns indices of canonical In-Between armatures lacking a Target Rig snapshot in Target Pose mode."""
+    if s.use_regen_range or not _is_target_pose_mode(s):
+        return []
+    calib = _calibrate_target_rig_from_settings(s)
+    if calib is None or calib["mapped_count"] == 0:
+        return []
+    return [
+        idx
+        for idx, item in enumerate(s.inbetweens)
+        if (not item.snapshot_json) and item.armature is not None
+    ]
+
+
+def _find_timing_adjustments(
+    context,
+    s,
+    est_frames: int,
+    include_uncaptured_inbetweens: bool = False,
+) -> dict:
+    """Checks if existing fixed In-Betweens, Handles, or Path Markers need proportional rescaling."""
+    if s.use_regen_range or not s.use_rig_mapping:
+        return {}
+    prev_frames = _get_timing_reference_frames(context, s)
+    if prev_frames < 16 or est_frames < 16:
+        return {}
+    ratio = float(est_frames) / float(prev_frames)
+    if abs(ratio - 1.0) <= 0.15:
+        return {}
+
+    c0 = max(1, int(s.clip_start))
+    denom_old = max(prev_frames - 1, 1)
+    denom_new = max(est_frames - 1, 1)
+
+    def _remap(f_old: int) -> int:
+        u = max(0.0, min(1.0, (int(f_old) - c0) / float(denom_old)))
+        return max(c0 + 1, min(c0 + denom_new - 1, c0 + int(round(u * denom_new))))
+
+    target_mode = _is_target_pose_mode(s)
+    items = []
+    for idx, item in enumerate(s.inbetweens):
+        if item.auto_frame:
+            continue
+        if target_mode and not item.snapshot_json:
+            if not (include_uncaptured_inbetweens and item.armature is not None):
+                continue
+        if (not target_mode) and item.armature is None:
+            continue
+        old_f = int(item.frame)
+        new_f = _remap(old_f)
+        pct = int(round(max(0.0, min(1.0, (old_f - c0) / float(denom_old))) * 100.0))
+        lbl = item.snapshot_label or (item.armature.name if item.armature else f"InBetween {idx + 1}")
+        items.append({
+            "kind": "INBETWEEN", "idx": idx, "label": lbl,
+            "old": f"F{old_f} ({pct}%)", "new": f"F{new_f}",
+            "old_f": old_f, "new_f": new_f,
+        })
+
+    for idx, hdl in enumerate(s.handles):
+        if not hdl.enabled or hdl.target is None:
+            continue
+        nf0 = _remap(hdl.frame_start)
+        nf1 = max(nf0, _remap(hdl.frame_end))
+        p0 = int(round(max(0.0, min(1.0, (int(hdl.frame_start) - c0) / float(denom_old))) * 100.0))
+        p1 = int(round(max(0.0, min(1.0, (int(hdl.frame_end) - c0) / float(denom_old))) * 100.0))
+        lbl = EFFECTOR_LABELS.get(hdl.effector, hdl.effector)
+        items.append({
+            "kind": "HANDLE", "idx": idx, "label": f"{lbl} Handle",
+            "old": f"F{hdl.frame_start}-F{hdl.frame_end} ({p0}%-{p1}%)", "new": f"F{nf0}-F{nf1}",
+            "new_f0": nf0, "new_f1": nf1,
+            "new_ease_in": max(0, int(round(int(hdl.ease_in) * ratio))),
+            "new_ease_out": max(0, int(round(int(hdl.ease_out) * ratio))),
+        })
+
+    for idx, mk in enumerate(s.path_markers):
+        if not mk.enabled:
+            continue
+        nf = _remap(mk.frame)
+        items.append({
+            "kind": "MARKER", "idx": idx, "label": f"Path Marker {idx + 1}",
+            "old": f"F{mk.frame}", "new": f"F{nf}",
+            "new_f": nf, "new_hold": max(0, int(round(int(mk.hold_frames) * ratio))),
+        })
+
+    if not items:
+        return {}
+    return {"prev_frames": prev_frames, "est_frames": est_frames, "ratio": ratio, "items": items}
+
+
+def _apply_timing_adjustments(
+    s,
+    timing_plan: dict,
+    apply_inbetweens: bool = True,
+    apply_handles: bool = True,
+) -> None:
+    """Applies proportional percentage-preserving frame timing updates to In-Betweens, Handles, & Markers."""
+    if not timing_plan or not timing_plan.get("items"):
+        return
+    for it in timing_plan["items"]:
+        kind, idx = it["kind"], int(it["idx"])
+        if kind == "INBETWEEN" and apply_inbetweens and 0 <= idx < len(s.inbetweens):
+            item = s.inbetweens[idx]
+            old_f = int(it.get("old_f", item.frame))
+            new_f = int(it["new_f"])
+            item.frame = new_f
+            old_suffix = f" F{old_f}"
+            if item.snapshot_label.endswith(old_suffix):
+                item.snapshot_label = item.snapshot_label[: -len(old_suffix)] + f" F{new_f}"
+        elif kind == "HANDLE" and apply_handles and 0 <= idx < len(s.handles):
+            h = s.handles[idx]
+            h.frame_end = max(int(it["new_f1"]), int(h.frame_start))
+            h.frame_start = int(it["new_f0"])
+            h.frame_end = int(it["new_f1"])
+            h.ease_in = min(30, int(it["new_ease_in"]))
+            h.ease_out = min(30, int(it["new_ease_out"]))
+        elif kind == "MARKER" and apply_handles and 0 <= idx < len(s.path_markers):
+            mk = s.path_markers[idx]
+            mk.frame = int(it["new_f"])
+            mk.hold_frames = min(300, int(it["new_hold"]))
+    s.last_timing_ref_frames = int(timing_plan["est_frames"])
+
+
+def _get_missing_target_poses(s) -> list:
+    """Returns missing Target Rig snapshot slots (['START', 'END']) when in Target Snapshot mode."""
+    if s.use_regen_range or not _is_target_pose_mode(s) or s.target_pose_from_timeline:
+        return []
+    calib = _calibrate_target_rig_from_settings(s)
+    if calib is None or calib["mapped_count"] == 0:
+        return []
+    missing = []
+    if not s.target_start_snapshot_json:
+        missing.append("START")
+    if not s.target_end_snapshot_json:
+        missing.append("END")
+    return missing
+
+
+def _find_path_pose_conflicts(
+    context,
+    s,
+    threshold_m: float = 0.35,
+    allow_timeline_fallback: bool = False,
+    include_uncaptured_inbetweens: bool = False,
+) -> list:
+    """Finds Start/End endpoint mismatches and active In-Between poses off the active Path Curve."""
     if s.path_curve is None or float(s.path_strength) <= 1e-4:
         return []
     curve_data = sample_blender_curve_bvh(context, s.path_curve)
@@ -2068,20 +3368,88 @@ def _find_path_pose_conflicts(context, s, threshold_m: float = 0.35) -> list:
     pts_xy = [(float(px), -float(pz)) for px, pz in pts_xz]
 
     conflicts = []
+    target_mode = _is_target_pose_mode(s)
+
+    # Check Start / End boundary endpoints against Motion_Path start & end (catches scaled-rig path mismatch!).
+    if not s.use_regen_range:
+        start_xy = end_xy = None
+        if target_mode:
+            if s.target_pose_from_timeline or allow_timeline_fallback:
+                c0 = max(1, int(s.clip_start))
+                c1 = max(c0 + 15, int(s.clip_end))
+                s0 = (
+                    json.loads(s.target_start_snapshot_json)
+                    if (not s.target_pose_from_timeline and s.target_start_snapshot_json)
+                    else _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
+                )
+                s1 = (
+                    json.loads(s.target_end_snapshot_json)
+                    if (not s.target_pose_from_timeline and s.target_end_snapshot_json)
+                    else _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
+                )
+                start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
+                end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
+            elif s.target_start_snapshot_json and s.target_end_snapshot_json:
+                s0 = json.loads(s.target_start_snapshot_json)
+                s1 = json.loads(s.target_end_snapshot_json)
+                start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
+                end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
+        elif s.start_armature is not None and s.end_armature is not None:
+            p0 = _get_pelvis_world_bl(context, s.start_armature)
+            p1 = _get_pelvis_world_bl(context, s.end_armature)
+            start_xy = (float(p0.x), float(p0.y))
+            end_xy = (float(p1.x), float(p1.y))
+
+        if start_xy is not None and end_xy is not None:
+            d_start = math.hypot(start_xy[0] - pts_xy[0][0], start_xy[1] - pts_xy[0][1])
+            d_end = math.hypot(end_xy[0] - pts_xy[-1][0], end_xy[1] - pts_xy[-1][1])
+            if d_start > 0.50 or d_end > 0.50:
+                conflicts.append({
+                    "kind": "ENDPOINT",
+                    "idx": -1,
+                    "name": f"Path endpoints vs Start/End (start {d_start:.2f}m, end {d_end:.2f}m off)",
+                    "dist_m": max(d_start, d_end),
+                    "start_xy": start_xy,
+                    "end_xy": end_xy,
+                    "path_start_xy": pts_xy[0],
+                    "path_end_xy": pts_xy[-1],
+                    "dx_start": pts_xy[0][0] - start_xy[0],
+                    "dy_start": pts_xy[0][1] - start_xy[1],
+                    "dx_end": pts_xy[-1][0] - end_xy[0],
+                    "dy_end": pts_xy[-1][1] - end_xy[1],
+                })
+
     for idx, item in enumerate(s.inbetweens):
-        if item.armature is None or float(item.root_weight) <= 0.1:
+        if float(item.root_weight) <= 0.1:
             continue
         if s.use_regen_range and (item.auto_frame or not (int(s.regen_start) <= int(item.frame) <= int(s.regen_end))):
             continue
-        pelvis_bl = _get_pelvis_world_bl(context, item.armature)
-        dist_m, cx, cy = _closest_point_on_polyline_2d(float(pelvis_bl.x), float(pelvis_bl.y), pts_xy)
+        if target_mode:
+            if item.snapshot_json:
+                isnap = json.loads(item.snapshot_json)
+                px, py = float(isnap["hips_xz_m"][0]), -float(isnap["hips_xz_m"][1])
+                label = item.snapshot_label or f"Target InBetween {idx + 1}"
+            elif include_uncaptured_inbetweens and item.armature is not None:
+                pelvis_bl = _get_pelvis_world_bl(context, item.armature)
+                px, py = float(pelvis_bl.x), float(pelvis_bl.y)
+                label = item.armature.name
+            else:
+                continue
+        else:
+            if item.armature is None:
+                continue
+            pelvis_bl = _get_pelvis_world_bl(context, item.armature)
+            px, py = float(pelvis_bl.x), float(pelvis_bl.y)
+            label = item.armature.name
+        dist_m, cx, cy = _closest_point_on_polyline_2d(px, py, pts_xy)
         if dist_m > threshold_m:
             conflicts.append({
+                "kind": "INBETWEEN",
                 "idx": idx,
-                "name": item.armature.name,
+                "name": label,
                 "dist_m": dist_m,
-                "dx": cx - float(pelvis_bl.x),
-                "dy": cy - float(pelvis_bl.y),
+                "dx": cx - px,
+                "dy": cy - py,
             })
     return conflicts
 
@@ -2226,23 +3594,305 @@ def _remove_busy_popup_handler(clear_active: bool = True) -> None:
         _BUSY_UI_STATE["active"] = False
 
 
+class INBTW_OT_CaptureTargetPose(bpy.types.Operator):
+    bl_idname = "inbetweener.capture_target_pose"
+    bl_label = "Capture Target Pose"
+    bl_description = "Capture or restore a Start, End, Range, or In-Between pose directly from your mapped Target Rig"
+
+    slot: bpy.props.EnumProperty(
+        items=[
+            ("START", "Start", "Start boundary pose"),
+            ("END", "End", "End boundary pose"),
+            ("RANGE", "Range", "Capture both Start (clip Start F) and End (clip End F) from timeline"),
+            ("INBETWEEN_ADD", "Add In-Between", "Add a new captured In-Between pose at the current frame"),
+            ("INBETWEEN_ACTIVE", "Active In-Between", "Update or restore the selected In-Between pose"),
+        ],
+        default="START",
+    )
+    action: bpy.props.EnumProperty(
+        items=[
+            ("CAPTURE", "Capture", "Capture current Target Rig pose"),
+            ("RESTORE", "Restore", "Restore captured pose onto Target Rig"),
+            ("CLEAR", "Clear", "Clear captured snapshot"),
+        ],
+        default="CAPTURE",
+    )
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        arm = s.target_rig
+        if arm is None or arm.type != "ARMATURE":
+            self.report({"ERROR"}, "Select and Auto-Map a Target Rig in the Mapping tab first.")
+            return {"CANCELLED"}
+        calib = _calibrate_target_rig_from_settings(s)
+        if calib is None or calib["mapped_count"] == 0:
+            self.report({"ERROR"}, "Target Rig has no mapped bones. Click Auto-Map in the Mapping tab.")
+            return {"CANCELLED"}
+
+        cur_f = int(context.scene.frame_current)
+        if self.slot == "RANGE":
+            f0 = max(1, int(s.clip_start))
+            f1 = max(f0 + 1, int(s.clip_end))
+            snap0 = _capture_target_rig_snapshot(context, arm, s, frame=f0)
+            snap1 = _capture_target_rig_snapshot(context, arm, s, frame=f1)
+            s.target_start_snapshot_json = json.dumps(snap0)
+            s.target_start_frame = f0
+            s.target_end_snapshot_json = json.dumps(snap1)
+            s.target_end_frame = f1
+            self.report({"INFO"}, f"Captured Start (F{f0}) and End (F{f1}) from {arm.name}.")
+            return {"FINISHED"}
+
+        if self.slot == "START":
+            if self.action == "CLEAR":
+                s.target_start_snapshot_json = ""
+                return {"FINISHED"}
+            if self.action == "RESTORE":
+                if not s.target_start_snapshot_json:
+                    self.report({"WARNING"}, "No Start pose captured yet.")
+                    return {"CANCELLED"}
+                _restore_target_rig_snapshot(context, arm, json.loads(s.target_start_snapshot_json))
+                self.report({"INFO"}, f"Restored Start pose (F{s.target_start_frame}).")
+                return {"FINISHED"}
+            snap = _capture_target_rig_snapshot(context, arm, s)
+            s.target_start_snapshot_json = json.dumps(snap)
+            s.target_start_frame = cur_f
+            self.report({"INFO"}, f"Captured Start pose from {arm.name} (F{cur_f}).")
+            return {"FINISHED"}
+
+        if self.slot == "END":
+            if self.action == "CLEAR":
+                s.target_end_snapshot_json = ""
+                return {"FINISHED"}
+            if self.action == "RESTORE":
+                if not s.target_end_snapshot_json:
+                    self.report({"WARNING"}, "No End pose captured yet.")
+                    return {"CANCELLED"}
+                _restore_target_rig_snapshot(context, arm, json.loads(s.target_end_snapshot_json))
+                self.report({"INFO"}, f"Restored End pose (F{s.target_end_frame}).")
+                return {"FINISHED"}
+            snap = _capture_target_rig_snapshot(context, arm, s)
+            s.target_end_snapshot_json = json.dumps(snap)
+            s.target_end_frame = cur_f
+            self.report({"INFO"}, f"Captured End pose from {arm.name} (F{cur_f}).")
+            return {"FINISHED"}
+
+        if self.slot == "INBETWEEN_ADD":
+            snap = _capture_target_rig_snapshot(context, arm, s)
+            item = s.inbetweens.add()
+            item.armature = None
+            item.snapshot_json = json.dumps(snap)
+            item.snapshot_label = f"{arm.name} F{cur_f}"
+            item.auto_frame = False
+            item.frame = max(2, min(1199, cur_f))
+            s.active_inbetween_idx = len(s.inbetweens) - 1
+            self.report({"INFO"}, f"Captured In-Between pose at F{cur_f}.")
+            return {"FINISHED"}
+
+        if self.slot == "INBETWEEN_ACTIVE":
+            if not (0 <= s.active_inbetween_idx < len(s.inbetweens)):
+                return {"CANCELLED"}
+            item = s.inbetweens[s.active_inbetween_idx]
+            if self.action == "RESTORE":
+                if not item.snapshot_json:
+                    self.report({"WARNING"}, "Selected In-Between has no Target Rig snapshot.")
+                    return {"CANCELLED"}
+                _restore_target_rig_snapshot(context, arm, json.loads(item.snapshot_json))
+                self.report({"INFO"}, f"Restored In-Between pose ({item.snapshot_label}).")
+                return {"FINISHED"}
+            snap = _capture_target_rig_snapshot(context, arm, s)
+            item.snapshot_json = json.dumps(snap)
+            item.snapshot_label = f"{arm.name} F{cur_f}"
+            if not item.auto_frame:
+                item.frame = max(2, min(1199, cur_f))
+            self.report({"INFO"}, f"Updated In-Between pose from F{cur_f}.")
+            return {"FINISHED"}
+
+        return {"CANCELLED"}
+
+
+class INBTW_OT_AutoMapRig(bpy.types.Operator):
+    bl_idname = "inbetweener.auto_map_rig"
+    bl_label = "Auto-Map"
+    bl_description = "Detect rig template (Rigify, CloudRig, Unreal, KayKit, Mixamo, Generic) and auto-fill bone mappings"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        arm = s.target_rig
+        if arm is None or arm.type != "ARMATURE":
+            self.report({"ERROR"}, "Please select a Target Rig armature first.")
+            return {"CANCELLED"}
+        rt = _get_retarget_module(s)
+        deform_names = [b.name for b in arm.data.bones if b.use_deform]
+        profile = rt.auto_map_rig(
+            [b.name for b in arm.data.bones],
+            deform_bones=deform_names,
+            ik_props=_collect_rig_ik_props(arm),
+        )
+        _apply_mapping_profile_to_settings(s, profile)
+        calib = _calibrate_target_rig_from_settings(s)
+        self.report({"INFO"}, f"Auto-mapped {calib['template']} ({calib['mapped_count']}/23, {calib['leg_scale']:.2f}x)")
+        return {"FINISHED"}
+
+
+class INBTW_OT_PickActiveBone(bpy.types.Operator):
+    bl_idname = "inbetweener.pick_active_bone"
+    bl_label = "Use Active Bone"
+    bl_description = "Assign the currently active bone in Pose Mode to this mapping slot"
+
+    canonical_bone: bpy.props.StringProperty(default="")
+    field_kind: bpy.props.StringProperty(default="read")  # 'read' | 'write' | settings prop name
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        pb = getattr(context, "active_pose_bone", None)
+        if pb is None:
+            self.report({"WARNING"}, "Select a bone in Pose Mode on your Target Rig first.")
+            return {"CANCELLED"}
+        if self.field_kind in ("read", "write"):
+            _ensure_mapping_rows(s)
+            item = _get_mapping_item(s, self.canonical_bone)
+            if item is not None:
+                if self.field_kind == "read":
+                    item.read_bone = pb.name
+                    if not s.mapping_split_controls:
+                        item.write_bone = pb.name
+                else:
+                    item.write_bone = pb.name
+        elif hasattr(s, self.field_kind):
+            setattr(s, self.field_kind, pb.name)
+        _calibrate_target_rig_from_settings(s)
+        return {"FINISHED"}
+
+
+class INBTW_OT_CaptureTPose(bpy.types.Operator):
+    bl_idname = "inbetweener.capture_tpose"
+    bl_label = "Capture T-Pose"
+    bl_description = "Capture the Target Rig's current posed state as its T-Pose reference (or reset to Rest Pose)"
+
+    reset: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        arm = s.target_rig
+        if arm is None or arm.type != "ARMATURE":
+            self.report({"ERROR"}, "Select a Target Rig first.")
+            return {"CANCELLED"}
+        if self.reset:
+            s.mapping_use_custom_tpose = False
+            s.mapping_custom_tpose_json = ""
+            _calibrate_target_rig_from_settings(s)
+            self.report({"INFO"}, "Reset calibration to Rest Pose.")
+            return {"FINISHED"}
+        rest_pos, rest_rot = _collect_rig_rest_transforms_bvh(arm, use_current_pose=True)
+        s.mapping_custom_tpose_json = json.dumps({"rest_pos": rest_pos, "rest_rot": rest_rot})
+        s.mapping_use_custom_tpose = True
+        _calibrate_target_rig_from_settings(s)
+        self.report({"INFO"}, "Captured current pose as T-Pose reference.")
+        return {"FINISHED"}
+
+
+class INBTW_OT_SaveMappingPreset(bpy.types.Operator, ExportHelper):
+    bl_idname = "inbetweener.save_mapping_preset"
+    bl_label = "Save Mapping"
+    bl_description = "Save current Target Rig mapping profile to a reusable JSON preset"
+    filename_ext = ".json"
+    filter_glob: bpy.props.StringProperty(default="*.json", options={"HIDDEN"})
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        profile = _build_mapping_profile_from_settings(s)
+        Path(self.filepath).write_text(json.dumps(profile, indent=2), encoding="utf-8")
+        self.report({"INFO"}, f"Saved mapping preset to {Path(self.filepath).name}")
+        return {"FINISHED"}
+
+
+class INBTW_OT_LoadMappingPreset(bpy.types.Operator, ImportHelper):
+    bl_idname = "inbetweener.load_mapping_preset"
+    bl_label = "Load Mapping"
+    bl_description = "Load a saved Target Rig mapping JSON preset"
+    filename_ext = ".json"
+    filter_glob: bpy.props.StringProperty(default="*.json", options={"HIDDEN"})
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        profile = json.loads(Path(self.filepath).read_text(encoding="utf-8"))
+        _apply_mapping_profile_to_settings(s, profile)
+        _calibrate_target_rig_from_settings(s)
+        self.report({"INFO"}, f"Loaded mapping preset '{profile.get('template', 'Custom')}'")
+        return {"FINISHED"}
+
+
+class INBTW_OT_RetargetGenerated(bpy.types.Operator):
+    bl_idname = "inbetweener.retarget_generated"
+    bl_label = "Retarget Generated_Motion"
+    bl_description = "Retarget the current Generated_Motion clip onto Target Rig without re-running neural inference"
+
+    def execute(self, context):
+        s = context.scene.inbetweener_settings
+        if bpy.data.objects.get("Generated_Motion") is None:
+            self.report({"ERROR"}, "No Generated_Motion armature found. Generate motion first.")
+            return {"CANCELLED"}
+        if s.target_rig is None or s.target_rig.type != "ARMATURE":
+            self.report({"ERROR"}, "Please select a Target Rig armature first.")
+            return {"CANCELLED"}
+        t0 = time.perf_counter()
+        ok = _retarget_existing_generated_motion(context, s)
+        if not ok:
+            self.report({"ERROR"}, "Mapping has no valid bones. Click Auto-Map first.")
+            return {"CANCELLED"}
+        elapsed_s = time.perf_counter() - t0
+        s.last_status = f"Retargeted to {s.target_rig.name} in {elapsed_s:.2f}s"
+        self.report({"INFO"}, s.last_status)
+        return {"FINISHED"}
+
+
 class INBTW_OT_Generate(bpy.types.Operator):
     bl_idname = "inbetweener.generate"
     bl_label = "Generate Motion"
     bl_description = "Generate full clip or locally regenerate the selected Start-End frame range (auto-warms worker)"
 
     increment_seed: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+    missing_pose_action: bpy.props.EnumProperty(
+        name="Missing Poses",
+        items=[
+            ("CAPTURE_TIMELINE", "Capture Missing Pose(s) from Timeline", "Capture missing Start/End snapshots from Target Rig at Clip Start / Clip End"),
+            ("ENABLE_TIMELINE", "Enable 'Read Directly From Timeline'", "Read Start & End directly from keyframed Target Rig timeline (preserves outer keys)"),
+            ("USE_CANONICAL", "Switch to Canonical Rigs (Retarget Output)", "Generate from Canonical Start/End skeletons and retarget onto Target Rig"),
+        ],
+        default="CAPTURE_TIMELINE",
+        options={"HIDDEN"},
+    )
     conflict_action: bpy.props.EnumProperty(
         name="Resolution",
         items=[
-            ("MOVE_TO_PATH", "Move Pose(s) to Path", "Shift conflicting pose XY onto the nearest curve point (keeps Z & rotations)"),
-            ("SOFTEN_ROOT", "Ignore Pose Root (Follow Path)", "Set conflicting pose root weight to 0 so the Path drives root XY"),
+            ("FIT_PATH", "Fit Path Curve to Start/End", "Scale/align Motion_Path endpoints to match your Start & End poses (keeps curve shape)"),
+            ("MOVE_TO_PATH", "Move Pose(s) to Path", "Shift conflicting Start/End and In-Between pose XY onto the Path Curve"),
+            ("SOFTEN_ROOT", "Ignore Pose Root (Follow Path)", "Unlock conflicting End / In-Between root weights so the Path drives root XY"),
             ("CONTINUE", "Continue Anyway", "Keep both as-is and generate"),
         ],
-        default="MOVE_TO_PATH",
+        default="FIT_PATH",
         options={"HIDDEN"},
     )
+    capture_canonical_inbetweens: bpy.props.BoolProperty(
+        name="Capture Canonical In-Between(s) onto Target Rig",
+        default=True,
+        description="Retarget existing canonical In-Between pose(s) onto your Target Rig at the same path position",
+    )
+    rescale_inbetween_timing: bpy.props.BoolProperty(
+        name="Adjust In-Between Timing Proportionally",
+        default=True,
+        description="Keep fixed-frame In-Between poses at the same % of the new clip duration",
+    )
+    rescale_handle_timing: bpy.props.BoolProperty(
+        name="Adjust Handle & Marker Timing Proportionally",
+        default=True,
+        description="Keep 3D Effector Handles and Path Timing Markers at the same % of the new clip duration",
+    )
+    _pending_missing_poses: list = []
+    _pending_uncap_inbetweens: list = []
     _pending_conflicts: list = []
+    _pending_timing_plan: dict = {}
+    _dialog_shown: bool = False
 
     @classmethod
     def description(cls, context, properties):
@@ -2255,38 +3905,265 @@ class INBTW_OT_Generate(bpy.types.Operator):
             self.report({"WARNING"}, "Generation is already in progress.")
             return {"CANCELLED"}
         s = context.scene.inbetweener_settings
-        conflicts = _find_path_pose_conflicts(context, s)
-        if conflicts:
+        missing = _get_missing_target_poses(s)
+        uncap_inbs = _get_uncaptured_canonical_inbetweens(s)
+        conflicts = _find_path_pose_conflicts(
+            context,
+            s,
+            allow_timeline_fallback=bool(missing),
+            include_uncaptured_inbetweens=bool(uncap_inbs),
+        )
+        est_f = _estimate_upcoming_clip_frames(context, s)
+        timing_plan = _find_timing_adjustments(context, s, est_f, include_uncaptured_inbetweens=bool(uncap_inbs))
+        if missing or uncap_inbs or conflicts or timing_plan:
+            self._pending_missing_poses = missing
+            self._pending_uncap_inbetweens = uncap_inbs
             self._pending_conflicts = conflicts
-            self.conflict_action = "MOVE_TO_PATH"
-            return context.window_manager.invoke_props_dialog(self, width=380)
+            self._pending_timing_plan = timing_plan
+            self._dialog_shown = True
+            self.missing_pose_action = "CAPTURE_TIMELINE"
+            self.capture_canonical_inbetweens = True
+            ep = next((c for c in conflicts if c.get("kind") == "ENDPOINT"), None)
+            ep_can_fit = ep is not None and math.hypot(
+                ep["end_xy"][0] - ep["start_xy"][0], ep["end_xy"][1] - ep["start_xy"][1]
+            ) >= 0.05
+            self.conflict_action = "FIT_PATH" if ep_can_fit else "MOVE_TO_PATH"
+            self.rescale_inbetween_timing = True
+            self.rescale_handle_timing = True
+            return context.window_manager.invoke_props_dialog(self, width=460)
+        self._pending_missing_poses = []
+        self._pending_uncap_inbetweens = []
         self._pending_conflicts = []
+        self._pending_timing_plan = {}
+        self._dialog_shown = False
         return self.execute(context)
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="In-Between Pose(s) conflict with Path Curve:", icon="ERROR")
-        box = layout.box()
-        for c in self._pending_conflicts:
-            box.label(text=f"• {c['name']} is {c['dist_m']:.2f}m off the path", icon="ARMATURE_DATA")
-        layout.separator()
-        layout.prop(self, "conflict_action", expand=True)
+        s = context.scene.inbetweener_settings
+        shown_any = False
+
+        if self._pending_missing_poses:
+            shown_any = True
+            c0 = max(1, int(s.clip_start))
+            c1 = max(c0 + 15, int(s.clip_end))
+            layout.label(text="Target Rig Start/End pose(s) not captured:", icon="ERROR")
+            mbox = layout.box()
+            if "START" in self._pending_missing_poses:
+                mbox.label(text=f"• Missing Start Pose (Timeline F{c0})", icon="KEYFRAME")
+            if "END" in self._pending_missing_poses:
+                mbox.label(text=f"• Missing End Pose (Timeline F{c1})", icon="KEYFRAME")
+            layout.prop(self, "missing_pose_action", expand=True)
+
+        switching_to_canonical = bool(self._pending_missing_poses) and self.missing_pose_action == "USE_CANONICAL"
+        if switching_to_canonical:
+            return
+
+        if self._pending_uncap_inbetweens:
+            if shown_any:
+                layout.separator()
+            shown_any = True
+            layout.label(text="Canonical In-Between(s) not captured on Target Rig:", icon="KEYFRAME_HLT")
+            layout.prop(self, "capture_canonical_inbetweens")
+            if self.capture_canonical_inbetweens:
+                ubox = layout.box()
+                tgt_name = s.target_rig.name if s.target_rig else "Target Rig"
+                for idx in self._pending_uncap_inbetweens[:6]:
+                    if 0 <= idx < len(s.inbetweens):
+                        it = s.inbetweens[idx]
+                        aname = it.armature.name if it.armature else f"InBetween {idx + 1}"
+                        ubox.label(text=f"• {aname} -> {tgt_name} (same pose & path spot)", icon="CON_ARMATURE")
+
+        inc_uncap = bool(self._pending_uncap_inbetweens and self.capture_canonical_inbetweens)
+        active_conflicts = [
+            c for c in self._pending_conflicts
+            if c.get("kind") != "INBETWEEN"
+            or int(c.get("idx", -1)) not in self._pending_uncap_inbetweens
+            or inc_uncap
+        ]
+        if active_conflicts:
+            if shown_any:
+                layout.separator()
+            shown_any = True
+            layout.label(text="Pose(s) conflict with Path Curve:", icon="ERROR")
+            box = layout.box()
+            for c in active_conflicts:
+                if c.get("kind") == "ENDPOINT":
+                    box.label(text=f"• {c['name']}", icon="CURVE_BEZCURVE")
+                else:
+                    box.label(text=f"• {c['name']} is {c['dist_m']:.2f}m off the path", icon="ARMATURE_DATA")
+            layout.prop(self, "conflict_action", expand=True)
+
+        live_est = _estimate_frames_for_conflict_action(context, s, active_conflicts, self.conflict_action)
+        tp_live = _find_timing_adjustments(context, s, live_est, include_uncaptured_inbetweens=inc_uncap)
+        base_est = _estimate_upcoming_clip_frames(context, s)
+        tp_base = _find_timing_adjustments(context, s, base_est, include_uncaptured_inbetweens=inc_uncap)
+        tp_show = tp_live or tp_base
+        if tp_show:
+            if shown_any:
+                layout.separator()
+            is_active = bool(tp_live)
+            if is_active:
+                layout.label(
+                    text=f"Clip length changed ({tp_live['prev_frames']}f -> ~{tp_live['est_frames']}f):",
+                    icon="TIME",
+                )
+            else:
+                layout.label(
+                    text=f"Timing stays ~{live_est}f for Fit Path (rescales to ~{tp_show['est_frames']}f if path isn't scaled):",
+                    icon="TIME",
+                )
+            tcol = layout.column()
+            tcol.enabled = is_active
+            inb_items = [it for it in tp_show["items"] if it["kind"] == "INBETWEEN"]
+            hdl_items = [it for it in tp_show["items"] if it["kind"] != "INBETWEEN"]
+            if inb_items:
+                tcol.prop(self, "rescale_inbetween_timing")
+                if self.rescale_inbetween_timing:
+                    ibox = tcol.box()
+                    for it in inb_items[:6]:
+                        ibox.label(text=f"• {it['label']}: {it['old']} -> {it['new']}", icon="KEYFRAME")
+            if hdl_items:
+                tcol.prop(self, "rescale_handle_timing")
+                if self.rescale_handle_timing:
+                    hbox = tcol.box()
+                    for it in hdl_items[:6]:
+                        hbox.label(text=f"• {it['label']}: {it['old']} -> {it['new']}", icon="EMPTY_DATA")
 
     def _apply_conflict_resolution(self, context, s) -> None:
-        if not self._pending_conflicts or self.conflict_action == "CONTINUE":
-            return
-        for c in self._pending_conflicts:
-            idx = int(c["idx"])
-            if not (0 <= idx < len(s.inbetweens)):
-                continue
-            item = s.inbetweens[idx]
-            if self.conflict_action == "MOVE_TO_PATH" and item.armature is not None:
-                item.armature.matrix_world.translation = item.armature.matrix_world.translation + Vector(
-                    (float(c["dx"]), float(c["dy"]), 0.0)
-                )
-            elif self.conflict_action == "SOFTEN_ROOT":
-                item.root_weight = 0.0
+        switched_to_canonical = False
+        if self._pending_missing_poses:
+            if self.missing_pose_action == "CAPTURE_TIMELINE":
+                c0 = max(1, int(s.clip_start))
+                c1 = max(c0 + 15, int(s.clip_end))
+                arm = s.target_rig
+                if "START" in self._pending_missing_poses and arm is not None:
+                    s.target_start_snapshot_json = json.dumps(_capture_target_rig_snapshot(context, arm, s, frame=c0))
+                    s.target_start_frame = c0
+                if "END" in self._pending_missing_poses and arm is not None:
+                    s.target_end_snapshot_json = json.dumps(_capture_target_rig_snapshot(context, arm, s, frame=c1))
+                    s.target_end_frame = c1
+            elif self.missing_pose_action == "ENABLE_TIMELINE":
+                s.target_pose_from_timeline = True
+            elif self.missing_pose_action == "USE_CANONICAL":
+                s.target_pose_source = "CANONICAL"
+                switched_to_canonical = True
+
+        captured_inb_indices = set()
+        if (not switched_to_canonical) and self._pending_uncap_inbetweens and self.capture_canonical_inbetweens and s.target_rig is not None:
+            arm = s.target_rig
+            for idx in self._pending_uncap_inbetweens:
+                if 0 <= idx < len(s.inbetweens):
+                    it = s.inbetweens[idx]
+                    if it.armature is not None and not it.snapshot_json:
+                        snap = _capture_target_inbetween_from_canonical(context, arm, s, it.armature)
+                        it.snapshot_json = json.dumps(snap)
+                        it.snapshot_label = f"{it.armature.name} ({arm.name}) F{it.frame}"
+                        captured_inb_indices.add(idx)
+
+        target_mode = _is_target_pose_mode(s)
+        if (not switched_to_canonical) and self._pending_conflicts and self.conflict_action != "CONTINUE":
+            for c in self._pending_conflicts:
+                if c.get("kind") == "ENDPOINT":
+                    if self.conflict_action == "FIT_PATH" and s.path_curve is not None:
+                        if _fit_curve_to_endpoints_xy(s.path_curve, c["start_xy"], c["end_xy"]) and captured_inb_indices:
+                            # Scale freshly captured canonical In-Betweens along with the fitted path curve.
+                            ps, pe = c["path_start_xy"], c["path_end_xy"]
+                            ss, se = c["start_xy"], c["end_xy"]
+                            len_old = math.hypot(pe[0] - ps[0], pe[1] - ps[1])
+                            len_new = math.hypot(se[0] - ss[0], se[1] - ss[1])
+                            if len_old > 1e-4 and len_new > 1e-4:
+                                sc = len_new / len_old
+                                d_ang = math.atan2(se[1] - ss[1], se[0] - ss[0]) - math.atan2(pe[1] - ps[1], pe[0] - ps[0])
+                                ca, sa = math.cos(d_ang) * sc, math.sin(d_ang) * sc
+                                for i_idx in captured_inb_indices:
+                                    it = s.inbetweens[i_idx]
+                                    if it.snapshot_json:
+                                        isnap = json.loads(it.snapshot_json)
+                                        ox, oy = float(isnap["hips_xz_m"][0]), -float(isnap["hips_xz_m"][1])
+                                        dx0, dy0 = ox - ps[0], oy - ps[1]
+                                        nx = ss[0] + ca * dx0 - sa * dy0
+                                        ny = ss[1] + sa * dx0 + ca * dy0
+                                        it.snapshot_json = json.dumps(
+                                            _shift_target_snapshot_xy(context, s.target_rig, s, isnap, nx - ox, ny - oy)
+                                        )
+                    elif self.conflict_action == "MOVE_TO_PATH":
+                        dx_s, dy_s = float(c["dx_start"]), float(c["dy_start"])
+                        dx_e, dy_e = float(c["dx_end"]), float(c["dy_end"])
+                        if target_mode:
+                            arm = s.target_rig
+                            if s.target_pose_from_timeline:
+                                # Shift timeline Start/End poses and save updated snapshots onto timeline keys.
+                                c0 = max(1, int(s.clip_start))
+                                c1 = max(c0 + 15, int(s.clip_end))
+                                for frame_k, dxk, dyk in ((c0, dx_s, dy_s), (c1, dx_e, dy_e)):
+                                    if abs(dxk) < 1e-4 and abs(dyk) < 1e-4:
+                                        continue
+                                    snap_k = _capture_target_rig_snapshot(context, arm, s, frame=frame_k)
+                                    shifted_k = _shift_target_snapshot_xy(context, arm, s, snap_k, dxk, dyk)
+                                    orig_f = context.scene.frame_current
+                                    context.scene.frame_set(frame_k)
+                                    _restore_target_rig_snapshot(context, arm, shifted_k)
+                                    for bn in shifted_k.get("ctrl_transforms", {}):
+                                        pb = arm.pose.bones.get(bn)
+                                        if pb is not None:
+                                            pb.keyframe_insert("location", frame=frame_k)
+                                    context.scene.frame_set(orig_f)
+                            else:
+                                if s.target_start_snapshot_json and (abs(dx_s) > 1e-4 or abs(dy_s) > 1e-4):
+                                    s0 = json.loads(s.target_start_snapshot_json)
+                                    s.target_start_snapshot_json = json.dumps(_shift_target_snapshot_xy(context, arm, s, s0, dx_s, dy_s))
+                                if s.target_end_snapshot_json and (abs(dx_e) > 1e-4 or abs(dy_e) > 1e-4):
+                                    s1 = json.loads(s.target_end_snapshot_json)
+                                    s.target_end_snapshot_json = json.dumps(_shift_target_snapshot_xy(context, arm, s, s1, dx_e, dy_e))
+                        else:
+                            if s.start_armature is not None and (abs(dx_s) > 1e-4 or abs(dy_s) > 1e-4):
+                                s.start_armature.matrix_world.translation += Vector((dx_s, dy_s, 0.0))
+                            if s.end_armature is not None and (abs(dx_e) > 1e-4 or abs(dy_e) > 1e-4):
+                                s.end_armature.matrix_world.translation += Vector((dx_e, dy_e, 0.0))
+                    elif self.conflict_action == "SOFTEN_ROOT":
+                        s.use_end_weights = True
+                        s.end_root_weight = 0.0
+                    continue
+
+                idx = int(c["idx"])
+                if not (0 <= idx < len(s.inbetweens)):
+                    continue
+                item = s.inbetweens[idx]
+                if self.conflict_action == "MOVE_TO_PATH":
+                    if target_mode and item.snapshot_json:
+                        isnap = json.loads(item.snapshot_json)
+                        item.snapshot_json = json.dumps(
+                            _shift_target_snapshot_xy(context, s.target_rig, s, isnap, float(c["dx"]), float(c["dy"]))
+                        )
+                    elif (not target_mode) and item.armature is not None:
+                        item.armature.matrix_world.translation += Vector((float(c["dx"]), float(c["dy"]), 0.0))
+                elif self.conflict_action == "SOFTEN_ROOT":
+                    item.root_weight = 0.0
+
+        # Re-evaluate proportional timing AFTER path/pose conflict resolution so FIT_PATH doesn't over-scale!
+        if self._dialog_shown and not switched_to_canonical:
+            post_est = _estimate_upcoming_clip_frames(context, s)
+            final_plan = _find_timing_adjustments(context, s, post_est)
+            if final_plan:
+                if self.rescale_inbetween_timing or self.rescale_handle_timing:
+                    _apply_timing_adjustments(
+                        s,
+                        final_plan,
+                        apply_inbetweens=bool(self.rescale_inbetween_timing),
+                        apply_handles=bool(self.rescale_handle_timing),
+                    )
+                else:
+                    # User explicitly declined rescaling — remember current ref so we don't nag on every Next Seed.
+                    s.last_timing_ref_frames = post_est
+            elif self._pending_timing_plan:
+                s.last_timing_ref_frames = post_est
+
+        self._pending_missing_poses = []
+        self._pending_uncap_inbetweens = []
         self._pending_conflicts = []
+        self._pending_timing_plan = {}
+        self._dialog_shown = False
         _tag_view3d_redraw(context)
 
     def _prepare_range_job(self, context, s, python_exe: str, worker_dir: str, model_payload: dict, out_bvh: Path):
@@ -2398,6 +4275,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
         bake_motion_to_armature(
             context, gen_obj, motion_data, span_start=span_start, keep_start=p_start, keep_end=p_end
         )
+        if s.use_rig_mapping and s.target_rig is not None:
+            _retarget_existing_generated_motion(context, s)
         _refresh_overlay_motion_cache(context, gen_obj)
         context.scene.frame_set(job["orig_frame"])
         _tag_view3d_redraw(context)
@@ -2408,24 +4287,79 @@ class INBTW_OT_Generate(bpy.types.Operator):
         return {"FINISHED"}
 
     def _prepare_full_job(self, context, s, python_exe: str, worker_dir: str, model_payload: dict, out_bvh: Path):
-        if s.start_armature is None or s.end_armature is None:
-            self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons in the Poses tab.")
-            return None
-
         clip_start = max(1, int(s.clip_start))
-        start_pose = extract_armature_pose_bvh(context, s.start_armature)
-        end_pose = extract_armature_pose_bvh(context, s.end_armature)
-        inbetween_payload = [
-            {
-                "pose": (pose_data := extract_armature_pose_bvh(context, item.armature)),
-                "auto_frame": bool(item.auto_frame),
-                "frame": int(item.frame) - clip_start + 1,
-                "root_weight": float(item.root_weight),
-                "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
+        target_mode = _is_target_pose_mode(s)
+        target_mode_meta = None
+        calib = None
+
+        if target_mode:
+            rt = _get_retarget_module(s)
+            arm = s.target_rig
+            calib = _calibrate_target_rig_from_settings(s)
+            if calib is None or calib["mapped_count"] == 0:
+                self.report({"ERROR"}, "Target Rig has no mapped bones. Click Auto-Map in the Mapping tab.")
+                return None
+
+            if s.target_pose_from_timeline:
+                f_end = max(clip_start + 15, int(s.clip_end))
+                start_snap = _capture_target_rig_snapshot(context, arm, s, frame=clip_start)
+                end_snap = _capture_target_rig_snapshot(context, arm, s, frame=f_end)
+            else:
+                if not s.target_start_snapshot_json or not s.target_end_snapshot_json:
+                    self.report({"ERROR"}, "Capture Start and End poses in the Poses tab (or enable Read Directly From Timeline).")
+                    return None
+                start_snap = json.loads(s.target_start_snapshot_json)
+                end_snap = json.loads(s.target_end_snapshot_json)
+
+            start_pose = rt.target_pose_to_canonical(start_snap["deform_pos"], start_snap["deform_rot"], calib)
+            end_pose = rt.target_pose_to_canonical(end_snap["deform_pos"], end_snap["deform_rot"], calib)
+
+            inbetween_payload = []
+            inb_locks = []
+            for item in s.inbetweens:
+                if not item.snapshot_json:
+                    continue
+                isnap = json.loads(item.snapshot_json)
+                pose_data = rt.target_pose_to_canonical(isnap["deform_pos"], isnap["deform_rot"], calib)
+                b_weights = {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]}
+                rel_f = int(item.frame) - clip_start + 1
+                inbetween_payload.append({
+                    "pose": pose_data,
+                    "auto_frame": bool(item.auto_frame),
+                    "frame": rel_f,
+                    "root_weight": float(item.root_weight),
+                    "bone_weights": b_weights,
+                })
+                if (not item.auto_frame) and float(item.root_weight) >= 0.999 and all(w >= 0.999 for w in b_weights.values()):
+                    inb_locks.append((rel_f - 1, isnap["ctrl_transforms"]))
+
+            target_mode_meta = {
+                "anchor_start_xz_m": tuple(start_snap["hips_xz_m"]),
+                "start_ctrl": start_snap["ctrl_transforms"],
+                "end_ctrl": end_snap["ctrl_transforms"],
+                "end_is_hard": not bool(s.use_end_weights),
+                "inb_locks": inb_locks,
+                "splice_existing": bool(s.target_pose_from_timeline),
             }
-            for item in s.inbetweens
-            if item.armature is not None
-        ]
+        else:
+            if s.start_armature is None or s.end_armature is None:
+                self.report({"ERROR"}, "Please assign both Start Pose and End Pose skeletons in the Poses tab.")
+                return None
+
+            start_pose = extract_armature_pose_bvh(context, s.start_armature)
+            end_pose = extract_armature_pose_bvh(context, s.end_armature)
+            inbetween_payload = [
+                {
+                    "pose": (pose_data := extract_armature_pose_bvh(context, item.armature)),
+                    "auto_frame": bool(item.auto_frame),
+                    "frame": int(item.frame) - clip_start + 1,
+                    "root_weight": float(item.root_weight),
+                    "bone_weights": {bn: _group_weight_for_bone(item, bn) for bn in pose_data["local_rots"]},
+                }
+                for item in s.inbetweens
+                if item.armature is not None
+            ]
+
         end_bone_weights = (
             {bn: _group_weight_for_bone(s, bn, prefix="end_") for bn in end_pose["local_rots"]}
             if s.use_end_weights
@@ -2456,7 +4390,16 @@ class INBTW_OT_Generate(bpy.types.Operator):
             inbetween_payload=inbetween_payload,
             style_controls=style_controls,
             handle_range=full_handle_range,
+            target_calib=calib if target_mode else None,
         )
+
+        # In Target Rig mode, scale scene 3D Handles into canonical 100STYLE meters (path already scaled above).
+        if target_mode and calib is not None:
+            rt = _get_retarget_module(s)
+            if "handles" in request_data:
+                target_mode_meta["raw_handles"] = list(request_data["handles"])
+                request_data["handles"] = rt.scale_handles_to_canonical(request_data["handles"], calib)
+
         return {
             "mode": "full",
             "python_exe": python_exe,
@@ -2467,6 +4410,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "clip_start": clip_start,
             "out_bvh": out_bvh,
             "reuse_existing": reuse_existing,
+            "target_mode_meta": target_mode_meta,
         }
 
     def _finish_full_job(self, context, s, job: dict, resp: dict):
@@ -2488,6 +4432,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
             if motion_data is not None:
                 bake_motion_to_armature(context, gen_obj, motion_data, span_start=clip_start)
 
+        if s.use_rig_mapping and s.target_rig is not None:
+            if motion_data is not None:
+                _retarget_motion_dict_to_target(
+                    context, s, motion_data, start_frame=clip_start, target_meta=job.get("target_mode_meta")
+                )
+            else:
+                _retarget_existing_generated_motion(context, s)
+
         clip_end = clip_start + gen_frames - 1
         context.scene.render.fps = 30
         if clip_start == 1:
@@ -2497,6 +4449,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             context.scene.frame_start = min(int(context.scene.frame_start), clip_start)
             context.scene.frame_end = max(int(context.scene.frame_end), clip_end)
         s.clip_end = min(1200, max(clip_start + 1, clip_end))
+        s.last_timing_ref_frames = int(gen_frames)
         if gen_frames >= 2:
             s.regen_end = min(max(clip_start + 1, int(s.regen_end)), clip_end)
             s.regen_start = min(max(clip_start, int(s.regen_start)), s.regen_end - 1)
@@ -3322,7 +5275,93 @@ def _draw_viewport_guides() -> None:
 # --- Main Sidebar Panel (Tabbed Layout) ---
 
 def _draw_tab_poses(layout, s):
-    """Tab 1: Boundary poses, pose rig spawner, and weighted In-Between poses."""
+    """Tab 1: Boundary poses (Canonical Rigs or Single-Rig Target Capture/Timeline) & In-Betweens."""
+    has_mapped_target = bool(s.use_rig_mapping and s.target_rig is not None)
+    if has_mapped_target:
+        srow = layout.row(align=True)
+        srow.prop(s, "target_pose_source", expand=True)
+
+    if _is_target_pose_mode(s):
+        arm = s.target_rig
+        box = layout.box()
+        box.label(text=f"Target Rig Poses ({arm.name})", icon="CON_ARMATURE")
+        box.prop(s, "target_pose_from_timeline")
+
+        if s.target_pose_from_timeline:
+            info = box.box()
+            info.label(text=f"Reads F{int(s.clip_start)} (Start) -> F{int(s.clip_end)} (End) live from timeline.", icon="TIME")
+            info.label(text="Keys outside this range are preserved; Start/End stay exact.", icon="KEYFRAME_HLT")
+        else:
+            # Start Pose row
+            r0 = box.row(align=True)
+            has_s = bool(s.target_start_snapshot_json)
+            op_cs = r0.operator(
+                "inbetweener.capture_target_pose",
+                text=f"Start Pose (F{s.target_start_frame})" if has_s else "Capture Start Pose",
+                icon="CHECKMARK" if has_s else "KEYFRAME_HLT",
+            )
+            op_cs.slot = "START"
+            op_cs.action = "CAPTURE"
+            if has_s:
+                op_rs = r0.operator("inbetweener.capture_target_pose", text="", icon="LOOP_BACK")
+                op_rs.slot = "START"
+                op_rs.action = "RESTORE"
+
+            # End Pose row
+            r1 = box.row(align=True)
+            has_e = bool(s.target_end_snapshot_json)
+            op_ce = r1.operator(
+                "inbetweener.capture_target_pose",
+                text=f"End Pose (F{s.target_end_frame})" if has_e else "Capture End Pose",
+                icon="CHECKMARK" if has_e else "KEYFRAME_HLT",
+            )
+            op_ce.slot = "END"
+            op_ce.action = "CAPTURE"
+            if has_e:
+                op_re = r1.operator("inbetweener.capture_target_pose", text="", icon="LOOP_BACK")
+                op_re.slot = "END"
+                op_re.action = "RESTORE"
+
+            # 1-click capture both from existing timeline range
+            op_rng = box.operator(
+                "inbetweener.capture_target_pose",
+                text=f"Capture Both From Timeline (F{int(s.clip_start)} & F{int(s.clip_end)})",
+                icon="PREVIEW_RANGE",
+            )
+            op_rng.slot = "RANGE"
+            op_rng.action = "CAPTURE"
+
+        box.prop(s, "use_end_weights")
+        if s.use_end_weights:
+            _draw_body_weights(box.box(), s, prefix="end_")
+
+        ibox = layout.box()
+        ibox.label(text="In-Between Poses (Target Rig)", icon="KEYFRAME")
+        row = ibox.row()
+        row.template_list("INBTW_UL_Inbetweens", "", s, "inbetweens", s, "active_inbetween_idx", rows=3)
+        col = row.column(align=True)
+        op_add = col.operator("inbetweener.capture_target_pose", icon="ADD", text="")
+        op_add.slot = "INBETWEEN_ADD"
+        op_add.action = "CAPTURE"
+        col.operator("inbetweener.remove_inbetween", icon="REMOVE", text="")
+        if 0 <= s.active_inbetween_idx < len(s.inbetweens):
+            item = s.inbetweens[s.active_inbetween_idx]
+            sub = ibox.box()
+            arow = sub.row(align=True)
+            op_upd = arow.operator("inbetweener.capture_target_pose", text="Re-Capture", icon="KEYFRAME_HLT")
+            op_upd.slot = "INBETWEEN_ACTIVE"
+            op_upd.action = "CAPTURE"
+            op_rst = arow.operator("inbetweener.capture_target_pose", text="Restore", icon="LOOP_BACK")
+            op_rst.slot = "INBETWEEN_ACTIVE"
+            op_rst.action = "RESTORE"
+            frow = sub.row(align=True)
+            frow.prop(item, "auto_frame")
+            if not item.auto_frame:
+                frow.prop(item, "frame")
+            sub.label(text="Constraint Weights (0 = free, 0.5 = soft, 1 = lock):", icon="MOD_ARMATURE")
+            _draw_body_weights(sub, item)
+        return
+
     box = layout.box()
     hdr = box.row(align=True)
     hdr.label(text="Boundary Poses", icon="KEYFRAME_HLT")
@@ -3496,20 +5535,143 @@ def _draw_tab_feel(layout, context, s):
         _draw_axis_sliders(box, s, ADVANCED_MOTION_AXES)
 
 
+def _draw_bone_slot_row(col, arm, s, canonical_name: str, label: str):
+    item = _get_mapping_item(s, canonical_name)
+    if item is None:
+        return
+    row = col.row(align=True)
+    split = row.split(factor=0.36, align=True)
+    split.label(text=label)
+    if s.mapping_split_controls:
+        sub = split.row(align=True)
+        sub.prop_search(item, "read_bone", arm.data, "bones", text="")
+        op_r = sub.operator("inbetweener.pick_active_bone", text="", icon="EYEDROPPER")
+        op_r.canonical_bone = canonical_name
+        op_r.field_kind = "read"
+        sub.prop_search(item, "write_bone", arm.data, "bones", text="")
+        op_w = sub.operator("inbetweener.pick_active_bone", text="", icon="EYEDROPPER")
+        op_w.canonical_bone = canonical_name
+        op_w.field_kind = "write"
+    else:
+        sub = split.row(align=True)
+        sub.prop_search(item, "read_bone", arm.data, "bones", text="")
+        op_r = sub.operator("inbetweener.pick_active_bone", text="", icon="EYEDROPPER")
+        op_r.canonical_bone = canonical_name
+        op_r.field_kind = "read"
+
+
+def _draw_prop_bone_row(col, arm, s, prop_name: str, label: str):
+    row = col.row(align=True)
+    split = row.split(factor=0.36, align=True)
+    split.label(text=label)
+    sub = split.row(align=True)
+    sub.prop_search(s, prop_name, arm.data, "bones", text="")
+    op = sub.operator("inbetweener.pick_active_bone", text="", icon="EYEDROPPER")
+    op.canonical_bone = ""
+    op.field_kind = prop_name
+
+
 def _draw_tab_mapping(layout, s):
-    """Tab 4: Custom rig control mapping (retargeting scaffold for arbitrary rigs)."""
+    """Tab 4: Custom target rig mapping & FK/IK retargeting."""
     box = layout.box()
     box.label(text="Target Rig Mapping", icon="CON_ARMATURE")
     box.prop(s, "use_rig_mapping")
-    sub = box.column()
-    sub.enabled = s.use_rig_mapping
-    sub.prop(s, "target_rig")
-    if not s.use_rig_mapping:
-        box.label(text="Baking directly to canonical Generated_Motion rig.", icon="INFO")
-    else:
-        info = box.box()
-        info.label(text="Custom rig retargeting (FK bones / IK controls)", icon="MOD_ARMATURE")
-        info.label(text="is scaffolded here and ready for the mapping solver.")
+    box.prop(s, "target_rig")
+
+    arm = s.target_rig
+    if arm is None or arm.type != "ARMATURE":
+        box.label(text="Pick any character armature, then Auto-Map.", icon="INFO")
+        return
+
+    # Quick action bar: Auto-Map | Save | Load
+    arow = box.row(align=True)
+    arow.operator("inbetweener.auto_map_rig", text="Auto-Map", icon="SHADERFX")
+    arow.operator("inbetweener.save_mapping_preset", text="Save", icon="EXPORT")
+    arow.operator("inbetweener.load_mapping_preset", text="Load", icon="IMPORT")
+
+    # Calibration health badge
+    if s.mapping_status:
+        box.label(text=s.mapping_status, icon="CHECKMARK" if "0/23" not in s.mapping_status else "ERROR")
+
+    # Retargeting options + T-Pose override + instant re-bake
+    opt = layout.box()
+    opt.prop(s, "mapping_split_controls")
+    r_opt = opt.row(align=True)
+    r_opt.prop(s, "mapping_apply_foot_ik", text="Foot-Lock IK")
+    r_opt.prop(s, "mapping_scale_root_xz", text="Scale Travel")
+    r_tp = opt.row(align=True)
+    r_tp.prop(s, "mapping_auto_tpose", text="Auto A-Pose")
+    op_cap = r_tp.operator("inbetweener.capture_tpose", text="Capture T-Pose", icon="ARMATURE_DATA")
+    op_cap.reset = False
+    if s.mapping_use_custom_tpose:
+        op_rst = r_tp.operator("inbetweener.capture_tpose", text="", icon="LOOP_BACK")
+        op_rst.reset = True
+
+    has_gen = bpy.data.objects.get("Generated_Motion") is not None
+    r_bake = opt.row(align=True)
+    r_bake.enabled = has_gen
+    r_bake.scale_y = 1.2
+    r_bake.operator("inbetweener.retarget_generated", text="Retarget Generated_Motion Now", icon="MOD_ARMATURE")
+
+    if len(s.rig_mappings) == 0:
+        layout.label(text="Click Auto-Map to populate bone slots.", icon="INFO")
+        return
+
+    # Column header hint when Split Deform/Control is enabled
+    if s.mapping_split_controls:
+        hdr = layout.row(align=True)
+        hsp = hdr.split(factor=0.36, align=True)
+        hsp.label(text="Slot")
+        hsub = hsp.row(align=True)
+        hsub.label(text="Read (Deform)")
+        hsub.label(text="Write (Control)")
+
+    # Group 1: Core
+    cbox = layout.box()
+    crow = cbox.row(align=True)
+    crow.prop(s, "map_show_core", text="Core (Hips, Spine, Head)", icon="TRIA_DOWN" if s.map_show_core else "TRIA_RIGHT", emboss=False)
+    if s.map_show_core:
+        col = cbox.column(align=True)
+        for cname, lbl in _MAPPING_GROUPS[0][1]:
+            _draw_bone_slot_row(col, arm, s, cname, lbl)
+
+    # Group 2: Arms (Left + Right with per-limb FK/IK toggle)
+    abox = layout.box()
+    ar = abox.row(align=True)
+    ar.prop(s, "map_show_arms", text="Arms (FK / IK)", icon="TRIA_DOWN" if s.map_show_arms else "TRIA_RIGHT", emboss=False)
+    if s.map_show_arms:
+        for grp_idx, spec_idx in ((1, 0), (2, 1)):
+            _, limb_lbl, ik_lbl, pole_lbl, mode_prop, ik_prop, pole_prop = _LIMB_UI_SPEC[spec_idx]
+            sub = abox.box()
+            hrow = sub.row(align=True)
+            hrow.label(text=limb_lbl)
+            hrow.prop(s, mode_prop, expand=True)
+            col = sub.column(align=True)
+            if getattr(s, mode_prop) == "IK":
+                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl)
+                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl)
+                col.separator(factor=0.4)
+            for cname, lbl in _MAPPING_GROUPS[grp_idx][1]:
+                _draw_bone_slot_row(col, arm, s, cname, lbl)
+
+    # Group 3: Legs (Left + Right with per-limb FK/IK toggle)
+    lbox = layout.box()
+    lr = lbox.row(align=True)
+    lr.prop(s, "map_show_legs", text="Legs (FK / IK)", icon="TRIA_DOWN" if s.map_show_legs else "TRIA_RIGHT", emboss=False)
+    if s.map_show_legs:
+        for grp_idx, spec_idx in ((3, 2), (4, 3)):
+            _, limb_lbl, ik_lbl, pole_lbl, mode_prop, ik_prop, pole_prop = _LIMB_UI_SPEC[spec_idx]
+            sub = lbox.box()
+            hrow = sub.row(align=True)
+            hrow.label(text=limb_lbl)
+            hrow.prop(s, mode_prop, expand=True)
+            col = sub.column(align=True)
+            if getattr(s, mode_prop) == "IK":
+                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl)
+                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl)
+                col.separator(factor=0.4)
+            for cname, lbl in _MAPPING_GROUPS[grp_idx][1]:
+                _draw_bone_slot_row(col, arm, s, cname, lbl)
 
 
 def _draw_tab_settings(layout, s):
@@ -3656,6 +5818,13 @@ CLASSES = (
     INBTW_OT_ClearPathMarkers,
     INBTW_OT_SnapPathMarkerCursor,
     INBTW_OT_SpawnPathCurve,
+    INBTW_OT_CaptureTargetPose,
+    INBTW_OT_AutoMapRig,
+    INBTW_OT_PickActiveBone,
+    INBTW_OT_CaptureTPose,
+    INBTW_OT_SaveMappingPreset,
+    INBTW_OT_LoadMappingPreset,
+    INBTW_OT_RetargetGenerated,
     INBTW_OT_Generate,
     INBTW_PT_MainPanel,
 )

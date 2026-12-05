@@ -55,6 +55,7 @@ INFERENCE_RUNTIME_FILES = (
     "foot_ik.py",
     "math_utils.py",
     "pipeline.py",
+    "retarget.py",
     "sampler.py",
     "style_controls.py",
     "worker.py",
