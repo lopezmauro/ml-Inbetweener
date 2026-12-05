@@ -272,6 +272,65 @@ def resample_path_curve(
     else:
         u = np.linspace(float(u0), float(u1), total_frames)
 
+    if total_s > 1e-6 and waypoints:
+        # Warp u(t) piecewise-monotonically through fixed-frame In-Between waypoints so path timing
+        # never overshoots an In-Between (preventing backward walking and post-waypoint velocity snaps).
+        wp_anchors = []
+        for f_wp, wp_pos in sorted(waypoints, key=lambda item: int(item[0])):
+            f_i = int(f_wp)
+            if 0 < f_i < total_frames - 1:
+                s_wp = _project_point_onto_polyline_arc(wp_pos[[0, 2]].astype(np.float64), pts_xz, cum_s)
+                u_wp = float(np.clip(s_wp / total_s, 0.0, 1.0))
+                wp_anchors.append((f_i, u_wp))
+
+        anchors: List[Tuple[int, float]] = [(0, float(u[0]))]
+        valid_wp_count = 0
+        for f_i, u_wp in wp_anchors:
+            if f_i > anchors[-1][0] and anchors[-1][1] + 1e-4 <= u_wp <= float(u[-1]) - 1e-4:
+                anchors.append((f_i, u_wp))
+                valid_wp_count += 1
+        anchors.append((total_frames - 1, float(u[-1])))
+
+        if valid_wp_count > 0 and max(abs(u_wp - float(u[f_i])) for f_i, u_wp in anchors[1:-1]) > 0.015:
+            # Preserve any flat hold plateaus in raw u(t) (e.g., Path Timing Hold markers) where monotone.
+            du = np.diff(u)
+            is_flat = np.abs(du) < 1e-5
+            holds: List[Tuple[int, int, float]] = []
+            i = 0
+            while i < len(is_flat):
+                if is_flat[i]:
+                    j = i
+                    while j < len(is_flat) and is_flat[j]:
+                        j += 1
+                    if (j - i) >= 3 and i > 0 and j < total_frames - 1:
+                        holds.append((i, j, float(u[i])))
+                    i = j
+                else:
+                    i += 1
+            if holds:
+                merged = list(anchors)
+                for h0, h1, u_h in holds:
+                    for k in range(len(merged) - 1):
+                        fa, ua = merged[k]
+                        fb, ub = merged[k + 1]
+                        if fa < h0 and h1 < fb and ua + 1e-4 < u_h < ub - 1e-4:
+                            merged = merged[: k + 1] + [(h0, u_h), (h1, u_h)] + merged[k + 1 :]
+                            break
+                anchors = merged
+
+            # Fit a C1-smooth monotone PCHIP timing curve through all anchors & holds (no velocity kinks!).
+            ax = np.array([float(fa) for fa, _ in anchors], dtype=np.float64)
+            ay = np.array([[float(ua)] for _, ua in anchors], dtype=np.float64)
+            u_pchip = pchip_interpolate(ax, ay, np.arange(total_frames, dtype=np.float64))[:, 0]
+            # Keep original u(t) on segments completely unaffected by the waypoint shift (preserves distant markers).
+            u_new = u_pchip.copy()
+            for k in range(len(anchors) - 1):
+                fa, ua = anchors[k]
+                fb, ub = anchors[k + 1]
+                if fb > fa and abs(float(u[fa]) - ua) < 1e-4 and abs(float(u[fb]) - ub) < 1e-4:
+                    u_new[fa : fb + 1] = u[fa : fb + 1]
+            u = np.clip(u_new, 0.0, 1.0)
+
     if total_s > 1e-6:
         s_query = u * total_s
         curve_x = np.interp(s_query, cum_s, pts_xz[:, 0])
@@ -284,15 +343,42 @@ def resample_path_curve(
         curve_r = np.full(total_frames, float(radii_raw[0]), dtype=np.float64)
         curve_tilt = np.full(total_frames, float(tilts_raw[0]), dtype=np.float64)
 
-    blend_n = min(8, max(1, total_frames // 4))
+    # Smoothly blend Start, End, and any fixed-frame In-Between lateral offsets into the sampled path curve.
+    blend_anchors: List[Tuple[int, float, float]] = [(0, float(start_root[0]), float(start_root[2]))]
+    for f_i, wp_pos in sorted(waypoints, key=lambda item: int(item[0])):
+        if 0 < int(f_i) < total_frames - 1:
+            blend_anchors.append((int(f_i), float(wp_pos[0]), float(wp_pos[2])))
+    blend_anchors.append((total_frames - 1, float(end_root[0]), float(end_root[2])))
+
     if total_frames >= 2:
-        ramp_s = 0.5 * (1.0 + np.cos(math.pi * np.arange(blend_n, dtype=np.float64) / float(blend_n)))
-        off_s_x, off_s_z = float(start_root[0]) - curve_x[0], float(start_root[2]) - curve_z[0]
-        off_e_x, off_e_z = float(end_root[0]) - curve_x[-1], float(end_root[2]) - curve_z[-1]
-        curve_x[:blend_n] += ramp_s * off_s_x
-        curve_z[:blend_n] += ramp_s * off_s_z
-        curve_x[-blend_n:] += ramp_s[::-1] * off_e_x
-        curve_z[-blend_n:] += ramp_s[::-1] * off_e_z
+        dx_corr = np.zeros(total_frames, dtype=np.float64)
+        dz_corr = np.zeros(total_frames, dtype=np.float64)
+        for idx_a, (f_a, tx, tz) in enumerate(blend_anchors):
+            ox = tx - float(curve_x[f_a])
+            oz = tz - float(curve_z[f_a])
+            if abs(ox) < 1e-6 and abs(oz) < 1e-6:
+                continue
+            max_span = (
+                min(16, max(1, total_frames // 4))
+                if (0 < f_a < total_frames - 1)
+                else min(8, max(1, total_frames // 4))
+            )
+            l_gap = (f_a - blend_anchors[idx_a - 1][0]) // 2 if idx_a > 0 else 0
+            r_gap = (blend_anchors[idx_a + 1][0] - f_a) // 2 if idx_a + 1 < len(blend_anchors) else 0
+            l_span = min(max_span, l_gap)
+            r_span = min(max_span, r_gap)
+            dx_corr[f_a] += ox
+            dz_corr[f_a] += oz
+            if l_span > 0:
+                ramp_l = 0.5 * (1.0 + np.cos(math.pi * np.arange(1, l_span + 1, dtype=np.float64) / float(l_span)))
+                dx_corr[f_a - l_span : f_a] += ramp_l[::-1] * ox
+                dz_corr[f_a - l_span : f_a] += ramp_l[::-1] * oz
+            if r_span > 0:
+                ramp_r = 0.5 * (1.0 + np.cos(math.pi * np.arange(1, r_span + 1, dtype=np.float64) / float(r_span)))
+                dx_corr[f_a + 1 : f_a + 1 + r_span] += ramp_r * ox
+                dz_corr[f_a + 1 : f_a + 1 + r_span] += ramp_r * oz
+        curve_x = curve_x + dx_corr
+        curve_z = curve_z + dz_corr
 
     path_roots[:, 0] = curve_x.astype(np.float32)
     path_roots[:, 2] = curve_z.astype(np.float32)
