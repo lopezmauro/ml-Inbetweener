@@ -219,6 +219,104 @@ def sample_maya_curve_bvh(curve_node: str, num_samples: int = 96) -> Optional[di
     }
 
 
+def evaluate_path_markers_progress(
+    markers: Sequence[dict],
+    clip_start: int,
+    clip_end: int,
+) -> Optional[List[float]]:
+    """Evaluates monotone PCHIP / linear path progress [0..1] over [clip_start, clip_end] from timing markers."""
+    active = []
+    c0, c1 = int(clip_start), max(int(clip_start) + 1, int(clip_end))
+    for m in markers:
+        if not m.get("enabled", True):
+            continue
+        f0 = max(c0 + 1, min(c1 - 1, int(m.get("frame", (c0 + c1) // 2))))
+        u = max(0.0, min(1.0, float(m.get("progress", 0.5))))
+        hold = max(0, int(m.get("hold_frames", 0)))
+        is_lin = str(m.get("ease", "SMOOTH")).upper() == "LINEAR"
+        active.append((f0, u, hold, is_lin))
+    if not active:
+        return None
+    active.sort(key=lambda item: (item[0], item[1]))
+
+    xs = [float(c0)]
+    ys = [0.0]
+    seg_lin = []
+    for f0, u, hold, is_lin in active:
+        if f0 > xs[-1] + 0.5:
+            xs.append(float(f0))
+            ys.append(u)
+            seg_lin.append(is_lin)
+        else:
+            ys[-1] = u
+        f1 = min(c1 - 1, f0 + hold)
+        if f1 > xs[-1] + 0.5:
+            xs.append(float(f1))
+            ys.append(u)
+            seg_lin.append(True)
+    if float(c1) > xs[-1] + 0.5:
+        xs.append(float(c1))
+        ys.append(1.0)
+        seg_lin.append(False)
+    else:
+        ys[-1] = 1.0
+
+    k = len(xs)
+    hk = [xs[i + 1] - xs[i] for i in range(k - 1)]
+    mk = [(ys[i + 1] - ys[i]) / max(hk[i], 1e-8) for i in range(k - 1)]
+    slopes = [0.0] * k
+    if k == 2:
+        slopes = [mk[0], mk[0]]
+    else:
+        for i in range(1, k - 1):
+            if mk[i - 1] * mk[i] > 0.0:
+                w1 = 2.0 * hk[i] + hk[i - 1]
+                w2 = hk[i] + 2.0 * hk[i - 1]
+                slopes[i] = (w1 + w2) / (w1 / mk[i - 1] + w2 / mk[i])
+
+        def _edge(h0, h1, m0, m1):
+            d = ((2.0 * h0 + h1) * m0 - h0 * m1) / max(h0 + h1, 1e-8)
+            if (d > 0.0) != (m0 > 0.0) or abs(m0) < 1e-12:
+                return 0.0
+            if ((m0 > 0.0) != (m1 > 0.0)) and abs(d) > abs(3.0 * m0):
+                return 3.0 * m0
+            return d
+
+        slopes[0] = _edge(hk[0], hk[1], mk[0], mk[1])
+        slopes[-1] = _edge(hk[-1], hk[-2], mk[-1], mk[-2])
+
+    out: List[float] = []
+    for f in range(c0, c1 + 1):
+        fv = float(f)
+        if fv <= xs[0]:
+            val = ys[0]
+        elif fv >= xs[-1]:
+            val = ys[-1]
+        else:
+            lo, hi = 0, k - 1
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if xs[mid] <= fv:
+                    lo = mid
+                else:
+                    hi = mid
+            h = max(xs[hi] - xs[lo], 1e-8)
+            t = (fv - xs[lo]) / h
+            if seg_lin[lo]:
+                val = ys[lo] + t * (ys[hi] - ys[lo])
+            else:
+                t2 = t * t
+                t3 = t2 * t
+                val = (
+                    (2.0 * t3 - 3.0 * t2 + 1.0) * ys[lo]
+                    + (t3 - 2.0 * t2 + t) * h * slopes[lo]
+                    + (-2.0 * t3 + 3.0 * t2) * ys[hi]
+                    + (t3 - t2) * h * slopes[hi]
+                )
+        out.append(round(max(0.0, min(1.0, float(val))), 5))
+    return out
+
+
 def _evaluate_handle_ease(u: float, ease_mode: str) -> float:
     u = max(0.0, min(1.0, float(u)))
     if ease_mode == "LINEAR":

@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -34,102 +35,125 @@ class WarmWorkerClient:
     def __init__(self):
         self.proc: Optional[subprocess.Popen] = None
         self.config: Optional[Tuple[str, str]] = None
+        self.loaded_model_key: Optional[Tuple[str, str]] = None
         self.status: str = "Idle"
+        self._lock = threading.RLock()
 
     def is_alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def needs_start(self, python_exe: str, worker_dir: str) -> bool:
+        return not (self.is_alive() and self.config == (str(python_exe), str(worker_dir)))
+
+    @staticmethod
+    def _model_cache_key(model_payload: dict, device: str) -> Tuple[str, str]:
+        return (json.dumps(model_payload, sort_keys=True), str(device or "auto").lower())
+
+    def is_model_loaded(self, model_payload: dict, device: str = "auto") -> bool:
+        return self.is_alive() and self.loaded_model_key == self._model_cache_key(model_payload, device)
+
     def stop(self) -> None:
-        if self.proc is not None:
-            try:
-                if self.proc.poll() is None and self.proc.stdin is not None:
-                    self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
-                    self.proc.stdin.flush()
-                    self.proc.wait(timeout=2.0)
-            except Exception:
-                pass
-            try:
-                if self.proc.poll() is None:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=2.0)
-            except Exception:
+        with self._lock:
+            if self.proc is not None:
                 try:
-                    self.proc.kill()
+                    if self.proc.poll() is None and self.proc.stdin is not None:
+                        self.proc.stdin.write(json.dumps({"cmd": "shutdown"}) + "\n")
+                        self.proc.stdin.flush()
+                        self.proc.wait(timeout=2.0)
                 except Exception:
                     pass
-        self.proc = None
-        self.config = None
-        self.status = "Idle"
+                try:
+                    if self.proc.poll() is None:
+                        self.proc.terminate()
+                        self.proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+            self.proc = None
+            self.config = None
+            self.loaded_model_key = None
+            self.status = "Idle"
 
     def ensure_started(self, python_exe: str, worker_dir: str) -> None:
-        cfg = (str(python_exe), str(worker_dir))
-        if self.is_alive() and self.config == cfg:
-            return
-        self.stop()
-
-        worker_script = Path(worker_dir) / "inference" / "worker.py"
-        if not worker_script.exists():
-            raise FileNotFoundError(f"Missing worker script: {worker_script}")
-
-        worker_env = os.environ.copy()
-        is_bundled_py = BUNDLED_PYTHON.exists() and Path(python_exe).resolve() == BUNDLED_PYTHON.resolve()
-        if is_bundled_py:
-            # Isolate bundled embeddable Python from Maya's PYTHONHOME / PYTHONPATH / site-packages.
-            worker_env["PYTHONNOUSERSITE"] = "1"
-            worker_env.pop("PYTHONPATH", None)
-            worker_env.pop("PYTHONHOME", None)
-
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(
-            [str(python_exe), "-u", str(worker_script)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,
-            text=True,
-            bufsize=1,
-            cwd=str(worker_dir),
-            env=worker_env,
-            creationflags=creation_flags,
-        )
-        self.config = cfg
-
-        ready_line = self.proc.stdout.readline() if self.proc.stdout else ""
-        if not ready_line:
-            rc = self.proc.poll()
+        with self._lock:
+            cfg = (str(python_exe), str(worker_dir))
+            if self.is_alive() and self.config == cfg:
+                return
             self.stop()
-            raise RuntimeError(f"Warm worker failed to start (exit={rc}). Check Output Window / Python path.")
-        ready = json.loads(ready_line)
-        if ready.get("status") != "ready":
-            self.stop()
-            raise RuntimeError(f"Unexpected worker handshake: {ready}")
 
-        if ready.get("dml_available"):
-            self.status = "Ready (GPU)"
-        elif ready.get("cuda_available"):
-            self.status = "Ready (CUDA)"
-        else:
-            self.status = "Ready (CPU)"
+            worker_script = Path(worker_dir) / "inference" / "worker.py"
+            if not worker_script.exists():
+                raise FileNotFoundError(f"Missing worker script: {worker_script}")
+
+            worker_env = os.environ.copy()
+            is_bundled_py = BUNDLED_PYTHON.exists() and Path(python_exe).resolve() == BUNDLED_PYTHON.resolve()
+            if is_bundled_py:
+                # Isolate bundled embeddable Python from Maya's PYTHONHOME / PYTHONPATH / site-packages.
+                worker_env["PYTHONNOUSERSITE"] = "1"
+                worker_env.pop("PYTHONPATH", None)
+                worker_env.pop("PYTHONHOME", None)
+
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.proc = subprocess.Popen(
+                [str(python_exe), "-u", str(worker_script)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                text=True,
+                bufsize=1,
+                cwd=str(worker_dir),
+                env=worker_env,
+                creationflags=creation_flags,
+            )
+            self.config = cfg
+
+            ready_line = self.proc.stdout.readline() if self.proc.stdout else ""
+            if not ready_line:
+                rc = self.proc.poll()
+                self.stop()
+                raise RuntimeError(f"Warm worker failed to start (exit={rc}). Check Output Window / Python path.")
+            ready = json.loads(ready_line)
+            if ready.get("status") != "ready":
+                self.stop()
+                raise RuntimeError(f"Unexpected worker handshake: {ready}")
+
+            if ready.get("dml_available"):
+                self.status = "Ready (GPU)"
+            elif ready.get("cuda_available"):
+                self.status = "Ready (CUDA)"
+            else:
+                self.status = "Ready (CPU)"
+
+    def preload(self, python_exe: str, worker_dir: str, model_payload: dict, device: str = "auto") -> dict:
+        with self._lock:
+            dev = str(device or "auto").lower()
+            resp = self.request(python_exe, worker_dir, {"cmd": "preload", **model_payload, "device": dev})
+            self.loaded_model_key = self._model_cache_key(model_payload, dev)
+            return resp
 
     def request(self, python_exe: str, worker_dir: str, payload: dict) -> dict:
-        self.ensure_started(python_exe, worker_dir)
-        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
-        try:
-            self.proc.stdin.write(json.dumps(payload) + "\n")
-            self.proc.stdin.flush()
-            resp_line = self.proc.stdout.readline()
-        except Exception:
-            self.stop()
-            raise
-        if not resp_line:
-            rc = self.proc.poll()
-            self.stop()
-            raise RuntimeError(f"Warm worker disconnected (exit={rc}).")
-        resp = json.loads(resp_line)
-        if resp.get("status") == "error":
-            raise RuntimeError(resp.get("error", "Unknown worker error"))
-        if resp.get("device"):
-            self.status = f"Warm ({str(resp['device']).upper()})"
-        return resp
+        with self._lock:
+            self.ensure_started(python_exe, worker_dir)
+            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            try:
+                self.proc.stdin.write(json.dumps(payload) + "\n")
+                self.proc.stdin.flush()
+                resp_line = self.proc.stdout.readline()
+            except Exception:
+                self.stop()
+                raise
+            if not resp_line:
+                rc = self.proc.poll()
+                self.stop()
+                raise RuntimeError(f"Warm worker disconnected (exit={rc}).")
+            resp = json.loads(resp_line)
+            if resp.get("status") == "error":
+                raise RuntimeError(resp.get("error", "Unknown worker error"))
+            if resp.get("device"):
+                self.status = f"Warm ({str(resp['device']).upper()})"
+            return resp
 
 
 def resolve_runtime_config(

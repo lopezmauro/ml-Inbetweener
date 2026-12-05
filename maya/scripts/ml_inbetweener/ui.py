@@ -1,13 +1,15 @@
 """4-tab PySide2/PySide6 UI for ML Motion Inbetweener inside Maya (Maya 2022-2026)."""
 
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from maya import cmds
 
 from ml_inbetweener import maya_bridge
-from ml_inbetweener.qt_compat import QtCore, QtWidgets, get_maya_main_window
+from ml_inbetweener.qt_compat import QtCore, QtGui, QtWidgets, get_maya_main_window
 from ml_inbetweener.worker_client import (
     IS_BUNDLED_RELEASE,
     REPO_ROOT,
@@ -149,6 +151,73 @@ class _FloatSliderRow(QtWidgets.QWidget):
         return {"enabled": bool(self.chk.isChecked()), "value": float(self.spin.value())}
 
 
+class _BusyProgressDialog(QtWidgets.QDialog):
+    """Modal busy popup with indeterminate progress bar and live stage messages (auto-closes when done)."""
+
+    def __init__(self, parent=None, title: str = "ML Motion Inbetweener"):
+        super().__init__(parent)
+        self._allow_close = False
+        self.setWindowTitle(title)
+        self.setWindowModality(QtCore.Qt.ApplicationModal)
+        self.setFixedWidth(360)
+        flags = (
+            (self.windowFlags() | QtCore.Qt.CustomizeWindowHint | QtCore.Qt.WindowTitleHint)
+            & ~QtCore.Qt.WindowCloseButtonHint
+            & ~QtCore.Qt.WindowContextHelpButtonHint
+        )
+        self.setWindowFlags(flags)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+
+        hdr = QtWidgets.QHBoxLayout()
+        self.lbl_stage = QtWidgets.QLabel("Working...")
+        self.lbl_stage.setStyleSheet("font-weight: bold; font-size: 13px;")
+        self.lbl_elapsed = QtWidgets.QLabel("0.0s")
+        self.lbl_elapsed.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.lbl_elapsed.setStyleSheet("color: #9aa0a6;")
+        hdr.addWidget(self.lbl_stage, 1)
+        hdr.addWidget(self.lbl_elapsed)
+        lay.addLayout(hdr)
+
+        self.lbl_detail = QtWidgets.QLabel("")
+        self.lbl_detail.setWordWrap(True)
+        self.lbl_detail.setStyleSheet("color: #b8bec5;")
+        lay.addWidget(self.lbl_detail)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(12)
+        lay.addWidget(self.progress)
+
+    def set_status(self, stage: str, detail: str = "") -> None:
+        self.lbl_stage.setText(stage)
+        self.lbl_detail.setText(detail)
+        self.lbl_detail.setVisible(bool(detail))
+
+    def update_elapsed(self, elapsed_s: float) -> None:
+        self.lbl_elapsed.setText(f"{elapsed_s:.1f}s")
+
+    def finish_and_close(self) -> None:
+        self._allow_close = True
+        self.close()
+        self.deleteLater()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == QtCore.Qt.Key_Escape and not self._allow_close:
+            event.ignore()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if not self._allow_close:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+
 class MLInbetweenerWindow(QtWidgets.QDialog):
     """Main Maya UI window for ML Motion Inbetweener."""
 
@@ -164,6 +233,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         self._inbetweens: List[dict] = []
         self._handles: List[dict] = []
+        self._path_markers: List[dict] = []
         self._axis_rows: Dict[str, _FloatSliderRow] = {}
         self._cached_meta: Optional[dict] = None
         self._updating_preset = False
@@ -322,6 +392,52 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.chk_auto_turn.setChecked(True)
         p_form.addRow("Strength:", self.spin_path_strength)
         p_form.addRow(self.chk_auto_turn)
+
+        # Path Timing Markers (Start=0% -> End=100% automatic)
+        pm_btns = QtWidgets.QHBoxLayout()
+        btn_add_pm = QtWidgets.QPushButton("+ Add Marker")
+        btn_add_pm.clicked.connect(self._on_add_path_marker)
+        btn_del_pm = QtWidgets.QPushButton("Remove")
+        btn_del_pm.clicked.connect(self._on_remove_path_marker)
+        btn_clr_pm = QtWidgets.QPushButton("Reset")
+        btn_clr_pm.clicked.connect(self._on_clear_path_markers)
+        pm_btns.addWidget(btn_add_pm)
+        pm_btns.addWidget(btn_del_pm)
+        pm_btns.addWidget(btn_clr_pm)
+        p_form.addRow("Timing:", pm_btns)
+
+        self.lst_path_markers = QtWidgets.QListWidget()
+        self.lst_path_markers.setMaximumHeight(82)
+        self.lst_path_markers.currentRowChanged.connect(self._on_select_path_marker)
+        p_form.addRow(self.lst_path_markers)
+
+        pm_grid = QtWidgets.QGridLayout()
+        self.spin_pm_frame = QtWidgets.QSpinBox()
+        self.spin_pm_frame.setRange(2, 1199)
+        self.spin_pm_frame.setValue(30)
+        self.spin_pm_hold = QtWidgets.QSpinBox()
+        self.spin_pm_hold.setRange(0, 300)
+        self.spin_pm_hold.setValue(0)
+        self.spin_pm_pos = QtWidgets.QDoubleSpinBox()
+        self.spin_pm_pos.setRange(0.0, 100.0)
+        self.spin_pm_pos.setSingleStep(5.0)
+        self.spin_pm_pos.setSuffix("%")
+        self.spin_pm_pos.setValue(50.0)
+        self.cmb_pm_ease = QtWidgets.QComboBox()
+        self.cmb_pm_ease.addItem("Smooth", "SMOOTH")
+        self.cmb_pm_ease.addItem("Linear", "LINEAR")
+        pm_grid.addWidget(QtWidgets.QLabel("Frame:"), 0, 0)
+        pm_grid.addWidget(self.spin_pm_frame, 0, 1)
+        pm_grid.addWidget(QtWidgets.QLabel("Hold:"), 0, 2)
+        pm_grid.addWidget(self.spin_pm_hold, 0, 3)
+        pm_grid.addWidget(QtWidgets.QLabel("Pos:"), 1, 0)
+        pm_grid.addWidget(self.spin_pm_pos, 1, 1)
+        pm_grid.addWidget(QtWidgets.QLabel("Ease:"), 1, 2)
+        pm_grid.addWidget(self.cmb_pm_ease, 1, 3)
+        for w in (self.spin_pm_frame, self.spin_pm_hold, self.spin_pm_pos):
+            w.valueChanged.connect(self._on_edit_path_marker)
+        self.cmb_pm_ease.currentIndexChanged.connect(self._on_edit_path_marker)
+        p_form.addRow(pm_grid)
         lay.addWidget(p_box)
 
         # 3D Effector Handles
@@ -576,11 +692,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.btn_generate.setMinimumHeight(34)
         self.btn_generate.setStyleSheet("font-weight: bold;")
         self.btn_generate.clicked.connect(lambda: self._run_generate(increment_seed=False))
-        btn_next_seed = QtWidgets.QPushButton("Next Seed")
-        btn_next_seed.setMinimumHeight(34)
-        btn_next_seed.clicked.connect(lambda: self._run_generate(increment_seed=True))
+        self.btn_next_seed = QtWidgets.QPushButton("Next Seed")
+        self.btn_next_seed.setMinimumHeight(34)
+        self.btn_next_seed.clicked.connect(lambda: self._run_generate(increment_seed=True))
         row3.addWidget(self.btn_generate, 3)
-        row3.addWidget(btn_next_seed, 1)
+        row3.addWidget(self.btn_next_seed, 1)
         lay.addLayout(row3)
 
         row4 = QtWidgets.QHBoxLayout()
@@ -606,6 +722,114 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             custom_meta_path=self.ed_meta.text(),
         )
 
+    def _run_with_progress(
+        self,
+        initial_stage: str,
+        initial_detail: str,
+        worker_fn: Callable[[Callable[[str, str], None]], object],
+        on_main_thread: Optional[Callable[[object, Callable[[str, str], None]], object]] = None,
+        show_dialog: bool = True,
+    ):
+        """Runs a blocking worker task in a background thread with a wait cursor and optional modal popup."""
+        state = {
+            "stage": initial_stage,
+            "detail": initial_detail,
+            "result": None,
+            "error": None,
+            "done": False,
+        }
+        state_lock = threading.Lock()
+
+        def _report_from_worker(stage: str, detail: str = "") -> None:
+            with state_lock:
+                state["stage"] = stage
+                state["detail"] = detail
+
+        def _thread_main() -> None:
+            try:
+                state["result"] = worker_fn(_report_from_worker)
+            except Exception as exc:
+                state["error"] = exc
+            finally:
+                state["done"] = True
+
+        dlg = _BusyProgressDialog(self, title=self.WINDOW_TITLE) if show_dialog else None
+        if dlg is not None:
+            dlg.set_status(initial_stage, initial_detail)
+        self.lbl_status.setText(initial_stage)
+
+        self.btn_generate.setEnabled(False)
+        self.btn_next_seed.setEnabled(False)
+        QtWidgets.QApplication.setOverrideCursor(QtGui.QCursor(QtCore.Qt.WaitCursor))
+        try:
+            cmds.waitCursor(state=True)
+        except Exception:
+            pass
+
+        t0 = time.perf_counter()
+        try:
+            if dlg is not None:
+                dlg.show()
+                if self.isVisible():
+                    geo = self.frameGeometry()
+                    dlg.move(
+                        geo.center().x() - dlg.width() // 2,
+                        geo.center().y() - dlg.height() // 2,
+                    )
+            QtWidgets.QApplication.processEvents()
+
+            worker_thread = threading.Thread(target=_thread_main, daemon=True)
+            worker_thread.start()
+
+            loop = QtCore.QEventLoop()
+            timer = QtCore.QTimer(dlg or self)
+            timer.setInterval(35)
+
+            def _poll() -> None:
+                with state_lock:
+                    stage = state["stage"]
+                    detail = state["detail"]
+                if dlg is not None:
+                    dlg.set_status(stage, detail)
+                    dlg.update_elapsed(time.perf_counter() - t0)
+                self.lbl_status.setText(stage)
+                self._refresh_worker_badge()
+                if state["done"]:
+                    timer.stop()
+                    loop.quit()
+
+            timer.timeout.connect(_poll)
+            timer.start()
+            exec_loop = getattr(loop, "exec", None) or loop.exec_
+            exec_loop()
+            worker_thread.join(timeout=1.0)
+
+            if state["error"] is not None:
+                raise state["error"]
+
+            result = state["result"]
+            if on_main_thread is not None:
+                def _report_main(stage: str, detail: str = "") -> None:
+                    if dlg is not None:
+                        dlg.set_status(stage, detail)
+                        dlg.update_elapsed(time.perf_counter() - t0)
+                    self.lbl_status.setText(stage)
+                    QtWidgets.QApplication.processEvents()
+
+                return on_main_thread(result, _report_main)
+            return result
+        finally:
+            if dlg is not None:
+                dlg.finish_and_close()
+            QtWidgets.QApplication.restoreOverrideCursor()
+            try:
+                cmds.waitCursor(state=False)
+            except Exception:
+                pass
+            self.btn_generate.setEnabled(True)
+            self.btn_next_seed.setEnabled(True)
+            self._refresh_worker_badge()
+
     def _get_skeleton_meta(self) -> dict:
         if self._cached_meta is not None:
             return self._cached_meta
@@ -616,7 +840,28 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         if local_meta is not None:
             self._cached_meta = local_meta
             return local_meta
-        resp = WORKER.request(py_exe, worker_dir, {"cmd": "list_styles", **model_payload})
+
+        needs_start = WORKER.needs_start(py_exe, worker_dir)
+
+        def _fetch_meta(report):
+            if WORKER.needs_start(py_exe, worker_dir):
+                report(
+                    "Starting inference worker...",
+                    "Initializing the background engine.\nOne-time setup — subsequent runs will be much faster.",
+                )
+                WORKER.ensure_started(py_exe, worker_dir)
+            report(
+                "Loading skeleton metadata...",
+                "Reading joint hierarchy and style stats from dataset.",
+            )
+            return WORKER.request(py_exe, worker_dir, {"cmd": "list_styles", **model_payload})
+
+        resp = self._run_with_progress(
+            "Starting inference worker..." if needs_start else "Loading skeleton metadata...",
+            "Initializing the background engine.\nOne-time setup — subsequent runs will be much faster." if needs_start else "",
+            _fetch_meta,
+            show_dialog=needs_start,
+        )
         self._cached_meta = resp
         return resp
 
@@ -707,6 +952,73 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         item["root_weight"] = float(self.spin_inb_root_w.value())
         item["body_weight"] = float(self.spin_inb_body_w.value())
         self._refresh_inbetween_list()
+
+    def _refresh_path_marker_list(self) -> None:
+        cur = self.lst_path_markers.currentRow()
+        self.lst_path_markers.clear()
+        for m in self._path_markers:
+            pct = int(round(float(m["progress"]) * 100.0))
+            if int(m["hold_frames"]) > 0:
+                f1 = int(m["frame"]) + int(m["hold_frames"])
+                self.lst_path_markers.addItem(f"F{m['frame']}-F{f1} (Hold {m['hold_frames']}f)  •  {pct}%")
+            else:
+                self.lst_path_markers.addItem(f"F{m['frame']}  •  {pct}%  [{m['ease'].title()}]")
+        if 0 <= cur < len(self._path_markers):
+            self.lst_path_markers.setCurrentRow(cur)
+
+    def _on_add_path_marker(self) -> None:
+        c0 = max(1, int(self.spin_clip_start.value()))
+        c1 = max(c0 + 15, int(self.spin_clip_end.value()))
+        try:
+            cur_f = int(round(float(cmds.currentTime(q=True))))
+        except Exception:
+            cur_f = (c0 + c1) // 2
+        if not (c0 < cur_f < c1):
+            cur_f = (c0 + c1) // 2
+        u = float(cur_f - c0) / float(max(c1 - c0, 1))
+        self._path_markers.append({
+            "enabled": True,
+            "frame": cur_f,
+            "progress": max(0.0, min(1.0, u)),
+            "hold_frames": 0,
+            "ease": "SMOOTH",
+        })
+        self._refresh_path_marker_list()
+        self.lst_path_markers.setCurrentRow(len(self._path_markers) - 1)
+
+    def _on_remove_path_marker(self) -> None:
+        row = self.lst_path_markers.currentRow()
+        if 0 <= row < len(self._path_markers):
+            self._path_markers.pop(row)
+            self._refresh_path_marker_list()
+
+    def _on_clear_path_markers(self) -> None:
+        self._path_markers.clear()
+        self._refresh_path_marker_list()
+
+    def _on_select_path_marker(self, row: int) -> None:
+        if not (0 <= row < len(self._path_markers)):
+            return
+        m = self._path_markers[row]
+        for w in (self.spin_pm_frame, self.spin_pm_hold, self.spin_pm_pos, self.cmb_pm_ease):
+            w.blockSignals(True)
+        self.spin_pm_frame.setValue(int(m["frame"]))
+        self.spin_pm_hold.setValue(int(m["hold_frames"]))
+        self.spin_pm_pos.setValue(float(m["progress"]) * 100.0)
+        self.cmb_pm_ease.setCurrentIndex(max(0, self.cmb_pm_ease.findData(m["ease"])))
+        for w in (self.spin_pm_frame, self.spin_pm_hold, self.spin_pm_pos, self.cmb_pm_ease):
+            w.blockSignals(False)
+
+    def _on_edit_path_marker(self) -> None:
+        row = self.lst_path_markers.currentRow()
+        if not (0 <= row < len(self._path_markers)):
+            return
+        m = self._path_markers[row]
+        m["frame"] = int(self.spin_pm_frame.value())
+        m["hold_frames"] = int(self.spin_pm_hold.value())
+        m["progress"] = max(0.0, min(1.0, float(self.spin_pm_pos.value()) / 100.0))
+        m["ease"] = str(self.cmb_pm_ease.currentData() or "SMOOTH")
+        self._refresh_path_marker_list()
 
     def _refresh_handle_list(self) -> None:
         cur = self.lst_handles.currentRow()
@@ -842,9 +1154,6 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             )
             return
 
-        self.lbl_status.setText("Generating...")
-        QtWidgets.QApplication.processEvents()
-
         try:
             meta = self._get_skeleton_meta()
             clip_start = max(1, int(self.spin_clip_start.value()))
@@ -868,13 +1177,14 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             style_controls = {k: row.get_state() for k, row in self._axis_rows.items()}
             out_bvh = Path(tempfile.gettempdir()) / "ml_inbetweener" / "pred_maya.bvh"
             out_bvh.parent.mkdir(parents=True, exist_ok=True)
+            device = str(self.cmb_device.currentData() or "auto")
 
             req = {
                 **model_payload,
                 "out_bvh": str(out_bvh),
                 "write_bvh": bool(self.chk_save_bvh.isChecked()),
                 "return_motion_data": True,
-                "device": str(self.cmb_device.currentData() or "auto"),
+                "device": device,
                 "style": "None",
                 "style_controls": style_controls,
                 "step_mode": str(self.cmb_step_mode.currentData() or "auto"),
@@ -903,6 +1213,20 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 curve_payload = maya_bridge.sample_maya_curve_bvh(curve_node)
                 if curve_payload is not None:
                     curve_payload["strength"] = float(self.spin_path_strength.value())
+                    if self._path_markers:
+                        if self.chk_auto_dur.isChecked():
+                            pts_xz = curve_payload.get("points_xz_m", [])
+                            arc_m = sum(
+                                ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+                                for a, b in zip(pts_xz[:-1], pts_xz[1:])
+                            )
+                            est_f = max(24, min(600, int(round((arc_m / 1.15) * 30.0 * float(self.spin_dur_scale.value())))))
+                            c_end = clip_start + est_f - 1
+                        else:
+                            c_end = max(clip_start + 15, int(self.spin_clip_end.value()))
+                        prog = maya_bridge.evaluate_path_markers_progress(self._path_markers, clip_start, c_end)
+                        if prog is not None:
+                            curve_payload["progress"] = prog
                     req["path_curve"] = curve_payload
 
             if self._handles:
@@ -910,13 +1234,53 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 if handles_payload:
                     req["handles"] = handles_payload
 
-            resp = WORKER.request(py_exe, worker_dir, {"cmd": "infer", "request": req})
-            motion = resp.get("motion")
-            if motion is None:
-                raise RuntimeError("Worker did not return motion payload.")
+            needs_start = WORKER.needs_start(py_exe, worker_dir)
+            needs_load = needs_start or not WORKER.is_model_loaded(model_payload, device)
+            if needs_start:
+                init_stage = "Starting inference worker..."
+                init_detail = "Initializing the background engine.\nOne-time setup — subsequent runs will be much faster."
+            elif needs_load:
+                init_stage = "Loading neural motion model..."
+                init_detail = "Loading model weights onto your GPU/CPU.\nOne-time setup — subsequent runs will be much faster."
+            else:
+                init_stage = "Generating motion..."
+                init_detail = "Running flow-matching solver & Foot-Lock IK..."
 
-            gen_root = maya_bridge.find_or_create_generated_rig(meta, rig_name="Generated_Motion")
-            maya_bridge.bake_motion_to_maya_rig(gen_root, motion, start_frame=clip_start)
+            def _worker_task(report):
+                if WORKER.needs_start(py_exe, worker_dir):
+                    report(
+                        "Starting inference worker...",
+                        "Initializing the background engine.\nOne-time setup — subsequent runs will be much faster.",
+                    )
+                    WORKER.ensure_started(py_exe, worker_dir)
+                if not WORKER.is_model_loaded(model_payload, device):
+                    report(
+                        "Loading neural motion model...",
+                        "Loading model weights onto your GPU/CPU.\nOne-time setup — subsequent runs will be much faster.",
+                    )
+                    WORKER.preload(py_exe, worker_dir, model_payload, device=device)
+                report(
+                    "Generating motion...",
+                    "Running flow-matching solver & Foot-Lock IK...",
+                )
+                return WORKER.request(py_exe, worker_dir, {"cmd": "infer", "request": req})
+
+            def _bake_on_main(resp, report):
+                motion = resp.get("motion")
+                if motion is None:
+                    raise RuntimeError("Worker did not return motion payload.")
+                report("Baking keyframes...", "Writing generated animation curves onto Maya skeleton.")
+                gen_root = maya_bridge.find_or_create_generated_rig(meta, rig_name="Generated_Motion")
+                maya_bridge.bake_motion_to_maya_rig(gen_root, motion, start_frame=clip_start)
+                return resp
+
+            resp = self._run_with_progress(
+                init_stage,
+                init_detail,
+                _worker_task,
+                on_main_thread=_bake_on_main,
+                show_dialog=needs_load,
+            )
 
             elapsed_s = float(resp.get("elapsed_ms", 0.0)) / 1000.0
             n_frames = int(resp["frames"])
