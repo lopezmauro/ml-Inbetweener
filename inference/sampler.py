@@ -8,7 +8,7 @@ Zero top-level PyTorch or SciPy imports:
 
 import math
 from pathlib import Path
-from typing import List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Union
 import numpy as np
 
 from inference.foot_ik import apply_foot_lock_ik
@@ -478,6 +478,194 @@ def _apply_effector_fk_guidance(
     return out
 
 
+def _prepare_foot_lock_guide(
+    foot_lock_guide: bool,
+    foot_indices: Optional[List[int]],
+    joint_names: Optional[List[str]],
+    parents: Optional[List[int]],
+    offsets_m: Optional[np.ndarray],
+    mean: Optional[np.ndarray],
+    std: Optional[np.ndarray],
+    effector_guide: Optional[dict],
+    foot_lock_strength: float,
+) -> Optional[dict]:
+    """Precomputes leg-chain masks & handle exclusions for mid/late-step ODE foot-lock guidance."""
+    if (
+        not foot_lock_guide
+        or foot_lock_strength <= 0.0
+        or not foot_indices
+        or joint_names is None
+        or parents is None
+        or offsets_m is None
+        or mean is None
+        or std is None
+    ):
+        return None
+
+    num_joints = len(parents)
+    foot_joint_masks: List[np.ndarray] = []
+    foot_sides: List[str] = []
+    for j_idx in foot_indices:
+        low_j = joint_names[int(j_idx)].lower()
+        side = "left" if "left" in low_j else ("right" if "right" in low_j else "")
+        foot_sides.append(side)
+        mask = np.zeros(num_joints, dtype=np.float32)
+        cur = int(parents[int(j_idx)])
+        while cur >= 0:
+            low = joint_names[cur].lower()
+            if any(k in low for k in ("knee", "hip", "thigh", "upleg")):
+                mask[cur] = 1.0
+            elif any(k in low for k in ("ankle", "foot")):
+                mask[cur] = 0.35
+            cur = int(parents[cur])
+        foot_joint_masks.append(mask)
+
+    # Suppress foot-lock on any frame where the user placed a 3D foot handle on that same side.
+    handle_excl: Dict[str, Optional[np.ndarray]] = {"left": None, "right": None}
+    if effector_guide is not None:
+        eff_w = effector_guide["weights"]  # (1, N, 5)
+        for e_idx, eff_name in enumerate(EFFECTOR_NAMES[: eff_w.shape[-1]]):
+            if eff_name == "left_foot":
+                handle_excl["left"] = (1.0 - np.clip(eff_w[0, :, e_idx], 0.0, 1.0)).astype(np.float32)
+            elif eff_name == "right_foot":
+                handle_excl["right"] = (1.0 - np.clip(eff_w[0, :, e_idx], 0.0, 1.0)).astype(np.float32)
+
+    delta_lpf = _make_gaussian_kernel(radius=3, sigma=1.5)
+    delta_lpf = delta_lpf / float(delta_lpf.sum())
+    return {
+        "foot_indices": [int(j) for j in foot_indices],
+        "foot_sides": foot_sides,
+        "foot_joint_masks": foot_joint_masks,
+        "handle_excl": handle_excl,
+        "parents": list(parents),
+        "offsets_m": np.asarray(offsets_m, dtype=np.float32),
+        "mean": np.asarray(mean, dtype=np.float32).reshape(1, 1, -1),
+        "std": np.asarray(std, dtype=np.float32).reshape(1, 1, -1),
+        "strength": float(foot_lock_strength),
+        "delta_lpf": delta_lpf,
+        "delta_lpf_pad": 3,
+    }
+
+
+def _apply_foot_lock_guidance(
+    pred_clean: np.ndarray,
+    hard_mask: np.ndarray,
+    progress: float,
+    guide: dict,
+    jac_damping: float = 1e-2,
+    max_rot_delta: float = 0.08,
+    max_root_delta: float = 0.015,
+) -> np.ndarray:
+    """Mid/late-step ODE foot-lock guidance: reduces planted-foot XZ skating & floor penetration before IK."""
+    if progress < 0.45 or progress >= 0.96:
+        return pred_clean
+
+    if progress < 0.60:
+        sched = (progress - 0.45) / 0.15
+    elif progress <= 0.85:
+        sched = 1.0
+    else:
+        sched = (0.96 - progress) / 0.11
+    eff_strength = guide["strength"] * float(sched)
+    if eff_strength <= 1e-4:
+        return pred_clean
+
+    num_joints = len(guide["parents"])
+    rot_end = 3 + 6 * num_joints
+    mean, std = guide["mean"], guide["std"]
+    parents, offsets_m = guide["parents"], guide["offsets_m"]
+
+    unnorm = pred_clean.astype(np.float32) * std + mean
+    root_pos = unnorm[..., :3].copy()
+    rot6d_prior = unnorm[..., 3:rot_end].reshape(1, -1, num_joints, 6)
+    rot6d = rot6d_prior.copy()
+    num_frames = rot6d.shape[1]
+    if num_frames < 4 or unnorm.shape[-1] <= rot_end:
+        return pred_clean
+
+    pred_contacts = np.clip(unnorm[0, :, rot_end:], 0.0, 1.0)
+    free_rot = (1.0 - hard_mask.astype(np.float32)[..., 3:rot_end]).reshape(1, num_frames, num_joints, 6)
+    free_root = (1.0 - hard_mask.astype(np.float32)[..., :3])
+
+    world_pos, world_rot = forward_kinematics_np(root_pos, rot6d_to_mat_np(rot6d), parents, offsets_m)
+
+    total_rot_step = np.zeros_like(rot6d)
+    total_root_grad = np.zeros_like(root_pos)
+
+    for c_idx, j_idx in enumerate(guide["foot_indices"]):
+        if c_idx >= pred_contacts.shape[-1]:
+            break
+        p = world_pos[0, :, j_idx, :]  # (N, 3)
+        floor_y = float(np.percentile(p[:, 1], 5.0))
+        height_gate = np.clip(1.0 - np.maximum(p[:, 1] - floor_y - 0.025, 0.0) / 0.055, 0.0, 1.0)
+        w_c = np.clip((pred_contacts[:, c_idx] - 0.40) / 0.40, 0.0, 1.0) * height_gate
+
+        excl = guide["handle_excl"].get(guide["foot_sides"][c_idx])
+        if excl is not None:
+            w_c = w_c * excl
+
+        if float(w_c.max()) < 0.05 and float(np.min(p[:, 1] - floor_y)) >= -1e-4:
+            continue
+
+        # 1. Soft anti-skating XZ velocity spring on consecutive planted frames (zero binary jumps).
+        w_pair = np.minimum(w_c[1:], w_c[:-1])
+        dp_xz = np.clip(p[1:, [0, 2]] - p[:-1, [0, 2]], -0.08, 0.08)
+        grad_pos = np.zeros((1, num_frames, 3), dtype=np.float32)
+        grad_pos[0, 1:, 0] += w_pair * dp_xz[:, 0]
+        grad_pos[0, :-1, 0] -= w_pair * dp_xz[:, 0]
+        grad_pos[0, 1:, 2] += w_pair * dp_xz[:, 1]
+        grad_pos[0, :-1, 2] -= w_pair * dp_xz[:, 1]
+
+        # 2. Soft floor penetration push-up + gentle planted settle.
+        pen_y = np.minimum(p[:, 1] - floor_y, 0.0)
+        grad_pos[0, :, 1] += 1.5 * pen_y + 0.20 * w_c * np.clip(p[:, 1] - floor_y, 0.0, 0.03)
+
+        err_sq = np.sum(grad_pos * grad_pos, axis=-1)  # (1, N)
+        if float(err_sq.max()) < 1e-8:
+            continue
+
+        grad_rot = fk_effector_rot6d_grad(rot6d, world_pos, world_rot, parents, j_idx, grad_pos)
+        chain_m = guide["foot_joint_masks"][c_idx].reshape(1, 1, num_joints, 1) * free_rot
+        g_masked = grad_rot * chain_m
+        g_norm_sq = np.sum(g_masked * g_masked, axis=(-2, -1), keepdims=True)
+        err_sq_4d = err_sq[..., None, None]
+        lm_step = (0.35 * eff_strength) * err_sq_4d / (g_norm_sq + jac_damping * err_sq_4d + 1e-8)
+        frame_delta = np.clip(-lm_step * g_masked, -max_rot_delta, max_rot_delta)
+        total_rot_step = total_rot_step + frame_delta
+
+        total_root_grad = total_root_grad + grad_pos
+
+    if float(np.abs(total_rot_step).max()) < 1e-7 and float(np.abs(total_root_grad).max()) < 1e-7:
+        return pred_clean
+
+    # Temporally smooth leg rotation delta so ODE velocity stays silky across frames.
+    smooth_rot_delta = _lowpass_delta(
+        np.clip(total_rot_step, -max_rot_delta, max_rot_delta).reshape(1, num_frames, 6 * num_joints),
+        guide["delta_lpf"],
+        guide["delta_lpf_pad"],
+    ).reshape(1, num_frames, num_joints, 6)
+    rot6d_clean = (
+        free_rot * mat_to_rot6d_np(rot6d_to_mat_np(rot6d_prior + smooth_rot_delta))
+        + (1.0 - free_rot) * rot6d_prior
+    )
+
+    # Gentle temporally smoothed pelvis nudge so hips naturally accommodate planted feet.
+    root_step = np.zeros_like(total_root_grad)
+    root_step[..., 0] = -0.10 * eff_strength * total_root_grad[..., 0]
+    root_step[..., 1] = -0.18 * eff_strength * total_root_grad[..., 1]
+    root_step[..., 2] = -0.10 * eff_strength * total_root_grad[..., 2]
+    root_step = np.clip(root_step, -max_root_delta, max_root_delta)
+    smooth_root_delta = _lowpass_delta(root_step, guide["delta_lpf"], guide["delta_lpf_pad"]) * free_root
+    root_clean = root_pos + smooth_root_delta
+
+    out = pred_clean.copy()
+    out[..., :3] = ((root_clean - mean[..., :3]) / std[..., :3]).astype(np.float32)
+    out[..., 3:rot_end] = (
+        (rot6d_clean.reshape(1, num_frames, 6 * num_joints) - mean[..., 3:rot_end]) / std[..., 3:rot_end]
+    ).astype(np.float32)
+    return out
+
+
 def sample_inbetween_clip(
     inbetweener,
     target_poses_norm: np.ndarray,
@@ -503,6 +691,9 @@ def sample_inbetween_clip(
     joint_names: Optional[List[str]] = None,
     parents: Optional[List[int]] = None,
     offsets_m: Optional[np.ndarray] = None,
+    foot_indices: Optional[List[int]] = None,
+    foot_lock_guide: bool = False,
+    foot_lock_strength: float = 0.65,
     mean: Optional[np.ndarray] = None,
     std: Optional[np.ndarray] = None,
     init_noise: Optional[np.ndarray] = None,
@@ -564,6 +755,17 @@ def sample_inbetween_clip(
         mean=mean,
         std=std,
     )
+    foot_guide = _prepare_foot_lock_guide(
+        foot_lock_guide=foot_lock_guide,
+        foot_indices=foot_indices,
+        joint_names=joint_names,
+        parents=parents,
+        offsets_m=offsets_m,
+        mean=mean,
+        std=std,
+        effector_guide=effector_guide,
+        foot_lock_strength=foot_lock_strength,
+    )
 
     step_size = 1.0 / steps
     for step_idx in range(steps):
@@ -600,6 +802,8 @@ def sample_inbetween_clip(
             )
         if effector_guide is not None:
             pred_clean = _apply_effector_fk_guidance(pred_clean, hard_mask, progress_scalar, effector_guide)
+        if foot_guide is not None:
+            pred_clean = _apply_foot_lock_guidance(pred_clean, hard_mask, progress_scalar, foot_guide)
 
         flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
         current_clip = current_clip + step_size * flow_velocity

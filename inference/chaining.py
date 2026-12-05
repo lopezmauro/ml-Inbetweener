@@ -331,6 +331,7 @@ def generate_chained_motion(
     path_curve: Optional[dict] = None,
     joint_names: Optional[List[str]] = None,
     window_noises: Optional[Sequence[np.ndarray]] = None,
+    foot_lock_guide: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows."""
     num_joints = len(parents)
@@ -594,6 +595,8 @@ def generate_chained_motion(
             joint_names=joint_names,
             parents=parents,
             offsets_m=offsets_m,
+            foot_indices=foot_indices,
+            foot_lock_guide=foot_lock_guide,
             mean=mean,
             std=std,
             init_noise=init_noise,

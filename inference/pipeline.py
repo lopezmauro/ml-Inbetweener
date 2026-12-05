@@ -520,6 +520,7 @@ def run_inference_request(
         path_curve=path_curve,
         joint_names=joint_names,
         window_noises=window_noises,
+        foot_lock_guide=bool(req.get("foot_ik", True)),
     )
 
     if bool(req.get("boundary_ease", True)):
