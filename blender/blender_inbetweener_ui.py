@@ -1184,6 +1184,86 @@ def _calibrate_target_rig_from_settings(s):
     return calib
 
 
+def _validate_target_rig_mapping(s) -> dict:
+    """Validates Target Rig bone mappings into required ('errors') and non-critical ('optional') missing items."""
+    out = {
+        "core": {"errors": [], "optional": []},
+        "arms": {"errors": [], "optional": []},
+        "legs": {"errors": [], "optional": []},
+        "errors": [],
+        "optional": [],
+    }
+    arm = getattr(s, "target_rig", None)
+    if arm is None or arm.type != "ARMATURE":
+        out["errors"].append("Target Rig")
+        return out
+
+    bones = arm.data.bones
+    split = bool(s.mapping_split_controls)
+    slot_map = {it.canonical_bone: it for it in s.rig_mappings}
+
+    def _slot_valid(cname: str, need_write: bool) -> bool:
+        it = slot_map.get(cname)
+        if it is None or not it.read_bone or it.read_bone not in bones:
+            return False
+        if split and need_write:
+            if not it.write_bone or it.write_bone not in bones:
+                return False
+        return True
+
+    # Core: Hips, at least one Spine/Chest bone, and Head are required; Neck & extra spine segments are optional.
+    if not _slot_valid("Hips", True):
+        out["core"]["errors"].append("Hips / COG")
+    spine_slots = (("Chest", "Spine 1"), ("Chest2", "Spine 2"), ("Chest3", "Spine 3"), ("Chest4", "Chest (Top)"))
+    spine_ok = [c for c, _ in spine_slots if _slot_valid(c, True)]
+    if not spine_ok:
+        out["core"]["errors"].append("Spine / Chest")
+    else:
+        for cname, lbl in spine_slots:
+            if cname not in spine_ok:
+                out["core"]["optional"].append(lbl)
+    if not _slot_valid("Neck", True):
+        out["core"]["optional"].append("Neck")
+    if not _slot_valid("Head", True):
+        out["core"]["errors"].append("Head")
+
+    # Arms & Legs: Upper/Lower/End read bones are required; FK limbs also require write bones; IK limbs require IK target.
+    limb_specs = (
+        ("arms", "L ", "map_left_arm_mode", "map_left_arm_ik", "map_left_arm_pole", "Hand IK", "Elbow Pole",
+         (("LeftShoulder", "Upper Arm"), ("LeftElbow", "Forearm"), ("LeftWrist", "Wrist")),
+         (("LeftCollar", "Collar"),)),
+        ("arms", "R ", "map_right_arm_mode", "map_right_arm_ik", "map_right_arm_pole", "Hand IK", "Elbow Pole",
+         (("RightShoulder", "Upper Arm"), ("RightElbow", "Forearm"), ("RightWrist", "Wrist")),
+         (("RightCollar", "Collar"),)),
+        ("legs", "L ", "map_left_leg_mode", "map_left_leg_ik", "map_left_leg_pole", "Foot IK", "Knee Pole",
+         (("LeftHip", "Thigh"), ("LeftKnee", "Shin"), ("LeftAnkle", "Ankle")),
+         (("LeftToe", "Toe"),)),
+        ("legs", "R ", "map_right_leg_mode", "map_right_leg_ik", "map_right_leg_pole", "Foot IK", "Knee Pole",
+         (("RightHip", "Thigh"), ("RightKnee", "Shin"), ("RightAnkle", "Ankle")),
+         (("RightToe", "Toe"),)),
+    )
+    for grp_key, pfx, mode_prop, ik_prop, pole_prop, ik_lbl, pole_lbl, req_slots, opt_slots in limb_specs:
+        is_ik = str(getattr(s, mode_prop, "FK")).upper() == "IK"
+        if is_ik:
+            ik_b = str(getattr(s, ik_prop, ""))
+            if not ik_b or ik_b not in bones:
+                out[grp_key]["errors"].append(f"{pfx}{ik_lbl}")
+            pole_b = str(getattr(s, pole_prop, ""))
+            if not pole_b or pole_b not in bones:
+                out[grp_key]["optional"].append(f"{pfx}{pole_lbl}")
+        for cname, lbl in req_slots:
+            if not _slot_valid(cname, need_write=not is_ik):
+                out[grp_key]["errors"].append(f"{pfx}{lbl}")
+        for cname, lbl in opt_slots:
+            if not _slot_valid(cname, need_write=True):
+                out[grp_key]["optional"].append(f"{pfx}{lbl}")
+
+    for grp_key in ("core", "arms", "legs"):
+        out["errors"].extend(out[grp_key]["errors"])
+        out["optional"].extend(out[grp_key]["optional"])
+    return out
+
+
 def _on_target_rig_update(self, context):
     """Auto-maps a newly picked Target Rig when its mapping table is empty."""
     arm = self.target_rig
@@ -1192,6 +1272,9 @@ def _on_target_rig_update(self, context):
         return
     self.mapping_use_custom_tpose = False
     self.mapping_custom_tpose_json = ""
+    self.map_show_core = False
+    self.map_show_arms = False
+    self.map_show_legs = False
     rt = _get_retarget_module(self)
     deform_names = [b.name for b in arm.data.bones if b.use_deform]
     profile = rt.auto_map_rig(
@@ -2114,9 +2197,9 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     map_right_leg_ik: bpy.props.StringProperty(name="R Foot IK", default="")
     map_right_leg_pole: bpy.props.StringProperty(name="R Knee Pole", default="")
 
-    map_show_core: bpy.props.BoolProperty(name="Core", default=True)
-    map_show_arms: bpy.props.BoolProperty(name="Arms", default=True)
-    map_show_legs: bpy.props.BoolProperty(name="Legs", default=True)
+    map_show_core: bpy.props.BoolProperty(name="Core", default=False)
+    map_show_arms: bpy.props.BoolProperty(name="Arms", default=False)
+    map_show_legs: bpy.props.BoolProperty(name="Legs", default=False)
 
     # Single-Rig Target Pose Capture & Direct Timeline posing state (Step 4).
     target_pose_source: bpy.props.EnumProperty(
@@ -3835,6 +3918,12 @@ class INBTW_OT_RetargetGenerated(bpy.types.Operator):
         if s.target_rig is None or s.target_rig.type != "ARMATURE":
             self.report({"ERROR"}, "Please select a Target Rig armature first.")
             return {"CANCELLED"}
+        mval = _validate_target_rig_mapping(s)
+        if mval["errors"]:
+            shown = ", ".join(mval["errors"][:5])
+            extra = f" (+{len(mval['errors']) - 5} more)" if len(mval["errors"]) > 5 else ""
+            self.report({"ERROR"}, f"Missing required Target Rig mapping(s): {shown}{extra}")
+            return {"CANCELLED"}
         t0 = time.perf_counter()
         ok = _retarget_existing_generated_motion(context, s)
         if not ok:
@@ -3865,12 +3954,12 @@ class INBTW_OT_Generate(bpy.types.Operator):
     conflict_action: bpy.props.EnumProperty(
         name="Resolution",
         items=[
-            ("FIT_PATH", "Fit Path Curve to Start/End", "Scale/align Motion_Path endpoints to match your Start & End poses (keeps curve shape)"),
             ("MOVE_TO_PATH", "Move Pose(s) to Path", "Shift conflicting Start/End and In-Between pose XY onto the Path Curve"),
+            ("FIT_PATH", "Fit Path Curve to Start/End", "Scale/align Motion_Path endpoints to match your Start & End poses (keeps curve shape)"),
             ("SOFTEN_ROOT", "Ignore Pose Root (Follow Path)", "Unlock conflicting End / In-Between root weights so the Path drives root XY"),
             ("CONTINUE", "Continue Anyway", "Keep both as-is and generate"),
         ],
-        default="FIT_PATH",
+        default="MOVE_TO_PATH",
         options={"HIDDEN"},
     )
     capture_canonical_inbetweens: bpy.props.BoolProperty(
@@ -3905,6 +3994,16 @@ class INBTW_OT_Generate(bpy.types.Operator):
             self.report({"WARNING"}, "Generation is already in progress.")
             return {"CANCELLED"}
         s = context.scene.inbetweener_settings
+        if s.use_rig_mapping:
+            if s.target_rig is None or s.target_rig.type != "ARMATURE":
+                self.report({"ERROR"}, "Target Rig Mapping is enabled, but no Target Rig is selected in the Mapping tab.")
+                return {"CANCELLED"}
+            mval = _validate_target_rig_mapping(s)
+            if mval["errors"]:
+                shown = ", ".join(mval["errors"][:5])
+                extra = f" (+{len(mval['errors']) - 5} more)" if len(mval["errors"]) > 5 else ""
+                self.report({"ERROR"}, f"Missing required Target Rig mapping(s): {shown}{extra}")
+                return {"CANCELLED"}
         missing = _get_missing_target_poses(s)
         uncap_inbs = _get_uncaptured_canonical_inbetweens(s)
         conflicts = _find_path_pose_conflicts(
@@ -3923,11 +4022,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             self._dialog_shown = True
             self.missing_pose_action = "CAPTURE_TIMELINE"
             self.capture_canonical_inbetweens = True
-            ep = next((c for c in conflicts if c.get("kind") == "ENDPOINT"), None)
-            ep_can_fit = ep is not None and math.hypot(
-                ep["end_xy"][0] - ep["start_xy"][0], ep["end_xy"][1] - ep["start_xy"][1]
-            ) >= 0.05
-            self.conflict_action = "FIT_PATH" if ep_can_fit else "MOVE_TO_PATH"
+            self.conflict_action = "MOVE_TO_PATH"
             self.rescale_inbetween_timing = True
             self.rescale_handle_timing = True
             return context.window_manager.invoke_props_dialog(self, width=460)
@@ -4586,6 +4681,16 @@ class INBTW_OT_Generate(bpy.types.Operator):
             return {"CANCELLED"}
 
         s = context.scene.inbetweener_settings
+        if s.use_rig_mapping:
+            if s.target_rig is None or s.target_rig.type != "ARMATURE":
+                self.report({"ERROR"}, "Target Rig Mapping is enabled, but no Target Rig is selected in the Mapping tab.")
+                return {"CANCELLED"}
+            mval = _validate_target_rig_mapping(s)
+            if mval["errors"]:
+                shown = ", ".join(mval["errors"][:5])
+                extra = f" (+{len(mval['errors']) - 5} more)" if len(mval["errors"]) > 5 else ""
+                self.report({"ERROR"}, f"Missing required Target Rig mapping(s): {shown}{extra}")
+                return {"CANCELLED"}
         python_exe, worker_dir, model_payload, err = _resolve_runtime_config(s)
         if err:
             self.report({"ERROR"}, err)
@@ -5535,13 +5640,21 @@ def _draw_tab_feel(layout, context, s):
         _draw_axis_sliders(box, s, ADVANCED_MOTION_AXES)
 
 
-def _draw_bone_slot_row(col, arm, s, canonical_name: str, label: str):
+def _draw_bone_slot_row(col, arm, s, canonical_name: str, label: str, required: bool = False, need_write: bool = True):
     item = _get_mapping_item(s, canonical_name)
     if item is None:
         return
+    bones = arm.data.bones
+    r_ok = bool(item.read_bone and item.read_bone in bones)
+    w_ok = (not s.mapping_split_controls) or (not need_write) or bool(item.write_bone and item.write_bone in bones)
+    missing = not (r_ok and w_ok)
+
     row = col.row(align=True)
+    if missing and required:
+        row.alert = True
     split = row.split(factor=0.36, align=True)
-    split.label(text=label)
+    ico = "ERROR" if (missing and required) else ("INFO" if missing else "NONE")
+    split.label(text=label, icon=ico)
     if s.mapping_split_controls:
         sub = split.row(align=True)
         sub.prop_search(item, "read_bone", arm.data, "bones", text="")
@@ -5560,15 +5673,38 @@ def _draw_bone_slot_row(col, arm, s, canonical_name: str, label: str):
         op_r.field_kind = "read"
 
 
-def _draw_prop_bone_row(col, arm, s, prop_name: str, label: str):
+def _draw_prop_bone_row(col, arm, s, prop_name: str, label: str, required: bool = False):
+    bname = str(getattr(s, prop_name, ""))
+    missing = not (bname and bname in arm.data.bones)
     row = col.row(align=True)
+    if missing and required:
+        row.alert = True
     split = row.split(factor=0.36, align=True)
-    split.label(text=label)
+    ico = "ERROR" if (missing and required) else ("INFO" if missing else "NONE")
+    split.label(text=label, icon=ico)
     sub = split.row(align=True)
     sub.prop_search(s, prop_name, arm.data, "bones", text="")
     op = sub.operator("inbetweener.pick_active_bone", text="", icon="EYEDROPPER")
     op.canonical_bone = ""
     op.field_kind = prop_name
+
+
+def _draw_mapping_group_badge(row, grp_val: dict):
+    """Draws a compact non-invasive status icon (checkmark / subtle info / red error) on a collapsed group header."""
+    if grp_val["errors"]:
+        sub = row.row(align=True)
+        sub.alignment = "RIGHT"
+        sub.alert = True
+        sub.label(text="", icon="ERROR")
+    elif grp_val["optional"]:
+        sub = row.row(align=True)
+        sub.alignment = "RIGHT"
+        sub.enabled = False
+        sub.label(text="", icon="INFO")
+    else:
+        sub = row.row(align=True)
+        sub.alignment = "RIGHT"
+        sub.label(text="", icon="CHECKMARK")
 
 
 def _draw_tab_mapping(layout, s):
@@ -5589,9 +5725,17 @@ def _draw_tab_mapping(layout, s):
     arow.operator("inbetweener.save_mapping_preset", text="Save", icon="EXPORT")
     arow.operator("inbetweener.load_mapping_preset", text="Load", icon="IMPORT")
 
+    mval = _validate_target_rig_mapping(s)
+
     # Calibration health badge
-    if s.mapping_status:
-        box.label(text=s.mapping_status, icon="CHECKMARK" if "0/23" not in s.mapping_status else "ERROR")
+    if mval["errors"]:
+        erow = box.row(align=True)
+        erow.alert = True
+        shown = ", ".join(mval["errors"][:3])
+        extra = f" (+{len(mval['errors']) - 3})" if len(mval["errors"]) > 3 else ""
+        erow.label(text=f"Missing required: {shown}{extra}", icon="ERROR")
+    elif s.mapping_status:
+        box.label(text=s.mapping_status, icon="CHECKMARK")
 
     # Retargeting options + T-Pose override + instant re-bake
     opt = layout.box()
@@ -5617,8 +5761,8 @@ def _draw_tab_mapping(layout, s):
         layout.label(text="Click Auto-Map to populate bone slots.", icon="INFO")
         return
 
-    # Column header hint when Split Deform/Control is enabled
-    if s.mapping_split_controls:
+    # Column header hint when Split Deform/Control is enabled and at least one group is expanded
+    if s.mapping_split_controls and (s.map_show_core or s.map_show_arms or s.map_show_legs):
         hdr = layout.row(align=True)
         hsp = hdr.split(factor=0.36, align=True)
         hsp.label(text="Slot")
@@ -5626,52 +5770,64 @@ def _draw_tab_mapping(layout, s):
         hsub.label(text="Read (Deform)")
         hsub.label(text="Write (Control)")
 
+    no_spine = "Spine / Chest" in mval["core"]["errors"]
+    core_req = {"Hips", "Head"} | ({"Chest", "Chest2", "Chest3", "Chest4"} if no_spine else set())
+
     # Group 1: Core
     cbox = layout.box()
     crow = cbox.row(align=True)
     crow.prop(s, "map_show_core", text="Core (Hips, Spine, Head)", icon="TRIA_DOWN" if s.map_show_core else "TRIA_RIGHT", emboss=False)
+    _draw_mapping_group_badge(crow, mval["core"])
     if s.map_show_core:
         col = cbox.column(align=True)
         for cname, lbl in _MAPPING_GROUPS[0][1]:
-            _draw_bone_slot_row(col, arm, s, cname, lbl)
+            _draw_bone_slot_row(col, arm, s, cname, lbl, required=(cname in core_req), need_write=True)
 
     # Group 2: Arms (Left + Right with per-limb FK/IK toggle)
+    arm_req = {"LeftShoulder", "LeftElbow", "LeftWrist", "RightShoulder", "RightElbow", "RightWrist"}
     abox = layout.box()
     ar = abox.row(align=True)
     ar.prop(s, "map_show_arms", text="Arms (FK / IK)", icon="TRIA_DOWN" if s.map_show_arms else "TRIA_RIGHT", emboss=False)
+    _draw_mapping_group_badge(ar, mval["arms"])
     if s.map_show_arms:
         for grp_idx, spec_idx in ((1, 0), (2, 1)):
             _, limb_lbl, ik_lbl, pole_lbl, mode_prop, ik_prop, pole_prop = _LIMB_UI_SPEC[spec_idx]
+            is_ik = getattr(s, mode_prop) == "IK"
             sub = abox.box()
             hrow = sub.row(align=True)
             hrow.label(text=limb_lbl)
             hrow.prop(s, mode_prop, expand=True)
             col = sub.column(align=True)
-            if getattr(s, mode_prop) == "IK":
-                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl)
-                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl)
+            if is_ik:
+                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl, required=True)
+                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl, required=False)
                 col.separator(factor=0.4)
             for cname, lbl in _MAPPING_GROUPS[grp_idx][1]:
-                _draw_bone_slot_row(col, arm, s, cname, lbl)
+                is_req = cname in arm_req
+                _draw_bone_slot_row(col, arm, s, cname, lbl, required=is_req, need_write=(not is_ik) or (not is_req))
 
     # Group 3: Legs (Left + Right with per-limb FK/IK toggle)
+    leg_req = {"LeftHip", "LeftKnee", "LeftAnkle", "RightHip", "RightKnee", "RightAnkle"}
     lbox = layout.box()
     lr = lbox.row(align=True)
     lr.prop(s, "map_show_legs", text="Legs (FK / IK)", icon="TRIA_DOWN" if s.map_show_legs else "TRIA_RIGHT", emboss=False)
+    _draw_mapping_group_badge(lr, mval["legs"])
     if s.map_show_legs:
         for grp_idx, spec_idx in ((3, 2), (4, 3)):
             _, limb_lbl, ik_lbl, pole_lbl, mode_prop, ik_prop, pole_prop = _LIMB_UI_SPEC[spec_idx]
+            is_ik = getattr(s, mode_prop) == "IK"
             sub = lbox.box()
             hrow = sub.row(align=True)
             hrow.label(text=limb_lbl)
             hrow.prop(s, mode_prop, expand=True)
             col = sub.column(align=True)
-            if getattr(s, mode_prop) == "IK":
-                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl)
-                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl)
+            if is_ik:
+                _draw_prop_bone_row(col, arm, s, ik_prop, ik_lbl, required=True)
+                _draw_prop_bone_row(col, arm, s, pole_prop, pole_lbl, required=False)
                 col.separator(factor=0.4)
             for cname, lbl in _MAPPING_GROUPS[grp_idx][1]:
-                _draw_bone_slot_row(col, arm, s, cname, lbl)
+                is_req = cname in leg_req
+                _draw_bone_slot_row(col, arm, s, cname, lbl, required=is_req, need_write=(not is_ik) or (not is_req))
 
 
 def _draw_tab_settings(layout, s):
