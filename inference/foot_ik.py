@@ -261,8 +261,10 @@ def _plan_leg_lock(
     fps: float,
     max_pull_m: float,
     max_pelvis_drop_m: float,
+    char_scale: float = 1.0,
 ) -> Optional[Tuple[dict, np.ndarray]]:
     """Pass 1 (per leg): detects stances, plans continuous foot-roll ankle targets, and measures pelvis-drop need."""
+    s = max(0.15, float(char_scale))
     num_frames = world_pos.shape[0]
     toe_idx = _find_toe_child(ankle_idx, joint_names, parents)
     ankle_pos = world_pos[:, ankle_idx, :]
@@ -271,7 +273,7 @@ def _plan_leg_lock(
     ankle_speed_xz = np.zeros(num_frames, dtype=np.float32)
     ankle_speed_xz[1:] = np.linalg.norm(ankle_pos[1:, [0, 2]] - ankle_pos[:-1, [0, 2]], axis=-1) * fps
     ankle_speed_xz[0] = ankle_speed_xz[1]
-    ankle_near_floor = (ankle_pos[:, 1] - ankle_floor_y) < 0.065
+    ankle_near_floor = (ankle_pos[:, 1] - ankle_floor_y) < (0.065 * s)
 
     if toe_idx is not None:
         toe_pos = world_pos[:, toe_idx, :]
@@ -279,7 +281,7 @@ def _plan_leg_lock(
         toe_speed_xz = np.zeros(num_frames, dtype=np.float32)
         toe_speed_xz[1:] = np.linalg.norm(toe_pos[1:, [0, 2]] - toe_pos[:-1, [0, 2]], axis=-1) * fps
         toe_speed_xz[0] = toe_speed_xz[1]
-        near_floor = ankle_near_floor | ((toe_pos[:, 1] - toe_floor_y) < 0.045)
+        near_floor = ankle_near_floor | ((toe_pos[:, 1] - toe_floor_y) < (0.045 * s))
         min_speed_xz = np.minimum(ankle_speed_xz, toe_speed_xz)
     else:
         toe_pos = None
@@ -291,12 +293,12 @@ def _plan_leg_lock(
     if pred_contacts is not None and side_contact_cols:
         contact_prob = pred_contacts[:, side_contact_cols].max(axis=-1)
         raw_planted = near_floor & (
-            ((contact_prob > 0.70) & (min_speed_xz < 1.10))
-            | ((contact_prob > 0.45) & (min_speed_xz < 0.65))
-            | (min_speed_xz < 0.25)
+            ((contact_prob > 0.70) & (min_speed_xz < (1.10 * s)))
+            | ((contact_prob > 0.45) & (min_speed_xz < (0.65 * s)))
+            | (min_speed_xz < (0.25 * s))
         )
     else:
-        raw_planted = near_floor & (min_speed_xz < 0.25)
+        raw_planted = near_floor & (min_speed_xz < (0.25 * s))
 
     intervals = _extract_intervals(_clean_binary_contacts(raw_planted, min_gap=2, min_run=2))
     if not intervals:
@@ -315,10 +317,10 @@ def _plan_leg_lock(
             flat_frames = interval_frames
 
         med_xz = np.median(ankle_pos[flat_frames][:, [0, 2]], axis=0)
-        med_y = float(min(np.median(ankle_pos[flat_frames, 1]), ankle_floor_y + 0.015))
+        med_y = float(min(np.median(ankle_pos[flat_frames, 1]), ankle_floor_y + 0.015 * s))
         locked_in_span = [
             lf for lf in range(start_f, end_f + 1)
-            if lf in locked_set and float(np.linalg.norm(ankle_pos[lf, [0, 2]] - med_xz)) < 0.25
+            if lf in locked_set and float(np.linalg.norm(ankle_pos[lf, [0, 2]] - med_xz)) < (0.25 * s)
         ]
         if locked_in_span:
             ref_lf = locked_in_span[0]
@@ -332,15 +334,15 @@ def _plan_leg_lock(
                 toe_anchor = toe_pos[ref_lf].copy()
             else:
                 toe_med_xz = np.median(toe_pos[flat_frames][:, [0, 2]], axis=0)
-                toe_med_y = float(max(toe_floor_y, min(np.median(toe_pos[flat_frames, 1]), toe_floor_y + 0.012)))
+                toe_med_y = float(max(toe_floor_y, min(np.median(toe_pos[flat_frames, 1]), toe_floor_y + 0.012 * s)))
                 toe_anchor = np.array([toe_med_xz[0], toe_med_y, toe_med_xz[1]], dtype=np.float32)
 
             # Continuous heel-to-toe foot-roll target (eliminates binary toe-off teleport & toe underground dip).
             for f in range(start_f, end_f + 1):
                 toe_rel = toe_pos[f] - ankle_pos[f]
                 toe_pivoted_ankle = toe_anchor - toe_rel
-                lift_m = max(0.0, float(ankle_pos[f, 1]) - (ankle_floor_y + 0.012))
-                roll_u = min(1.0, lift_m / 0.055)
+                lift_m = max(0.0, float(ankle_pos[f, 1]) - (ankle_floor_y + 0.012 * s))
+                roll_u = min(1.0, lift_m / (0.055 * s))
                 flat_w = 0.5 * (1.0 + float(np.cos(np.pi * roll_u)))
 
                 tgt = flat_w * ankle_anchor + (1.0 - flat_w) * toe_pivoted_ankle
@@ -476,8 +478,10 @@ def apply_foot_lock_ik(
     blend_frames: int = 4,
     fps: float = 30.0,
     max_pelvis_drop_m: float = 0.06,
+    char_scale: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Locks planted ankles & push-off toes in world space via pelvis-Y lowering + analytic 2-bone IK."""
+    s = max(0.15, float(char_scale))
     num_frames = local_rots.shape[0]
     chains = find_biped_leg_chains(joint_names, parents)
     fixed_root_pos_m = root_pos_m.astype(np.float32).copy()
@@ -489,13 +493,15 @@ def apply_foot_lock_ik(
     rots_f32 = np.asarray(local_rots, dtype=np.float32)
     world_pos, world_rot = forward_kinematics_np(fixed_root_pos_m, rots_f32, parents, offsets_f32)
 
-    max_pull_m = 0.28
+    max_pull_m = 0.28 * s
+    scaled_pelvis_drop = float(max_pelvis_drop_m) * s
     leg_plans: List[dict] = []
     raw_pelvis_drop = np.zeros(num_frames, dtype=np.float32)
     for side, (hip_idx, knee_idx, ankle_idx) in chains.items():
         planned = _plan_leg_lock(
             side, hip_idx, knee_idx, ankle_idx, world_pos, pred_contacts,
-            joint_names, parents, foot_indices, locked_set, blend_frames, fps, max_pull_m, max_pelvis_drop_m,
+            joint_names, parents, foot_indices, locked_set, blend_frames, fps,
+            max_pull_m, scaled_pelvis_drop, char_scale=s,
         )
         if planned is not None:
             plan, leg_drop = planned
@@ -503,7 +509,7 @@ def apply_foot_lock_ik(
             raw_pelvis_drop = np.maximum(raw_pelvis_drop, leg_drop)
 
     smooth_drops = np.zeros(num_frames, dtype=np.float32)
-    if max_pelvis_drop_m > 0.0 and float(raw_pelvis_drop.max()) > 1e-4:
+    if scaled_pelvis_drop > 0.0 and float(raw_pelvis_drop.max()) > 1e-4:
         smooth_drops = _smooth_pelvis_drops(raw_pelvis_drop, locked_set, radius=4)
         fixed_root_pos_m[:, 1] -= smooth_drops
         world_pos, world_rot = forward_kinematics_np(fixed_root_pos_m, rots_f32, parents, offsets_f32)
