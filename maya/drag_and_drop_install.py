@@ -7,6 +7,8 @@ Usage:
      and launch the tool immediately (no restart required).
 """
 
+import importlib
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -27,11 +29,23 @@ def _resolve_module_version(module_dir: Path) -> str:
 
 
 def _ensure_fresh_module_path(scripts_dir: Path) -> None:
-    """Prepends ``scripts_dir`` to ``sys.path`` and purges any stale ``ml_inbetweener`` modules."""
+    """Prepends ``scripts_dir`` to ``sys.path`` and purges any stale ``ml_inbetweener`` modules & import caches."""
     scripts_str = str(scripts_dir.resolve())
-    if scripts_str in sys.path:
-        sys.path.remove(scripts_str)
+    norm_target = os.path.normcase(os.path.normpath(scripts_str))
+
+    # Remove any prior sys.path entries for this scripts_dir (slash/case variants) and prepend freshly.
+    sys.path[:] = [p for p in sys.path if os.path.normcase(os.path.normpath(p)) != norm_target]
     sys.path.insert(0, scripts_str)
+
+    # Clear negative/stale FileFinder entries from sys.path_importer_cache (e.g. when a release folder
+    # was deleted & re-extracted after Maya loaded .mod at startup).
+    for cached_p in list(sys.path_importer_cache.keys()):
+        if not isinstance(cached_p, str):
+            continue
+        norm_c = os.path.normcase(os.path.normpath(cached_p))
+        if norm_c == norm_target or norm_c.startswith(norm_target + os.sep):
+            sys.path_importer_cache.pop(cached_p, None)
+    importlib.invalidate_caches()
 
     # Close any existing window & stop worker if ml_inbetweener was loaded previously.
     if "ml_inbetweener.ui" in sys.modules:
@@ -231,7 +245,24 @@ def _install_module(module_dir: Path) -> None:
             traceback.print_exc()
             print(f"[ML Inbetweener] Shelf button skipped: {exc}")
 
-    # 4. Launch UI immediately.
+    # 4. Sync persisted UI settings to this newly installed folder so stale QSettings never override it.
+    try:
+        from ml_inbetweener.qt_compat import QtCore
+        from ml_inbetweener.worker_client import IS_BUNDLED_RELEASE, MODULE_ROOT, default_ui_paths
+
+        def_py, def_proj, def_model, def_meta = default_ui_paths()
+        st = QtCore.QSettings("MLInbetweener", "MayaPlugin")
+        st.setValue("installed_module_root", str(MODULE_ROOT.resolve()))
+        st.setValue("python_exe", def_py)
+        st.setValue("proj_dir", def_proj)
+        st.setValue("model_path", def_model)
+        st.setValue("meta_path", def_meta)
+        st.setValue("use_custom_paths", not IS_BUNDLED_RELEASE)
+        st.sync()
+    except Exception:
+        pass
+
+    # 5. Launch UI immediately.
     import ml_inbetweener
 
     ml_inbetweener.show()

@@ -30,6 +30,58 @@ IS_BUNDLED_RELEASE = (
 REPO_ROOT = MODULE_ROOT.parent if (MODULE_ROOT.parent / "inference" / "worker.py").exists() else MODULE_ROOT
 
 
+def default_ui_paths() -> Tuple[str, str, str, str]:
+    """Returns ``(python_exe, project_dir, model_path, meta_path)`` auto-detected for this install.
+
+    Model and metadata paths are returned relative to ``project_dir`` when inside it so the
+    Settings fields stay concise, readable, and portable across folder moves.
+    """
+    if IS_BUNDLED_RELEASE:
+        return (
+            str(BUNDLED_PYTHON),
+            str(MODULE_ROOT),
+            "model/model.onnx",
+            "model/model_meta.json",
+        )
+
+    proj = REPO_ROOT
+    py_exe = "python"
+    for cand_py in (
+        proj / "build" / "packaging_cache" / "win64_py310_runtime" / "python.exe",
+        *sorted((proj / "dist" / "releases").glob("*/ml_inbetweener_maya/runtime/python.exe"), reverse=True),
+    ):
+        if cand_py.is_file():
+            py_exe = str(cand_py)
+            break
+
+    def _rel_or_abs(p: Path) -> str:
+        try:
+            return p.resolve().relative_to(proj.resolve()).as_posix()
+        except Exception:
+            return str(p)
+
+    onnx_dirs = [
+        proj / "dist" / "model",
+        proj / "build" / "packaging_cache" / "exported_model_fp16",
+        proj / "build" / "packaging_cache" / "exported_model_fp32",
+        *sorted((proj / "dist" / "releases").glob("*/ml_inbetweener_maya/model"), reverse=True),
+    ]
+    for mdir in onnx_dirs:
+        onnx_f = mdir / "model.onnx"
+        meta_f = mdir / "model_meta.json"
+        if onnx_f.is_file() and meta_f.is_file():
+            return (py_exe, str(proj), _rel_or_abs(onnx_f), _rel_or_abs(meta_f))
+
+    ckpt_f = proj / "checkpoints" / "full_100style_lafan_v2" / "best.pt"
+    data_f = proj / "data" / "full_100style_lafan_v2.pt"
+    return (
+        py_exe,
+        str(proj),
+        _rel_or_abs(ckpt_f) if ckpt_f.is_file() else "dist/model",
+        _rel_or_abs(data_f),
+    )
+
+
 class WarmWorkerClient:
     """Manages one persistent background inference worker across Maya generation requests."""
 
