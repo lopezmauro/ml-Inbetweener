@@ -1809,7 +1809,7 @@ def shift_target_rig_snapshot_xz(
     return out
 
 
-def capture_target_inbetween_from_canonical(
+def capture_target_pose_from_canonical(
     worker,
     python_exe: str,
     worker_dir: str,
@@ -1820,7 +1820,7 @@ def capture_target_inbetween_from_canonical(
     meta: dict,
     frame: int = 1,
 ) -> dict:
-    """Retargets a canonical In-Between pose onto the Target Rig temporarily and captures a Target Rig snapshot."""
+    """Retargets a canonical pose (Start, End, or In-Between) onto the Target Rig at its exact scene XZ and returns a snapshot."""
     pose = extract_rig_pose_bvh(canon_root_joint, meta)
     jnames = list(meta["joint_names"])
     ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
@@ -1849,6 +1849,31 @@ def capture_target_inbetween_from_canonical(
     finally:
         restore_target_rig_snapshot(rig_desc, prior)
         cmds.undoInfo(stateWithoutFlush=True)
+
+
+def capture_target_inbetween_from_canonical(
+    worker,
+    python_exe: str,
+    worker_dir: str,
+    calib_id: str,
+    profile: dict,
+    rig_desc: dict,
+    canon_root_joint: str,
+    meta: dict,
+    frame: int = 1,
+) -> dict:
+    """Backward-compatible wrapper around capture_target_pose_from_canonical."""
+    return capture_target_pose_from_canonical(
+        worker=worker,
+        python_exe=python_exe,
+        worker_dir=worker_dir,
+        calib_id=calib_id,
+        profile=profile,
+        rig_desc=rig_desc,
+        canon_root_joint=canon_root_joint,
+        meta=meta,
+        frame=frame,
+    )
 
 
 def collect_mapped_control_names(profile: dict, rig_desc: dict) -> List[str]:
@@ -1901,6 +1926,7 @@ def capture_target_rig_snapshot(
                 continue
 
         return {
+            "rig_name": str(rig_desc.get("_root_node") or ""),
             "frame": target_f,
             "hips_xz_m": hips_xz_m,
             "deform_pos": deform_pos,

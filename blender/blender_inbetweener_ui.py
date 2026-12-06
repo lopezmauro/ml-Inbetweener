@@ -1715,6 +1715,17 @@ def _run_automatic_rig_mapping(context, arm_obj, s) -> dict:
     return _calibrate_target_rig_from_settings(s)
 
 
+def _snapshot_belongs_to_rig(snap_json: str, rig_name: str) -> bool:
+    if not snap_json or not rig_name:
+        return False
+    try:
+        data = json.loads(snap_json)
+    except Exception:
+        return False
+    stored = data.get("rig_name")
+    return bool(stored and stored == rig_name)
+
+
 def _on_target_rig_update(self, context):
     """Checks for a saved template match (prompting the user) or runs automatic detection immediately."""
     arm = self.target_rig
@@ -1723,6 +1734,14 @@ def _on_target_rig_update(self, context):
         return
     self.mapping_use_custom_tpose = False
     self.mapping_custom_tpose_json = ""
+    if self.target_start_snapshot_json and not _snapshot_belongs_to_rig(self.target_start_snapshot_json, arm.name):
+        self.target_start_snapshot_json = ""
+    if self.target_end_snapshot_json and not _snapshot_belongs_to_rig(self.target_end_snapshot_json, arm.name):
+        self.target_end_snapshot_json = ""
+    for item in self.inbetweens:
+        if item.snapshot_json and not _snapshot_belongs_to_rig(item.snapshot_json, arm.name):
+            item.snapshot_json = ""
+            item.snapshot_label = ""
     self.map_show_core = False
     self.map_show_arms = False
     self.map_show_legs = False
@@ -2187,6 +2206,7 @@ def _capture_target_rig_snapshot(context, arm_obj, s, frame: int = None) -> dict
                 "rot": rot_val,
             }
         return {
+            "rig_name": arm_obj.name,
             "frame": target_f,
             "hips_xz_m": hips_xz_m,
             "deform_pos": deform_pos,
@@ -3633,13 +3653,18 @@ def _shift_target_snapshot_xy(context, arm_obj, s, snap: dict, dx_bl: float, dy_
     return out
 
 
-def _estimate_upcoming_clip_frames(context, s, use_path_override: bool = True) -> int:
+def _estimate_upcoming_clip_frames(
+    context,
+    s,
+    use_path_override: bool = True,
+    missing_pose_action: str = None,
+) -> int:
     """Estimates the clip frame count for the upcoming Generate (mirrors inference/sampler.py)."""
     c0 = max(1, int(s.clip_start))
     if not s.auto_duration:
         return max(16, int(s.clip_end) - c0 + 1)
 
-    target_mode = _is_target_pose_mode(s)
+    target_mode = _is_target_pose_mode(s) and (missing_pose_action != "USE_CANONICAL")
     leg_scale = 1.0
     if target_mode:
         calib = _calibrate_target_rig_from_settings(s)
@@ -3656,13 +3681,28 @@ def _estimate_upcoming_clip_frames(context, s, use_path_override: bool = True) -
     if dist_m < 1e-3:
         p0 = p1 = None
         if target_mode:
+            c1 = max(c0 + 15, int(s.clip_end))
             if s.target_pose_from_timeline:
                 s0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
-                s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=max(c0 + 15, int(s.clip_end)))
+                s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
                 p0, p1 = s0["hips_xz_m"], s1["hips_xz_m"]
-            elif s.target_start_snapshot_json and s.target_end_snapshot_json:
-                p0 = json.loads(s.target_start_snapshot_json)["hips_xz_m"]
-                p1 = json.loads(s.target_end_snapshot_json)["hips_xz_m"]
+            else:
+                if s.target_start_snapshot_json:
+                    p0 = json.loads(s.target_start_snapshot_json)["hips_xz_m"]
+                elif missing_pose_action == "CAPTURE_CANONICAL" and s.start_armature is not None:
+                    v0 = _get_pelvis_world_bl(context, s.start_armature)
+                    p0 = [float(v0.x), -float(v0.y)]
+                elif missing_pose_action in ("CAPTURE_TIMELINE", "ENABLE_TIMELINE"):
+                    p0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)["hips_xz_m"]
+
+                if s.target_end_snapshot_json:
+                    p1 = json.loads(s.target_end_snapshot_json)["hips_xz_m"]
+                elif missing_pose_action == "CAPTURE_CANONICAL" and s.end_armature is not None:
+                    v1 = _get_pelvis_world_bl(context, s.end_armature)
+                    p1 = [float(v1.x), -float(v1.y)]
+                elif missing_pose_action in ("CAPTURE_TIMELINE", "ENABLE_TIMELINE"):
+                    p1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)["hips_xz_m"]
+
             if p0 is not None and p1 is not None:
                 dist_m = math.hypot(p1[0] - p0[0], p1[1] - p0[1]) / leg_scale
         elif s.start_armature is not None and s.end_armature is not None:
@@ -3688,7 +3728,13 @@ def _get_timing_reference_frames(context, s) -> int:
     return int(c1 - c0 + 1)
 
 
-def _estimate_frames_for_conflict_action(context, s, conflicts: list, action: str) -> int:
+def _estimate_frames_for_conflict_action(
+    context,
+    s,
+    conflicts: list,
+    action: str,
+    base_est_override: int = None,
+) -> int:
     """Estimates upcoming clip frames accounting for a pending FIT_PATH endpoint rescale without mutating the scene."""
     if action == "FIT_PATH" and s.auto_duration and s.path_curve is not None and float(s.path_strength) > 1e-4:
         ep = next((c for c in (conflicts or []) if c.get("kind") == "ENDPOINT"), None)
@@ -3711,10 +3757,12 @@ def _estimate_frames_for_conflict_action(context, s, conflicts: list, action: st
                     dist_m = fitted_len / leg_scale if target_mode else fitted_len
                     max_f = 1200 if s.enable_chaining else 120
                     return max(24, min(max_f, int(round((dist_m / 1.15) * 30.0 * float(s.duration_scale)))))
+    if base_est_override is not None:
+        return int(base_est_override)
     return _estimate_upcoming_clip_frames(context, s)
 
 
-def _capture_target_inbetween_from_canonical(context, arm_obj, s, canon_arm_obj) -> dict:
+def _capture_target_pose_from_canonical(context, arm_obj, s, canon_arm_obj, frame: int = None) -> dict:
     """Retargets a canonical 100STYLE pose armature onto Target Rig (at the same scene XY) and returns a Target snapshot."""
     rt = _get_retarget_module(s)
     calib = _calibrate_target_rig_from_settings(s)
@@ -3749,6 +3797,8 @@ def _capture_target_inbetween_from_canonical(context, arm_obj, s, canon_arm_obj)
     try:
         bake_retargeted_to_blender_rig(context, arm_obj, retargeted, pose_only=True)
         snap = _capture_target_rig_snapshot(context, arm_obj, s)
+        if frame is not None:
+            snap["frame"] = int(frame)
     finally:
         for bn, (loc, rmode, rq, re, raa, sc) in saved_pose.items():
             pb = arm_obj.pose.bones.get(bn)
@@ -3763,6 +3813,11 @@ def _capture_target_inbetween_from_canonical(context, arm_obj, s, canon_arm_obj)
             arm_obj.animation_data.action = prev_action
         context.view_layer.update()
     return snap
+
+
+def _capture_target_inbetween_from_canonical(context, arm_obj, s, canon_arm_obj) -> dict:
+    """Backward-compatible wrapper around _capture_target_pose_from_canonical."""
+    return _capture_target_pose_from_canonical(context, arm_obj, s, canon_arm_obj)
 
 
 def _get_uncaptured_canonical_inbetweens(s) -> list:
@@ -3902,11 +3957,24 @@ def _get_missing_target_poses(s) -> list:
     return missing
 
 
+def _can_capture_missing_from_canonical(s, missing: list) -> bool:
+    """Returns True when every missing Target Start/End slot has a corresponding Canonical pose armature."""
+    if not missing:
+        return False
+    for slot in missing:
+        if slot == "START" and s.start_armature is None:
+            return False
+        if slot == "END" and s.end_armature is None:
+            return False
+    return True
+
+
 def _find_path_pose_conflicts(
     context,
     s,
     threshold_m: float = 0.35,
     allow_timeline_fallback: bool = False,
+    allow_canonical_fallback: bool = False,
     include_uncaptured_inbetweens: bool = False,
 ) -> list:
     """Finds Start/End endpoint mismatches and active In-Between poses off the active Path Curve."""
@@ -3926,26 +3994,33 @@ def _find_path_pose_conflicts(
     if not s.use_regen_range:
         start_xy = end_xy = None
         if target_mode:
-            if s.target_pose_from_timeline or allow_timeline_fallback:
-                c0 = max(1, int(s.clip_start))
-                c1 = max(c0 + 15, int(s.clip_end))
-                s0 = (
-                    json.loads(s.target_start_snapshot_json)
-                    if (not s.target_pose_from_timeline and s.target_start_snapshot_json)
-                    else _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
-                )
-                s1 = (
-                    json.loads(s.target_end_snapshot_json)
-                    if (not s.target_pose_from_timeline and s.target_end_snapshot_json)
-                    else _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
-                )
+            c0 = max(1, int(s.clip_start))
+            c1 = max(c0 + 15, int(s.clip_end))
+            if s.target_pose_from_timeline:
+                s0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
+                s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
                 start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
                 end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
-            elif s.target_start_snapshot_json and s.target_end_snapshot_json:
-                s0 = json.loads(s.target_start_snapshot_json)
-                s1 = json.loads(s.target_end_snapshot_json)
-                start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
-                end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
+            else:
+                if s.target_start_snapshot_json:
+                    s0 = json.loads(s.target_start_snapshot_json)
+                    start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
+                elif allow_canonical_fallback and s.start_armature is not None:
+                    p0 = _get_pelvis_world_bl(context, s.start_armature)
+                    start_xy = (float(p0.x), float(p0.y))
+                elif allow_timeline_fallback:
+                    s0 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c0)
+                    start_xy = (float(s0["hips_xz_m"][0]), -float(s0["hips_xz_m"][1]))
+
+                if s.target_end_snapshot_json:
+                    s1 = json.loads(s.target_end_snapshot_json)
+                    end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
+                elif allow_canonical_fallback and s.end_armature is not None:
+                    p1 = _get_pelvis_world_bl(context, s.end_armature)
+                    end_xy = (float(p1.x), float(p1.y))
+                elif allow_timeline_fallback:
+                    s1 = _capture_target_rig_snapshot(context, s.target_rig, s, frame=c1)
+                    end_xy = (float(s1["hips_xz_m"][0]), -float(s1["hips_xz_m"][1]))
         elif s.start_armature is not None and s.end_armature is not None:
             p0 = _get_pelvis_world_bl(context, s.start_armature)
             p1 = _get_pelvis_world_bl(context, s.end_armature)
@@ -4156,6 +4231,7 @@ class INBTW_OT_CaptureTargetPose(bpy.types.Operator):
             ("START", "Start", "Start boundary pose"),
             ("END", "End", "End boundary pose"),
             ("RANGE", "Range", "Capture both Start (clip Start F) and End (clip End F) from timeline"),
+            ("CANONICAL_BOTH", "From Canonical", "Retarget Canonical Start and End poses onto Target Rig at their exact scene positions"),
             ("INBETWEEN_ADD", "Add In-Between", "Add a new captured In-Between pose at the current frame"),
             ("INBETWEEN_ACTIVE", "Active In-Between", "Update or restore the selected In-Between pose"),
         ],
@@ -4192,6 +4268,21 @@ class INBTW_OT_CaptureTargetPose(bpy.types.Operator):
             s.target_end_snapshot_json = json.dumps(snap1)
             s.target_end_frame = f1
             self.report({"INFO"}, f"Captured Start (F{f0}) and End (F{f1}) from {arm.name}.")
+            return {"FINISHED"}
+
+        if self.slot == "CANONICAL_BOTH":
+            if s.start_armature is None or s.end_armature is None:
+                self.report({"ERROR"}, "Assign Canonical Start and End skeletons first.")
+                return {"CANCELLED"}
+            f0 = max(1, int(s.clip_start))
+            f1 = max(f0 + 1, int(s.clip_end))
+            snap0 = _capture_target_pose_from_canonical(context, arm, s, s.start_armature, frame=f0)
+            snap1 = _capture_target_pose_from_canonical(context, arm, s, s.end_armature, frame=f1)
+            s.target_start_snapshot_json = json.dumps(snap0)
+            s.target_start_frame = f0
+            s.target_end_snapshot_json = json.dumps(snap1)
+            s.target_end_frame = f1
+            self.report({"INFO"}, f"Retargeted {s.start_armature.name} & {s.end_armature.name} onto {arm.name}.")
             return {"FINISHED"}
 
         if self.slot == "START":
@@ -4472,11 +4563,12 @@ class INBTW_OT_Generate(bpy.types.Operator):
     missing_pose_action: bpy.props.EnumProperty(
         name="Missing Poses",
         items=[
+            ("CAPTURE_CANONICAL", "Retarget Canonical Start/End onto Target Rig", "Retarget existing Canonical Start/End pose(s) onto your Target Rig at their exact scene positions"),
             ("CAPTURE_TIMELINE", "Capture Missing Pose(s) from Timeline", "Capture missing Start/End snapshots from Target Rig at Clip Start / Clip End"),
             ("ENABLE_TIMELINE", "Enable 'Read Directly From Timeline'", "Read Start & End directly from keyframed Target Rig timeline (preserves outer keys)"),
             ("USE_CANONICAL", "Switch to Canonical Rigs (Retarget Output)", "Generate from Canonical Start/End skeletons and retarget onto Target Rig"),
         ],
-        default="CAPTURE_TIMELINE",
+        default="CAPTURE_CANONICAL",
         options={"HIDDEN"},
     )
     conflict_action: bpy.props.EnumProperty(
@@ -4506,9 +4598,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
         description="Keep 3D Effector Handles and Path Timing Markers at the same % of the new clip duration",
     )
     _pending_missing_poses: list = []
+    _can_capture_canonical_missing: bool = False
     _pending_uncap_inbetweens: list = []
     _pending_conflicts: list = []
+    _pending_conflicts_canonical: list = []
+    _pending_conflicts_timeline: list = []
+    _pending_est_frames_map: dict = {}
     _pending_timing_plan: dict = {}
+    _captured_end_from_canonical: bool = False
     _dialog_shown: bool = False
 
     @classmethod
@@ -4533,31 +4630,69 @@ class INBTW_OT_Generate(bpy.types.Operator):
                 self.report({"ERROR"}, f"Missing required Target Rig mapping(s): {shown}{extra}")
                 return {"CANCELLED"}
         missing = _get_missing_target_poses(s)
+        can_cap_canon = _can_capture_missing_from_canonical(s, missing)
         uncap_inbs = _get_uncaptured_canonical_inbetweens(s)
-        conflicts = _find_path_pose_conflicts(
+        conflicts_tl = _find_path_pose_conflicts(
             context,
             s,
             allow_timeline_fallback=bool(missing),
             include_uncaptured_inbetweens=bool(uncap_inbs),
         )
-        est_f = _estimate_upcoming_clip_frames(context, s)
+        if can_cap_canon:
+            conflicts_canon = _find_path_pose_conflicts(
+                context,
+                s,
+                allow_canonical_fallback=True,
+                include_uncaptured_inbetweens=bool(uncap_inbs),
+            )
+            default_missing_action = "CAPTURE_CANONICAL"
+            conflicts = conflicts_canon
+        else:
+            conflicts_canon = conflicts_tl
+            default_missing_action = "CAPTURE_TIMELINE"
+            conflicts = conflicts_tl
+
+        est_map = {}
+        if missing:
+            if can_cap_canon:
+                est_map["CAPTURE_CANONICAL"] = _estimate_upcoming_clip_frames(
+                    context, s, missing_pose_action="CAPTURE_CANONICAL"
+                )
+            est_tl = _estimate_upcoming_clip_frames(context, s, missing_pose_action="CAPTURE_TIMELINE")
+            est_map["CAPTURE_TIMELINE"] = est_tl
+            est_map["ENABLE_TIMELINE"] = est_tl
+            est_f = est_map[default_missing_action]
+        else:
+            est_f = _estimate_upcoming_clip_frames(context, s)
+            est_map["DEFAULT"] = est_f
+
         timing_plan = _find_timing_adjustments(context, s, est_f, include_uncaptured_inbetweens=bool(uncap_inbs))
         if missing or uncap_inbs or conflicts or timing_plan:
             self._pending_missing_poses = missing
+            self._can_capture_canonical_missing = can_cap_canon
             self._pending_uncap_inbetweens = uncap_inbs
             self._pending_conflicts = conflicts
+            self._pending_conflicts_canonical = conflicts_canon
+            self._pending_conflicts_timeline = conflicts_tl
+            self._pending_est_frames_map = est_map
             self._pending_timing_plan = timing_plan
+            self._captured_end_from_canonical = False
             self._dialog_shown = True
-            self.missing_pose_action = "CAPTURE_TIMELINE"
+            self.missing_pose_action = default_missing_action
             self.capture_canonical_inbetweens = True
             self.conflict_action = "MOVE_TO_PATH"
             self.rescale_inbetween_timing = True
             self.rescale_handle_timing = True
             return context.window_manager.invoke_props_dialog(self, width=460)
         self._pending_missing_poses = []
+        self._can_capture_canonical_missing = False
         self._pending_uncap_inbetweens = []
         self._pending_conflicts = []
+        self._pending_conflicts_canonical = []
+        self._pending_conflicts_timeline = []
+        self._pending_est_frames_map = {}
         self._pending_timing_plan = {}
+        self._captured_end_from_canonical = False
         self._dialog_shown = False
         return self.execute(context)
 
@@ -4570,13 +4705,26 @@ class INBTW_OT_Generate(bpy.types.Operator):
             shown_any = True
             c0 = max(1, int(s.clip_start))
             c1 = max(c0 + 15, int(s.clip_end))
+            tgt_name = s.target_rig.name if s.target_rig else "Target Rig"
             layout.label(text="Target Rig Start/End pose(s) not captured:", icon="ERROR")
             mbox = layout.box()
+            use_canon_preview = self._can_capture_canonical_missing and self.missing_pose_action == "CAPTURE_CANONICAL"
             if "START" in self._pending_missing_poses:
-                mbox.label(text=f"• Missing Start Pose (Timeline F{c0})", icon="KEYFRAME")
+                if use_canon_preview and s.start_armature is not None:
+                    mbox.label(text=f"• Start: {s.start_armature.name} -> {tgt_name} (same pose & position)", icon="CON_ARMATURE")
+                else:
+                    mbox.label(text=f"• Missing Start Pose (Timeline F{c0})", icon="KEYFRAME")
             if "END" in self._pending_missing_poses:
-                mbox.label(text=f"• Missing End Pose (Timeline F{c1})", icon="KEYFRAME")
-            layout.prop(self, "missing_pose_action", expand=True)
+                if use_canon_preview and s.end_armature is not None:
+                    mbox.label(text=f"• End: {s.end_armature.name} -> {tgt_name} (same pose & position)", icon="CON_ARMATURE")
+                else:
+                    mbox.label(text=f"• Missing End Pose (Timeline F{c1})", icon="KEYFRAME")
+            mcol = layout.column(align=True)
+            if self._can_capture_canonical_missing:
+                mcol.prop_enum(self, "missing_pose_action", "CAPTURE_CANONICAL")
+            mcol.prop_enum(self, "missing_pose_action", "CAPTURE_TIMELINE")
+            mcol.prop_enum(self, "missing_pose_action", "ENABLE_TIMELINE")
+            mcol.prop_enum(self, "missing_pose_action", "USE_CANONICAL")
 
         switching_to_canonical = bool(self._pending_missing_poses) and self.missing_pose_action == "USE_CANONICAL"
         if switching_to_canonical:
@@ -4598,8 +4746,13 @@ class INBTW_OT_Generate(bpy.types.Operator):
                         ubox.label(text=f"• {aname} -> {tgt_name} (same pose & path spot)", icon="CON_ARMATURE")
 
         inc_uncap = bool(self._pending_uncap_inbetweens and self.capture_canonical_inbetweens)
+        raw_conflicts = (
+            self._pending_conflicts_canonical
+            if (self._pending_missing_poses and self._can_capture_canonical_missing and self.missing_pose_action == "CAPTURE_CANONICAL")
+            else self._pending_conflicts_timeline
+        )
         active_conflicts = [
-            c for c in self._pending_conflicts
+            c for c in raw_conflicts
             if c.get("kind") != "INBETWEEN"
             or int(c.get("idx", -1)) not in self._pending_uncap_inbetweens
             or inc_uncap
@@ -4617,9 +4770,17 @@ class INBTW_OT_Generate(bpy.types.Operator):
                     box.label(text=f"• {c['name']} is {c['dist_m']:.2f}m off the path", icon="ARMATURE_DATA")
             layout.prop(self, "conflict_action", expand=True)
 
-        live_est = _estimate_frames_for_conflict_action(context, s, active_conflicts, self.conflict_action)
+        if self._pending_missing_poses:
+            base_est = self._pending_est_frames_map.get(
+                self.missing_pose_action,
+                self._pending_est_frames_map.get("CAPTURE_TIMELINE", _estimate_upcoming_clip_frames(context, s)),
+            )
+        else:
+            base_est = self._pending_est_frames_map.get("DEFAULT", _estimate_upcoming_clip_frames(context, s))
+        live_est = _estimate_frames_for_conflict_action(
+            context, s, active_conflicts, self.conflict_action, base_est_override=base_est
+        )
         tp_live = _find_timing_adjustments(context, s, live_est, include_uncaptured_inbetweens=inc_uncap)
-        base_est = _estimate_upcoming_clip_frames(context, s)
         tp_base = _find_timing_adjustments(context, s, base_est, include_uncaptured_inbetweens=inc_uncap)
         tp_show = tp_live or tp_base
         if tp_show:
@@ -4655,11 +4816,25 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
     def _apply_conflict_resolution(self, context, s) -> None:
         switched_to_canonical = False
+        self._captured_end_from_canonical = False
+        active_conflicts = self._pending_conflicts
         if self._pending_missing_poses:
-            if self.missing_pose_action == "CAPTURE_TIMELINE":
-                c0 = max(1, int(s.clip_start))
-                c1 = max(c0 + 15, int(s.clip_end))
-                arm = s.target_rig
+            c0 = max(1, int(s.clip_start))
+            c1 = max(c0 + 15, int(s.clip_end))
+            arm = s.target_rig
+            if self.missing_pose_action == "CAPTURE_CANONICAL" and self._can_capture_canonical_missing:
+                active_conflicts = self._pending_conflicts_canonical
+                if "START" in self._pending_missing_poses and arm is not None and s.start_armature is not None:
+                    snap0 = _capture_target_pose_from_canonical(context, arm, s, s.start_armature, frame=c0)
+                    s.target_start_snapshot_json = json.dumps(snap0)
+                    s.target_start_frame = c0
+                if "END" in self._pending_missing_poses and arm is not None and s.end_armature is not None:
+                    snap1 = _capture_target_pose_from_canonical(context, arm, s, s.end_armature, frame=c1)
+                    s.target_end_snapshot_json = json.dumps(snap1)
+                    s.target_end_frame = c1
+                    self._captured_end_from_canonical = True
+            elif self.missing_pose_action == "CAPTURE_TIMELINE":
+                active_conflicts = self._pending_conflicts_timeline
                 if "START" in self._pending_missing_poses and arm is not None:
                     s.target_start_snapshot_json = json.dumps(_capture_target_rig_snapshot(context, arm, s, frame=c0))
                     s.target_start_frame = c0
@@ -4667,6 +4842,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
                     s.target_end_snapshot_json = json.dumps(_capture_target_rig_snapshot(context, arm, s, frame=c1))
                     s.target_end_frame = c1
             elif self.missing_pose_action == "ENABLE_TIMELINE":
+                active_conflicts = self._pending_conflicts_timeline
                 s.target_pose_from_timeline = True
             elif self.missing_pose_action == "USE_CANONICAL":
                 s.target_pose_source = "CANONICAL"
@@ -4679,14 +4855,14 @@ class INBTW_OT_Generate(bpy.types.Operator):
                 if 0 <= idx < len(s.inbetweens):
                     it = s.inbetweens[idx]
                     if it.armature is not None and not it.snapshot_json:
-                        snap = _capture_target_inbetween_from_canonical(context, arm, s, it.armature)
+                        snap = _capture_target_pose_from_canonical(context, arm, s, it.armature, frame=int(it.frame))
                         it.snapshot_json = json.dumps(snap)
                         it.snapshot_label = f"{it.armature.name} ({arm.name}) F{it.frame}"
                         captured_inb_indices.add(idx)
 
         target_mode = _is_target_pose_mode(s)
-        if (not switched_to_canonical) and self._pending_conflicts and self.conflict_action != "CONTINUE":
-            for c in self._pending_conflicts:
+        if (not switched_to_canonical) and active_conflicts and self.conflict_action != "CONTINUE":
+            for c in active_conflicts:
                 if c.get("kind") == "ENDPOINT":
                     if self.conflict_action == "FIT_PATH" and s.path_curve is not None:
                         if _fit_curve_to_endpoints_xy(s.path_curve, c["start_xy"], c["end_xy"]) and captured_inb_indices:
@@ -4783,8 +4959,12 @@ class INBTW_OT_Generate(bpy.types.Operator):
                 s.last_timing_ref_frames = post_est
 
         self._pending_missing_poses = []
+        self._can_capture_canonical_missing = False
         self._pending_uncap_inbetweens = []
         self._pending_conflicts = []
+        self._pending_conflicts_canonical = []
+        self._pending_conflicts_timeline = []
+        self._pending_est_frames_map = {}
         self._pending_timing_plan = {}
         self._dialog_shown = False
         _tag_view3d_redraw(context)
@@ -5034,6 +5214,7 @@ class INBTW_OT_Generate(bpy.types.Operator):
             "out_bvh": out_bvh,
             "reuse_existing": reuse_existing,
             "target_mode_meta": target_mode_meta,
+            "update_end_frame_label": bool(self._captured_end_from_canonical),
         }
 
     def _finish_full_job(self, context, s, job: dict, resp: dict):
@@ -5072,6 +5253,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
             context.scene.frame_start = min(int(context.scene.frame_start), clip_start)
             context.scene.frame_end = max(int(context.scene.frame_end), clip_end)
         s.clip_end = min(1200, max(clip_start + 1, clip_end))
+        if job.get("update_end_frame_label"):
+            s.target_end_frame = int(s.clip_end)
         s.last_timing_ref_frames = int(gen_frames)
         if gen_frames >= 2:
             s.regen_end = min(max(clip_start + 1, int(s.regen_end)), clip_end)
@@ -5963,6 +6146,15 @@ def _draw_tab_poses(layout, s):
             )
             op_rng.slot = "RANGE"
             op_rng.action = "CAPTURE"
+
+            if s.start_armature is not None and s.end_armature is not None:
+                op_can = box.operator(
+                    "inbetweener.capture_target_pose",
+                    text="Retarget Both From Canonical Rigs",
+                    icon="CON_ARMATURE",
+                )
+                op_can.slot = "CANONICAL_BOTH"
+                op_can.action = "CAPTURE"
 
         box.prop(s, "use_end_weights")
         if s.use_end_weights:

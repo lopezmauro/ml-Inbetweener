@@ -284,6 +284,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         self._template_name: str = "Custom"
         self._rig_prop_overrides: List[dict] = []
         self._custom_tpose: Optional[Tuple[dict, dict]] = None
+        self._leg_scale: float = 1.0
         self._mapping_status: str = ""
         self._updating_ui: bool = False
 
@@ -531,6 +532,9 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         from maya import cmds
         rig = self.target_rig_name()
         return bool(self.chk_use_mapping.isChecked() and rig and cmds.objExists(rig))
+
+    def leg_scale(self) -> float:
+        return max(float(self._leg_scale), 0.15)
 
     def set_has_generated_motion(self, has_gen: bool) -> None:
         self.btn_retarget_now.setEnabled(bool(has_gen and self.target_rig_name()))
@@ -914,6 +918,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         tpl = str(resp.get("template", self._template_name or "Custom"))
         mc = int(resp.get("mapped_count", 0))
         ls = float(resp.get("leg_scale", 1.0))
+        self._leg_scale = max(ls, 0.15)
         arm_drop = float(resp.get("arm_drop_deg", 0.0))
         yaw = float(resp.get("facing_yaw_deg", 0.0))
         pose_tag = "Custom T-Pose" if self._custom_tpose is not None else (

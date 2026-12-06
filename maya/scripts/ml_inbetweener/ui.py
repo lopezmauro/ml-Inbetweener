@@ -407,6 +407,13 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         target_rig_short: str,
         conflicts: List[dict],
         timing_plan: dict,
+        can_capture_canonical: bool = False,
+        canon_start_label: str = "",
+        canon_end_label: str = "",
+        conflicts_canonical: Optional[List[dict]] = None,
+        conflicts_timeline: Optional[List[dict]] = None,
+        timing_plan_canonical: Optional[dict] = None,
+        timing_plan_timeline: Optional[dict] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Generate Motion — Pre-Check")
@@ -415,9 +422,17 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         apply_theme(self)
 
         self._missing_poses = list(missing_poses)
+        self._can_capture_canonical = bool(can_capture_canonical)
+        self._clip_start = int(clip_start)
+        self._clip_end = int(clip_end)
+        self._target_rig_short = str(target_rig_short or "Target Rig")
+        self._canon_start_label = str(canon_start_label or "Start_Pose")
+        self._canon_end_label = str(canon_end_label or "End_Pose")
         self._uncap_indices = [idx for idx, _ in uncap_inb_labels]
-        self._conflicts = list(conflicts)
-        self._timing_plan = dict(timing_plan or {})
+        self._conflicts_canonical = list(conflicts if conflicts_canonical is None else conflicts_canonical)
+        self._conflicts_timeline = list(conflicts if conflicts_timeline is None else conflicts_timeline)
+        self._timing_plan_canonical = dict(timing_plan or {}) if timing_plan_canonical is None else dict(timing_plan_canonical or {})
+        self._timing_plan_timeline = dict(timing_plan or {}) if timing_plan_timeline is None else dict(timing_plan_timeline or {})
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -425,6 +440,7 @@ class _PreGenerateDialog(QtWidgets.QDialog):
 
         # Section A: Missing Target Rig Start/End poses
         self.bg_missing = QtWidgets.QButtonGroup(self)
+        self.rb_cap_canon = QtWidgets.QRadioButton("Retarget Canonical Start/End onto Target Rig")
         self.rb_cap_tl = QtWidgets.QRadioButton("Capture Missing Pose(s) from Timeline")
         self.rb_enable_tl = QtWidgets.QRadioButton("Enable 'Read Directly From Timeline'")
         self.rb_use_canon = QtWidgets.QRadioButton("Switch to Canonical Rigs (Retarget Output)")
@@ -432,23 +448,28 @@ class _PreGenerateDialog(QtWidgets.QDialog):
             mbox = QtWidgets.QGroupBox("Target Rig Start/End pose(s) not captured")
             mlay = QtWidgets.QVBoxLayout(mbox)
             mlay.setSpacing(4)
-            lines = []
-            if "START" in self._missing_poses:
-                lines.append(f"• Missing Start Pose (Timeline F{clip_start})")
-            if "END" in self._missing_poses:
-                lines.append(f"• Missing End Pose (Timeline F{clip_end})")
-            lbl_m = QtWidgets.QLabel("\n".join(lines))
-            lbl_m.setStyleSheet("color: #f6ad55; font-size: 16px;")
-            mlay.addWidget(lbl_m)
+            self.lbl_missing = QtWidgets.QLabel("")
+            self.lbl_missing.setWordWrap(True)
+            self.lbl_missing.setStyleSheet("color: #f6ad55; font-size: 16px;")
+            mlay.addWidget(self.lbl_missing)
 
+            self.rb_cap_canon.setToolTip("Retarget existing Canonical Start/End pose(s) onto your Target Rig at their exact scene positions")
             self.rb_cap_tl.setToolTip("Capture missing Start/End snapshots from Target Rig at Clip Start / Clip End")
             self.rb_enable_tl.setToolTip("Read Start & End directly from keyframed Target Rig timeline (preserves outer keys)")
             self.rb_use_canon.setToolTip("Generate from Canonical Start/End skeletons and retarget output onto Target Rig")
-            self.rb_cap_tl.setChecked(True)
-            for rb in (self.rb_cap_tl, self.rb_enable_tl, self.rb_use_canon):
+            buttons = (
+                (self.rb_cap_canon, self.rb_cap_tl, self.rb_enable_tl, self.rb_use_canon)
+                if self._can_capture_canonical
+                else (self.rb_cap_tl, self.rb_enable_tl, self.rb_use_canon)
+            )
+            if self._can_capture_canonical:
+                self.rb_cap_canon.setChecked(True)
+            else:
+                self.rb_cap_tl.setChecked(True)
+            for rb in buttons:
                 self.bg_missing.addButton(rb)
                 mlay.addWidget(rb)
-            self.rb_use_canon.toggled.connect(self._update_visibility)
+                rb.toggled.connect(self._update_visibility)
             lay.addWidget(mbox)
 
         # Wrapper for sections B/C/D (hidden when switching to Canonical Rigs, matching Blender)
@@ -500,25 +521,15 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         self.tpbox = QtWidgets.QGroupBox("Clip Length Changed")
         tplay = QtWidgets.QVBoxLayout(self.tpbox)
         tplay.setSpacing(4)
-        if self._timing_plan and self._timing_plan.get("items"):
-            self.tpbox.setTitle(
-                f"Clip length changed ({self._timing_plan['prev_frames']}f -> ~{self._timing_plan['est_frames']}f)"
-            )
-            inb_items = [it for it in self._timing_plan["items"] if it["kind"] == "INBETWEEN"]
-            hdl_items = [it for it in self._timing_plan["items"] if it["kind"] != "INBETWEEN"]
-            if inb_items:
-                tplay.addWidget(self.chk_rescale_inbs)
-                lbl_i = QtWidgets.QLabel("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in inb_items[:6]))
-                lbl_i.setStyleSheet("color: #9aa0a6; font-size: 16px;")
-                tplay.addWidget(lbl_i)
-            if hdl_items:
-                tplay.addWidget(self.chk_rescale_hdls)
-                lbl_h = QtWidgets.QLabel("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in hdl_items[:6]))
-                lbl_h.setStyleSheet("color: #9aa0a6; font-size: 16px;")
-                tplay.addWidget(lbl_h)
-            tlay.addWidget(self.tpbox)
-        else:
-            self.tpbox.setVisible(False)
+        tplay.addWidget(self.chk_rescale_inbs)
+        self.lbl_tp_inbs = QtWidgets.QLabel("")
+        self.lbl_tp_inbs.setStyleSheet("color: #9aa0a6; font-size: 16px;")
+        tplay.addWidget(self.lbl_tp_inbs)
+        tplay.addWidget(self.chk_rescale_hdls)
+        self.lbl_tp_hdls = QtWidgets.QLabel("")
+        self.lbl_tp_hdls.setStyleSheet("color: #9aa0a6; font-size: 16px;")
+        tplay.addWidget(self.lbl_tp_hdls)
+        tlay.addWidget(self.tpbox)
 
         lay.addWidget(self.tail_container)
 
@@ -536,14 +547,30 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         self._update_visibility()
 
     def _update_visibility(self) -> None:
+        use_canon_cap = bool(self._missing_poses and self._can_capture_canonical and self.rb_cap_canon.isChecked())
+        if self._missing_poses and hasattr(self, "lbl_missing"):
+            lines = []
+            if "START" in self._missing_poses:
+                if use_canon_cap:
+                    lines.append(f"• Start: {self._canon_start_label} -> {self._target_rig_short} (same pose & position)")
+                else:
+                    lines.append(f"• Missing Start Pose (Timeline F{self._clip_start})")
+            if "END" in self._missing_poses:
+                if use_canon_cap:
+                    lines.append(f"• End: {self._canon_end_label} -> {self._target_rig_short} (same pose & position)")
+                else:
+                    lines.append(f"• Missing End Pose (Timeline F{self._clip_end})")
+            self.lbl_missing.setText("\n".join(lines))
+
         switching_canon = bool(self._missing_poses) and self.rb_use_canon.isChecked()
         self.tail_container.setVisible(not switching_canon)
         if hasattr(self, "lbl_uncap_list"):
             self.lbl_uncap_list.setVisible(self.chk_cap_inbs.isChecked())
 
         inc_uncap = bool(self._uncap_indices and self.chk_cap_inbs.isChecked())
+        raw_conflicts = self._conflicts_canonical if use_canon_cap else self._conflicts_timeline
         active_c = [
-            c for c in self._conflicts
+            c for c in raw_conflicts
             if c.get("kind") != "INBETWEEN"
             or int(c.get("idx", -1)) not in self._uncap_indices
             or inc_uncap
@@ -557,11 +584,30 @@ class _PreGenerateDialog(QtWidgets.QDialog):
                 else:
                     lines.append(f"• {c['name']} is {c['dist_m']:.2f}m off the path")
             self.lbl_conflicts.setText("\n".join(lines))
+
+        tp = self._timing_plan_canonical if use_canon_cap else self._timing_plan_timeline
+        if tp and tp.get("items"):
+            self.tpbox.setVisible(True)
+            self.tpbox.setTitle(f"Clip length changed ({tp['prev_frames']}f -> ~{tp['est_frames']}f)")
+            inb_items = [it for it in tp["items"] if it["kind"] == "INBETWEEN"]
+            hdl_items = [it for it in tp["items"] if it["kind"] != "INBETWEEN"]
+            self.chk_rescale_inbs.setVisible(bool(inb_items))
+            self.lbl_tp_inbs.setVisible(bool(inb_items))
+            if inb_items:
+                self.lbl_tp_inbs.setText("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in inb_items[:6]))
+            self.chk_rescale_hdls.setVisible(bool(hdl_items))
+            self.lbl_tp_hdls.setVisible(bool(hdl_items))
+            if hdl_items:
+                self.lbl_tp_hdls.setText("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in hdl_items[:6]))
+        else:
+            self.tpbox.setVisible(False)
         self.adjustSize()
 
     def result_choices(self) -> dict:
         missing_action = "CAPTURE_TIMELINE"
-        if self.rb_enable_tl.isChecked():
+        if self._can_capture_canonical and self.rb_cap_canon.isChecked():
+            missing_action = "CAPTURE_CANONICAL"
+        elif self.rb_enable_tl.isChecked():
             missing_action = "ENABLE_TIMELINE"
         elif self.rb_use_canon.isChecked():
             missing_action = "USE_CANONICAL"
@@ -610,6 +656,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         # Target Rig single-rig pose snapshots & timing reference
         self._target_start_snap: Optional[dict] = None
         self._target_end_snap: Optional[dict] = None
+        self._captured_end_from_canonical: bool = False
         self._last_timing_ref_frames: int = 0
 
         # Native-Maya 3D viewport guides (zero custom Maya plugins)
@@ -749,6 +796,13 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.btn_cap_both_tl.setIcon(get_icon("clock-24.png"))
         self.btn_cap_both_tl.clicked.connect(lambda: self._on_capture_target_pose("RANGE"))
         ts_lay.addWidget(self.btn_cap_both_tl)
+
+        self.btn_cap_both_canon = QtWidgets.QPushButton("Retarget Both From Canonical Rigs")
+        self.btn_cap_both_canon.setIcon(get_icon("connect-24.png"))
+        self.btn_cap_both_canon.setToolTip("Retarget Canonical Start and End poses onto Target Rig at their exact scene positions")
+        self.btn_cap_both_canon.clicked.connect(lambda: self._on_capture_target_pose("CANONICAL_BOTH"))
+        self.btn_cap_both_canon.setVisible(False)
+        ts_lay.addWidget(self.btn_cap_both_canon)
 
         tp_lay.addWidget(self.target_snap_container)
         self.target_pose_box.setVisible(False)
@@ -1794,6 +1848,17 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         return bool(self.mapping_tab.has_mapped_target() and self.rb_src_target.isChecked())
 
     def _on_mapping_state_changed(self) -> None:
+        cur_rig = self.mapping_tab.target_rig_name()
+        if cur_rig:
+            if self._target_start_snap is not None and self._target_start_snap.get("rig_name") != cur_rig:
+                self._target_start_snap = None
+            if self._target_end_snap is not None and self._target_end_snap.get("rig_name") != cur_rig:
+                self._target_end_snap = None
+            for item in self._inbetweens:
+                isnap = item.get("snapshot")
+                if isnap is not None and isnap.get("rig_name") != cur_rig:
+                    item["snapshot"] = None
+                    item["snapshot_label"] = ""
         self._refresh_all_dynamic_ui()
 
     def _refresh_all_dynamic_ui(self) -> None:
@@ -1840,6 +1905,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 self.btn_cap_end.setIcon(get_icon("bookmark-24.png"))
                 self.btn_rst_end.setEnabled(False)
             self.btn_cap_both_tl.setText(f"Capture Both From Timeline (F{c0} & F{c1})")
+            s_rig = self.ed_start_rig.text().strip()
+            e_rig = self.ed_end_rig.text().strip()
+            has_canon_both = bool(s_rig and e_rig and cmds.objExists(s_rig) and cmds.objExists(e_rig))
+            self.btn_cap_both_canon.setVisible(has_canon_both)
         self._refresh_inbetween_list()
 
     def _refresh_footer_ui(self) -> None:
@@ -2087,6 +2156,32 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 self._target_start_snap = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=f0)
                 self._target_end_snap = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=f1)
                 self.lbl_status.setText(f"Captured Start (F{f0}) & End (F{f1}) from {short}")
+            elif slot == "CANONICAL_BOTH":
+                s_rig = self.ed_start_rig.text().strip()
+                e_rig = self.ed_end_rig.text().strip()
+                if not s_rig or not e_rig or not cmds.objExists(s_rig) or not cmds.objExists(e_rig):
+                    QtWidgets.QMessageBox.warning(self, self.WINDOW_TITLE, "Assign valid Canonical Start and End rigs first.")
+                    return
+                py_exe, worker_dir, _, err = self._resolve_runtime_config()
+                if err:
+                    QtWidgets.QMessageBox.warning(self, self.WINDOW_TITLE, err)
+                    return
+                calib_id, profile, rig_desc = self.mapping_tab.ensure_calibrated(meta)
+                f0 = max(1, int(self.spin_clip_start.value()))
+                f1 = max(f0 + 1, int(self.spin_clip_end.value()))
+                self._target_start_snap = maya_bridge.capture_target_pose_from_canonical(
+                    worker=WORKER, python_exe=py_exe, worker_dir=worker_dir,
+                    calib_id=calib_id, profile=profile, rig_desc=rig_desc,
+                    canon_root_joint=s_rig, meta=meta, frame=f0,
+                )
+                self._target_end_snap = maya_bridge.capture_target_pose_from_canonical(
+                    worker=WORKER, python_exe=py_exe, worker_dir=worker_dir,
+                    calib_id=calib_id, profile=profile, rig_desc=rig_desc,
+                    canon_root_joint=e_rig, meta=meta, frame=f1,
+                )
+                self.lbl_status.setText(
+                    f"Retargeted {s_rig.rsplit('|', 1)[-1]} & {e_rig.rsplit('|', 1)[-1]} onto {short}"
+                )
             elif slot == "START":
                 self._target_start_snap = maya_bridge.capture_target_rig_snapshot(profile, rig_desc)
                 self.lbl_status.setText(f"Captured Start pose (F{cur_f}) from {short}")
@@ -3019,11 +3114,24 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 out.append((idx, rig.rsplit("|", 1)[-1]))
         return out
 
+    def _can_capture_missing_from_canonical(self, missing: List[str]) -> bool:
+        if not missing:
+            return False
+        s_rig = self.ed_start_rig.text().strip()
+        e_rig = self.ed_end_rig.text().strip()
+        for slot in missing:
+            if slot == "START" and (not s_rig or not cmds.objExists(s_rig)):
+                return False
+            if slot == "END" and (not e_rig or not cmds.objExists(e_rig)):
+                return False
+        return True
+
     def _find_path_pose_conflicts(
         self,
         profile: Optional[dict] = None,
         rig_desc: Optional[dict] = None,
         allow_timeline_fallback: bool = False,
+        allow_canonical_fallback: bool = False,
         include_uncaptured_inbetweens: bool = False,
         threshold_m: float = 0.35,
     ) -> List[dict]:
@@ -3050,22 +3158,29 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             if target_mode and profile is not None and rig_desc is not None:
                 c0 = max(1, int(self.spin_clip_start.value()))
                 c1 = max(c0 + 15, int(self.spin_clip_end.value()))
-                if self.chk_target_timeline.isChecked() or allow_timeline_fallback:
-                    s0 = (
-                        self._target_start_snap
-                        if (not self.chk_target_timeline.isChecked() and self._target_start_snap is not None)
-                        else maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c0)
-                    )
-                    s1 = (
-                        self._target_end_snap
-                        if (not self.chk_target_timeline.isChecked() and self._target_end_snap is not None)
-                        else maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c1)
-                    )
+                if self.chk_target_timeline.isChecked():
+                    s0 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c0)
+                    s1 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c1)
                     start_xz = (float(s0["hips_xz_m"][0]), float(s0["hips_xz_m"][1]))
                     end_xz = (float(s1["hips_xz_m"][0]), float(s1["hips_xz_m"][1]))
-                elif self._target_start_snap is not None and self._target_end_snap is not None:
-                    start_xz = (float(self._target_start_snap["hips_xz_m"][0]), float(self._target_start_snap["hips_xz_m"][1]))
-                    end_xz = (float(self._target_end_snap["hips_xz_m"][0]), float(self._target_end_snap["hips_xz_m"][1]))
+                else:
+                    s_rig = self.ed_start_rig.text().strip()
+                    e_rig = self.ed_end_rig.text().strip()
+                    if self._target_start_snap is not None:
+                        start_xz = (float(self._target_start_snap["hips_xz_m"][0]), float(self._target_start_snap["hips_xz_m"][1]))
+                    elif allow_canonical_fallback and s_rig and cmds.objExists(s_rig):
+                        start_xz = _canon_xz(s_rig)
+                    elif allow_timeline_fallback:
+                        s0 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c0)
+                        start_xz = (float(s0["hips_xz_m"][0]), float(s0["hips_xz_m"][1]))
+
+                    if self._target_end_snap is not None:
+                        end_xz = (float(self._target_end_snap["hips_xz_m"][0]), float(self._target_end_snap["hips_xz_m"][1]))
+                    elif allow_canonical_fallback and e_rig and cmds.objExists(e_rig):
+                        end_xz = _canon_xz(e_rig)
+                    elif allow_timeline_fallback:
+                        s1 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c1)
+                        end_xz = (float(s1["hips_xz_m"][0]), float(s1["hips_xz_m"][1]))
             elif not target_mode:
                 s_rig = self.ed_start_rig.text().strip()
                 e_rig = self.ed_end_rig.text().strip()
@@ -3123,18 +3238,65 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 })
         return conflicts
 
-    def _estimate_upcoming_clip_frames(self) -> int:
+    def _estimate_upcoming_clip_frames(
+        self,
+        profile: Optional[dict] = None,
+        rig_desc: Optional[dict] = None,
+        missing_pose_action: Optional[str] = None,
+    ) -> int:
         c0 = max(1, int(self.spin_clip_start.value()))
-        if self._is_target_pose_mode() and self.chk_target_timeline.isChecked():
-            return max(16, int(self.spin_clip_end.value()) - c0 + 1)
+        c1 = max(c0 + 15, int(self.spin_clip_end.value()))
+        target_mode = self._is_target_pose_mode() and (missing_pose_action != "USE_CANONICAL")
+        if target_mode and self.chk_target_timeline.isChecked():
+            return max(16, c1 - c0 + 1)
         if not self.chk_auto_dur.isChecked():
-            return max(16, int(self.spin_clip_end.value()) - c0 + 1)
+            return max(16, c1 - c0 + 1)
+
+        leg_scale = self.mapping_tab.leg_scale() if target_mode else 1.0
+        dist_m = 0.0
         curve_node = self.ed_path_curve.text().strip()
         if curve_node and cmds.objExists(curve_node) and float(self.spin_path_strength.value()) > 1e-4:
             arc_m = maya_bridge.get_curve_arc_length_m(curve_node)
             if arc_m > 0.05:
-                return max(24, min(600, int(round((arc_m / 1.15) * 30.0 * float(self.spin_dur_scale.value())))))
-        return max(16, int(self.spin_clip_end.value()) - c0 + 1)
+                dist_m = arc_m / leg_scale if target_mode else arc_m
+
+        if dist_m < 1e-3:
+            scale_m = maya_bridge.get_scene_unit_to_meters()
+            z_up = maya_bridge._is_maya_z_up()
+
+            def _canon_xz(jnt: str) -> Tuple[float, float]:
+                p = maya_bridge._maya_pos_to_bvh_m(cmds.xform(jnt, q=True, ws=True, rp=True), scale_m, z_up)
+                return float(p[0]), float(p[2])
+
+            s_rig = self.ed_start_rig.text().strip()
+            e_rig = self.ed_end_rig.text().strip()
+            p0 = p1 = None
+            if target_mode:
+                if self._target_start_snap is not None:
+                    p0 = self._target_start_snap["hips_xz_m"]
+                elif missing_pose_action == "CAPTURE_CANONICAL" and s_rig and cmds.objExists(s_rig):
+                    p0 = _canon_xz(s_rig)
+                elif missing_pose_action in ("CAPTURE_TIMELINE", "ENABLE_TIMELINE") and profile is not None and rig_desc is not None:
+                    p0 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c0)["hips_xz_m"]
+
+                if self._target_end_snap is not None:
+                    p1 = self._target_end_snap["hips_xz_m"]
+                elif missing_pose_action == "CAPTURE_CANONICAL" and e_rig and cmds.objExists(e_rig):
+                    p1 = _canon_xz(e_rig)
+                elif missing_pose_action in ("CAPTURE_TIMELINE", "ENABLE_TIMELINE") and profile is not None and rig_desc is not None:
+                    p1 = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c1)["hips_xz_m"]
+
+                if p0 is not None and p1 is not None:
+                    dist_m = math.hypot(float(p1[0]) - float(p0[0]), float(p1[1]) - float(p0[1])) / leg_scale
+            elif s_rig and e_rig and cmds.objExists(s_rig) and cmds.objExists(e_rig):
+                p0 = _canon_xz(s_rig)
+                p1 = _canon_xz(e_rig)
+                dist_m = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+
+        if dist_m > 0.05:
+            max_f = 1200 if self.chk_chaining.isChecked() else 120
+            return max(24, min(max_f, int(round((dist_m / 1.15) * 30.0 * float(self.spin_dur_scale.value())))))
+        return max(16, c1 - c0 + 1)
 
     def _find_timing_adjustments(self, est_frames: int, include_uncaptured_inbetweens: bool = False) -> dict:
         if self.chk_regen_range.isChecked() or not self.mapping_tab.is_mapping_enabled():
@@ -3211,7 +3373,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
     def _check_and_resolve_pre_generate(self, py_exe: str, worker_dir: str) -> bool:
         """Shows Blender-style pre-generate dialog when poses, path, or timing need resolution. Returns False if cancelled."""
+        self._captured_end_from_canonical = False
         missing = self._get_missing_target_poses()
+        can_cap_canon = self._can_capture_missing_from_canonical(missing)
         uncap_inbs = self._get_uncaptured_canonical_inbetweens()
         profile = rig_desc = None
         calib_id = None
@@ -3221,14 +3385,36 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             meta = self._get_skeleton_meta()
             calib_id, profile, rig_desc = self.mapping_tab.ensure_calibrated(meta)
 
-        conflicts = self._find_path_pose_conflicts(
+        conflicts_tl = self._find_path_pose_conflicts(
             profile=profile,
             rig_desc=rig_desc,
             allow_timeline_fallback=bool(missing),
             include_uncaptured_inbetweens=bool(uncap_inbs),
         )
-        est_f = self._estimate_upcoming_clip_frames()
-        timing_plan = self._find_timing_adjustments(est_f, include_uncaptured_inbetweens=bool(uncap_inbs))
+        if can_cap_canon:
+            conflicts_canon = self._find_path_pose_conflicts(
+                profile=profile,
+                rig_desc=rig_desc,
+                allow_canonical_fallback=True,
+                include_uncaptured_inbetweens=bool(uncap_inbs),
+            )
+            conflicts = conflicts_canon
+            est_canon = self._estimate_upcoming_clip_frames(profile=profile, rig_desc=rig_desc, missing_pose_action="CAPTURE_CANONICAL")
+            est_tl = self._estimate_upcoming_clip_frames(profile=profile, rig_desc=rig_desc, missing_pose_action="CAPTURE_TIMELINE")
+            tp_canon = self._find_timing_adjustments(est_canon, include_uncaptured_inbetweens=bool(uncap_inbs))
+            tp_tl = self._find_timing_adjustments(est_tl, include_uncaptured_inbetweens=bool(uncap_inbs))
+            timing_plan = tp_canon
+        else:
+            conflicts_canon = conflicts_tl
+            conflicts = conflicts_tl
+            est_f = self._estimate_upcoming_clip_frames(
+                profile=profile,
+                rig_desc=rig_desc,
+                missing_pose_action="CAPTURE_TIMELINE" if missing else None,
+            )
+            tp_tl = self._find_timing_adjustments(est_f, include_uncaptured_inbetweens=bool(uncap_inbs))
+            tp_canon = tp_tl
+            timing_plan = tp_tl
 
         if not (missing or uncap_inbs or conflicts or timing_plan):
             return True
@@ -3236,6 +3422,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         c0 = max(1, int(self.spin_clip_start.value()))
         c1 = max(c0 + 15, int(self.spin_clip_end.value()))
         tgt_short = self.mapping_tab.target_rig_name().rsplit("|", 1)[-1] or "Target Rig"
+        s_rig = self.ed_start_rig.text().strip()
+        e_rig = self.ed_end_rig.text().strip()
 
         dlg = _PreGenerateDialog(
             parent=self,
@@ -3246,6 +3434,13 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             target_rig_short=tgt_short,
             conflicts=conflicts,
             timing_plan=timing_plan,
+            can_capture_canonical=can_cap_canon,
+            canon_start_label=s_rig.rsplit("|", 1)[-1] if s_rig else "",
+            canon_end_label=e_rig.rsplit("|", 1)[-1] if e_rig else "",
+            conflicts_canonical=conflicts_canon,
+            conflicts_timeline=conflicts_tl,
+            timing_plan_canonical=tp_canon,
+            timing_plan_timeline=tp_tl,
         )
         exec_fn = getattr(dlg, "exec", None) or dlg.exec_
         if exec_fn() != QtWidgets.QDialog.Accepted:
@@ -3253,16 +3448,38 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         choices = dlg.result_choices()
         switched_to_canonical = False
+        active_conflicts = conflicts
 
         # 1. Missing Start/End pose resolution
         if missing:
             act = choices["missing_pose_action"]
-            if act == "CAPTURE_TIMELINE" and profile is not None and rig_desc is not None:
+            if act == "CAPTURE_CANONICAL" and can_cap_canon and profile is not None and rig_desc is not None:
+                active_conflicts = conflicts_canon
+                if meta is None:
+                    meta = self._get_skeleton_meta()
+                if calib_id is None:
+                    calib_id, profile, rig_desc = self.mapping_tab.ensure_calibrated(meta)
+                if "START" in missing and s_rig and cmds.objExists(s_rig):
+                    self._target_start_snap = maya_bridge.capture_target_pose_from_canonical(
+                        worker=WORKER, python_exe=py_exe, worker_dir=worker_dir,
+                        calib_id=calib_id, profile=profile, rig_desc=rig_desc,
+                        canon_root_joint=s_rig, meta=meta, frame=c0,
+                    )
+                if "END" in missing and e_rig and cmds.objExists(e_rig):
+                    self._target_end_snap = maya_bridge.capture_target_pose_from_canonical(
+                        worker=WORKER, python_exe=py_exe, worker_dir=worker_dir,
+                        calib_id=calib_id, profile=profile, rig_desc=rig_desc,
+                        canon_root_joint=e_rig, meta=meta, frame=c1,
+                    )
+                    self._captured_end_from_canonical = True
+            elif act == "CAPTURE_TIMELINE" and profile is not None and rig_desc is not None:
+                active_conflicts = conflicts_tl
                 if "START" in missing:
                     self._target_start_snap = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c0)
                 if "END" in missing:
                     self._target_end_snap = maya_bridge.capture_target_rig_snapshot(profile, rig_desc, frame=c1)
             elif act == "ENABLE_TIMELINE":
+                active_conflicts = conflicts_tl
                 self.chk_target_timeline.setChecked(True)
             elif act == "USE_CANONICAL":
                 self.rb_src_canon.setChecked(True)
@@ -3277,7 +3494,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 calib_id, profile, rig_desc = self.mapping_tab.ensure_calibrated(meta)
             for idx, lbl in uncap_inbs:
                 item = self._inbetweens[idx]
-                snap = maya_bridge.capture_target_inbetween_from_canonical(
+                snap = maya_bridge.capture_target_pose_from_canonical(
                     worker=WORKER,
                     python_exe=py_exe,
                     worker_dir=worker_dir,
@@ -3295,9 +3512,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         # 3. Path vs Pose conflict resolution
         c_act = choices["conflict_action"]
         target_mode = self._is_target_pose_mode()
-        if (not switched_to_canonical) and conflicts and c_act != "CONTINUE":
+        if (not switched_to_canonical) and active_conflicts and c_act != "CONTINUE":
             curve_node = self.ed_path_curve.text().strip()
-            for c in conflicts:
+            for c in active_conflicts:
                 if c.get("kind") == "ENDPOINT":
                     if c_act == "FIT_PATH" and curve_node:
                         if maya_bridge.fit_maya_curve_to_endpoints_xz(curve_node, c["start_xz"], c["end_xz"]) and captured_inb_indices:
@@ -3789,6 +4006,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             self.spin_clip_end.blockSignals(True)
             self.spin_clip_end.setValue(min(100000, max(clip_start + 15, clip_end)))
             self.spin_clip_end.blockSignals(False)
+            if getattr(self, "_captured_end_from_canonical", False) and self._target_end_snap is not None:
+                self._target_end_snap["frame"] = int(self.spin_clip_end.value())
+                self._captured_end_from_canonical = False
             self.spin_regen_end.blockSignals(True)
             self.spin_regen_end.setValue(min(max(clip_start + 1, int(self.spin_regen_end.value())), clip_end))
             self.spin_regen_end.blockSignals(False)
