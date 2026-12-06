@@ -1152,6 +1152,9 @@ def auto_map_rig(
                 is_pole_named = fl.get("pole") or fl.get("ik_target_name") or (bone_scores[c].get("pole", 0.0) > 0.65)
                 if not is_pole_named:
                     continue
+                opp_role_a, opp_role_b = ("thigh", "shin") if is_arm else ("upper_arm", "forearm")
+                if max(bone_scores[c].get(opp_role_a, 0.0), bone_scores[c].get(opp_role_b, 0.0)) >= 0.70:
+                    continue
                 sc = (
                     (1.10 if fl.get("pole") else 0.75)
                     + 0.65 * max(bone_scores[c].get(mid_role, 0.0), bone_scores[c].get(root_role, 0.0))

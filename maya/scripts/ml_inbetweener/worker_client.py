@@ -5,12 +5,13 @@ Mirrors the worker handshake of ``blender/blender_inbetweener_ui.py`` and talks 
 """
 
 import atexit
+from collections import deque
 import json
 import os
 import subprocess
 import threading
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 # Module root is <module_root>/scripts/ml_inbetweener/worker_client.py -> parents[2].
 MODULE_ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,35 @@ class WarmWorkerClient:
         self.loaded_model_key: Optional[Tuple[str, str]] = None
         self.status: str = "Idle"
         self._lock = threading.RLock()
+        self._stderr_lines: Deque[str] = deque(maxlen=40)
+        self._stderr_thread: Optional[threading.Thread] = None
+
+    def _start_stderr_drain(self, stream) -> None:
+        self._stderr_lines.clear()
+        if stream is None:
+            self._stderr_thread = None
+            return
+
+        def _drain() -> None:
+            try:
+                for line in stream:
+                    text = line.rstrip()
+                    if text:
+                        self._stderr_lines.append(text)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        self._stderr_thread = t
+
+    def _recent_stderr(self, max_lines: int = 12) -> str:
+        t = self._stderr_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=0.25)
+        if not self._stderr_lines:
+            return ""
+        return "\n".join(list(self._stderr_lines)[-max_lines:])
 
     def is_alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -71,9 +101,16 @@ class WarmWorkerClient:
                         self.proc.kill()
                     except Exception:
                         pass
+                for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                    try:
+                        if pipe is not None:
+                            pipe.close()
+                    except Exception:
+                        pass
             self.proc = None
             self.config = None
             self.loaded_model_key = None
+            self._stderr_thread = None
             self.status = "Idle"
 
     def ensure_started(self, python_exe: str, worker_dir: str) -> None:
@@ -88,19 +125,20 @@ class WarmWorkerClient:
                 raise FileNotFoundError(f"Missing worker script: {worker_script}")
 
             worker_env = os.environ.copy()
+            # Always strip Maya's embedded Python vars so an external worker Python never loads Maya's stdlib/site-packages.
+            worker_env.pop("PYTHONPATH", None)
+            worker_env.pop("PYTHONHOME", None)
+            worker_env.pop("PYTHONSTARTUP", None)
             is_bundled_py = BUNDLED_PYTHON.exists() and Path(python_exe).resolve() == BUNDLED_PYTHON.resolve()
             if is_bundled_py:
-                # Isolate bundled embeddable Python from Maya's PYTHONHOME / PYTHONPATH / site-packages.
                 worker_env["PYTHONNOUSERSITE"] = "1"
-                worker_env.pop("PYTHONPATH", None)
-                worker_env.pop("PYTHONHOME", None)
 
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.proc = subprocess.Popen(
                 [str(python_exe), "-u", str(worker_script)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=None,
+                stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
                 cwd=str(worker_dir),
@@ -108,12 +146,15 @@ class WarmWorkerClient:
                 creationflags=creation_flags,
             )
             self.config = cfg
+            self._start_stderr_drain(self.proc.stderr)
 
             ready_line = self.proc.stdout.readline() if self.proc.stdout else ""
             if not ready_line:
                 rc = self.proc.poll()
+                tail = self._recent_stderr()
                 self.stop()
-                raise RuntimeError(f"Warm worker failed to start (exit={rc}). Check Output Window / Python path.")
+                detail = f"\n\nWorker stderr:\n{tail}" if tail else " Check Output Window / Python path."
+                raise RuntimeError(f"Warm worker failed to start (exit={rc}).{detail}")
             ready = json.loads(ready_line)
             if ready.get("status") != "ready":
                 self.stop()
@@ -146,8 +187,10 @@ class WarmWorkerClient:
                 raise
             if not resp_line:
                 rc = self.proc.poll()
+                tail = self._recent_stderr()
                 self.stop()
-                raise RuntimeError(f"Warm worker disconnected (exit={rc}).")
+                detail = f"\n\nWorker stderr:\n{tail}" if tail else ""
+                raise RuntimeError(f"Warm worker disconnected (exit={rc}).{detail}")
             resp = json.loads(resp_line)
             if resp.get("status") == "error":
                 raise RuntimeError(resp.get("error", "Unknown worker error"))
