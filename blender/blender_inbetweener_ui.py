@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import blf
 import bpy
+import bpy.utils.previews
 import gpu
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from bpy_extras.view3d_utils import location_3d_to_region_2d
@@ -131,7 +132,51 @@ UI_TAB_ITEMS = [
     ("FEEL", "Feel", "Curated Motion Feel presets and continuous sliders"),
     ("MAPPING", "Mapping", "Custom rig control mapping (retargeting scaffold)"),
     ("SETTINGS", "Settings", "Timing, sampling, model paths, and worker control"),
+    ("ABOUT", "About", "Tool info, GitHub, Wiki, and Author contact links"),
 ]
+
+_CUSTOM_ICONS = None
+_CUSTOM_ICON_FILES = (
+    ("github", "github.png"),
+    ("wiki", "document-24.png"),
+    ("linkedin", "linkedin-24.png"),
+    ("bluesky", "bluesky.png"),
+    ("about", "info-24.png"),
+    ("logo", "ml_inbetweener.png"),
+)
+
+
+def _load_custom_icons() -> None:
+    global _CUSTOM_ICONS
+    _unload_custom_icons()
+    icon_dir = next((d for d in (_ADDON_DIR / "icons", _REPO_ROOT / "icons") if d.is_dir()), None)
+    if icon_dir is None:
+        return
+    pcol = bpy.utils.previews.new()
+    for key, fname in _CUSTOM_ICON_FILES:
+        fpath = icon_dir / fname
+        if fpath.is_file():
+            try:
+                pcol.load(key, str(fpath), "IMAGE")
+            except Exception:
+                pass
+    _CUSTOM_ICONS = pcol
+
+
+def _unload_custom_icons() -> None:
+    global _CUSTOM_ICONS
+    if _CUSTOM_ICONS is not None:
+        try:
+            bpy.utils.previews.remove(_CUSTOM_ICONS)
+        except Exception:
+            pass
+        _CUSTOM_ICONS = None
+
+
+def _custom_icon_id(key: str) -> int:
+    if _CUSTOM_ICONS is not None and key in _CUSTOM_ICONS:
+        return int(_CUSTOM_ICONS[key].icon_id)
+    return 0
 
 
 class _WarmWorkerClient:
@@ -6344,7 +6389,11 @@ def _draw_footer_generate(layout, s):
     grow.scale_y = 1.45
     grow.enabled = not _BUSY_UI_STATE["active"]
     active_btn_label = _BUSY_UI_STATE["stage"] if _BUSY_UI_STATE["active"] else btn_label
-    op_gen = grow.operator("inbetweener.generate", text=active_btn_label, icon="TIME" if _BUSY_UI_STATE["active"] else "PLAY")
+    logo_id = _custom_icon_id("logo")
+    if _BUSY_UI_STATE["active"] or not logo_id:
+        op_gen = grow.operator("inbetweener.generate", text=active_btn_label, icon="TIME" if _BUSY_UI_STATE["active"] else "PLAY")
+    else:
+        op_gen = grow.operator("inbetweener.generate", text=active_btn_label, icon_value=logo_id)
     op_gen.increment_seed = False
     op_next = grow.operator("inbetweener.generate", text="", icon="FILE_REFRESH")
     op_next.increment_seed = True
@@ -6360,6 +6409,66 @@ def _draw_footer_generate(layout, s):
     srow.label(text=_WORKER.status, icon="RADIOBUT_ON" if _WORKER.is_alive() else "RADIOBUT_OFF")
 
 
+def _resolve_blender_release_version() -> str:
+    manifest = _ADDON_DIR / "blender_manifest.toml"
+    if manifest.is_file():
+        try:
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("version") and "=" in s:
+                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return ".".join(str(v) for v in bl_info.get("version", (0, 3, 0)))
+
+
+def _draw_tab_about(layout):
+    """Tab 6: Tool overview, release version, license, author, GitHub, Wiki, and contact links."""
+    ver = _resolve_blender_release_version()
+    box = layout.box()
+    trow = box.row(align=True)
+    trow.scale_y = 1.35
+    logo_id = _custom_icon_id("logo")
+    if logo_id:
+        trow.label(text="ML Motion Inbetweener", icon_value=logo_id)
+    else:
+        trow.label(text="ML Motion Inbetweener", icon="INFO")
+
+    mcol = box.column(align=True)
+    mcol.scale_y = 1.05
+    mcol.label(text=f"Release: v{ver}  ·  Author: Mauro Lopez", icon="USER")
+    mcol.label(text="License: GNU GPL v3.0 (Code) · CC BY-NC 4.0 (Weights)", icon="LOCKED")
+
+    desc = box.column(align=True)
+    desc.scale_y = 1.05
+    desc.label(text="Neural character motion in-betweening with")
+    desc.label(text="Motion Feel controls, Floor Path Curves,")
+    desc.label(text="3D Effector Handles, Foot-Lock IK, and")
+    desc.label(text="automatic custom character rig retargeting.")
+
+    def _url_btn(parent, text: str, url: str, icon_key: str, fallback_icon: str = "URL"):
+        iid = _custom_icon_id(icon_key)
+        if iid:
+            op = parent.operator("wm.url_open", text=text, icon_value=iid)
+        else:
+            op = parent.operator("wm.url_open", text=text, icon=fallback_icon)
+        op.url = url
+
+    pbox = layout.box()
+    pbox.label(text="Project & Documentation", icon="FILE_TEXT")
+    col = pbox.column(align=True)
+    col.scale_y = 1.25
+    _url_btn(col, "GitHub Repository", "https://github.com/lopezmauro/ml-Inbetweener", "github")
+    _url_btn(col, "Documentation / Wiki (Coming Soon)", "https://github.com/lopezmauro/ml-Inbetweener/wiki", "wiki", "HELP")
+
+    cbox = layout.box()
+    cbox.label(text="Contact", icon="COMMUNITY")
+    crow = cbox.row(align=True)
+    crow.scale_y = 1.25
+    _url_btn(crow, "LinkedIn", "https://www.linkedin.com/in/mauro-lopez-gimenez/", "linkedin")
+    _url_btn(crow, "Bluesky", "https://bsky.app/profile/vincentzaraek.bsky.social", "bluesky")
+
+
 class INBTW_PT_MainPanel(bpy.types.Panel):
     bl_label = "ML Motion Inbetweener"
     bl_idname = "INBTW_PT_MainPanel"
@@ -6371,7 +6480,7 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
         layout = self.layout
         s = context.scene.inbetweener_settings
 
-        # Horizontal chronological tabs: Poses -> Guides -> Feel -> Mapping -> Settings.
+        # Horizontal chronological tabs: Poses -> Guides -> Feel -> Mapping -> Settings -> About.
         trow = layout.row(align=True)
         trow.prop(s, "ui_tab", expand=True)
 
@@ -6383,6 +6492,8 @@ class INBTW_PT_MainPanel(bpy.types.Panel):
             _draw_tab_feel(layout, context, s)
         elif s.ui_tab == "MAPPING":
             _draw_tab_mapping(layout, s)
+        elif s.ui_tab == "ABOUT":
+            _draw_tab_about(layout)
         else:
             _draw_tab_settings(layout, s)
 
@@ -6443,6 +6554,7 @@ def _remove_draw_handler() -> None:
 
 
 def register():
+    _load_custom_icons()
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.inbetweener_settings = bpy.props.PointerProperty(type=INBTW_Settings)
@@ -6459,6 +6571,7 @@ def unregister():
     _WORKER.stop()
     _remove_busy_popup_handler()
     _remove_draw_handler()
+    _unload_custom_icons()
     if hasattr(bpy.types.Scene, "inbetweener_settings"):
         del bpy.types.Scene.inbetweener_settings
     for cls in reversed(CLASSES):
