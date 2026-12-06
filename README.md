@@ -15,9 +15,12 @@
   - **Floor Path Curve**: Follow an editable Bézier curve with per-point corridor width, facing-yaw tilt, keyframeable pacing, native Path-XZ conditioning, and pelvis-yaw guidance.
 - **Anti-Skating Losses & Decoupled Augmentation (`training/losses.py`, `training/synthetic_data.py`)**: Combines normalized reconstruction, leg-weighted FK, `t`-scaled velocity/acceleration/rotation-velocity, Charbonnier+L2 planted-foot skating, floor-height, dedicated contact, and boundary-snap losses, paired with multi-regime `t` sampling and GPU upper-body style recomputation on augmented clips.
 - **Unified Pure-NumPy Inference Engine & Pluggable Backends (`inference/`)**: Zero-PyTorch, zero-SciPy inference math (analytic FK Jacobian, pure-NumPy rotations & PCHIP splines) shared across both **ONNX Runtime** (`DmlExecutionProvider` for NVIDIA/AMD/Intel Windows GPUs + CPU fallback) and lazy-loaded **PyTorch** checkpoints—complete with multi-window lookahead chaining, raised-cosine **Smooth Boundary Easing**, **3-pass analytic 2-bone Foot-Lock IK**, and a persistent **warm inference worker** (`inference/worker.py`).
+- **Custom Rig Mapping & Generic Auto-Mapping (`inference/retarget.py`, `mapping_templates/`)**:
+  - **Zero-Template Auto-Mapper**: Automatically maps arbitrary humanoid rigs—pure FK skeletons, Rigify, CloudRig, Maya NURBS control rigs, and Maya HumanIK—by combining a compact ~127 KB multilingual semantic table (`inference/rig_vocab_emb.npz`, distilled offline from MIT-licensed `intfloat/multilingual-e5-small` across 25+ languages & osteology terms + char n-gram fallback), scale-/facing-invariant 3D rest geometry, connected limb-chain hierarchy solving, constraint-graph tracing, and reversible **live micro-nudge probing** to verify active Hips, FK, and IK/pole controls.
+  - **Bidirectional FK/IK Retargeting & Calibration**: Supports posing directly on your custom rig (or reading live from the timeline), automatic facing-yaw & A-pose/T-pose calibration (plus custom T-pose capture), leg-proportional travel scaling, target-proportion Foot-Lock IK, and portable Save/Load JSON presets (`mapping_templates/*.json`).
 - **Dual-DCC Plug-and-Play Plugins (`blender/`, `maya/`, `packaging/`)**:
-  - **Blender (`blender/blender_inbetweener_ui.py`)**: 5-tab 3D Viewport N-panel (`Poses`, `Guides`, `Feel`, `Mapping`, `Settings`) with interactive viewport gizmos, keyframeable Feel sliders, local range regeneration, and direct armature baking.
-  - **Autodesk Maya (`maya/`)**: 4-tab PySide2/PySide6 UI (Maya 2022–2026) with rig spawning, NURBS floor path curves, 3D handle locators, shortest-path Euler-unwrapped keyframe baking, and drag-and-drop viewport installation.
+  - **Blender (`blender/blender_inbetweener_ui.py`)**: 5-tab 3D Viewport N-panel (`Poses`, `Guides`, `Feel`, `Mapping`, `Settings`) with interactive viewport gizmos, keyframeable Feel sliders, local range regeneration, and direct FK/IK armature baking.
+  - **Autodesk Maya (`maya/`)**: 5-tab PySide2/PySide6 UI (`Poses`, `Guides`, `Feel`, `Mapping`, `Settings`, Maya 2022–2026) with custom rig mapping & live probing, NURBS floor path curves, 3D handle locators, shortest-path Euler-unwrapped keyframe baking, and drag-and-drop viewport installation.
   - **Offline Windows Releases**: Self-contained ~82 MB `.zip` packages bundling Windows Embeddable Python, `numpy`, `onnxruntime-directml`, and fp16 `model.onnx` + ~68 KB `model_meta.json`—no Python setup, PyTorch, or 5 GB dataset files required.
 
 ## Architecture, Training & Inference Pipelines
@@ -94,9 +97,14 @@ ml-Inbetweener/
 │   ├── sampler.py                # Euler ODE sampler, CFG, analytic-FK handle guidance, corridor & yaw guidance
 │   ├── chaining.py               # Multi-window lookahead chaining, PCHIP trajectory & SLERP overlap stitching
 │   ├── foot_ik.py                # 3-pass analytic 2-bone Foot-Lock IK + smooth pelvis lowering
+│   ├── retarget.py               # Generic semantic + 3D geometry + hierarchy auto-mapper & FK/IK retargeter
+│   ├── rig_vocab_emb.npz         # Compact (~127 KB) precomputed multilingual rigging embedding table
 │   ├── pipeline.py               # DCC-agnostic inference engine & CLI (--request / --model_dir / --list_styles)
 │   ├── worker.py                 # Persistent warm JSON worker shared by Blender & Maya
 │   └── eval_val.py               # Quick validation-clip reconstruction CLI (dev/PyTorch)
+│
+├── mapping_templates/            # Optional portable JSON rig presets (Rigify, CloudRig v3/v4, 100STYLE)
+├── tools/                        # Offline utility scripts (e.g., build_rig_embeddings.py)
 │
 ├── blender/                      # Blender 3.6-4.x addon (auto-detects bundled ONNX runtime or dev paths)
 │   └── blender_inbetweener_ui.py # 5-tab 3D Viewport N-panel (Poses, Guides, Feel, Mapping, Settings)
@@ -104,7 +112,7 @@ ml-Inbetweener/
 ├── maya/                         # Autodesk Maya 2022-2026 plug-and-play module
 │   ├── drag_and_drop_install.py  # Drag into Maya viewport to register .mod, add shelf button & launch UI
 │   ├── ml_inbetweener.mod        # Maya module descriptor
-│   └── scripts/ml_inbetweener/   # PySide2/PySide6 4-tab UI, Maya scene bridge & warm worker client
+│   └── scripts/ml_inbetweener/   # PySide2/PySide6 5-tab UI, Mapping tab, Maya bridge & warm worker client
 │
 ├── packaging/                    # ONNX export & offline Windows release builders (CPU-only)
 │   ├── export_onnx.py            # Export .pt checkpoint -> self-contained model.onnx + model_meta.json (CLI)
