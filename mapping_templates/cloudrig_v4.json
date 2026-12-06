@@ -1,0 +1,74 @@
+{
+  "template": "CloudRig v4",
+  "match_bones": ["TORSO-Spine", "IK-Foot.L", "DEF-Thigh_1.L"],
+  "split_deform_control": true,
+  "read_map": {
+    "Hips": "DEF-Hips",
+    "Chest": "DEF-Spine",
+    "Chest2": "DEF-RibCage",
+    "Chest4": "DEF-Chest",
+    "Neck": "DEF-Neck",
+    "Head": "DEF-Head",
+    "RightCollar": "DEF-Shoulder.R",
+    "RightShoulder": "DEF-UpperArm_1.R",
+    "RightElbow": "DEF-Forearm_1.R",
+    "RightWrist": "DEF-Wrist.R",
+    "LeftCollar": "DEF-Shoulder.L",
+    "LeftShoulder": "DEF-UpperArm_1.L",
+    "LeftElbow": "DEF-Forearm_1.L",
+    "LeftWrist": "DEF-Wrist.L",
+    "RightHip": "DEF-Thigh_1.R",
+    "RightKnee": "DEF-Knee_1.R",
+    "RightAnkle": "DEF-Foot.R",
+    "RightToe": "DEF-Toes.R",
+    "LeftHip": "DEF-Thigh_1.L",
+    "LeftKnee": "DEF-Knee_1.L",
+    "LeftAnkle": "DEF-Foot.L",
+    "LeftToe": "DEF-Toes.L"
+  },
+  "write_map": {
+    "Hips": "TORSO-Spine",
+    "Chest": "FK-Spine",
+    "Chest2": "FK-RibCage",
+    "Chest4": "FK-Chest",
+    "Neck": "FK-Neck",
+    "Head": "FK-Head",
+    "RightCollar": "FK-Shoulder.R",
+    "RightShoulder": "FK-UpperArm.R",
+    "RightElbow": "FK-Forearm.R",
+    "RightWrist": "FK-Wrist.R",
+    "LeftCollar": "FK-Shoulder.L",
+    "LeftShoulder": "FK-UpperArm.L",
+    "LeftElbow": "FK-Forearm.L",
+    "LeftWrist": "FK-Wrist.L",
+    "RightHip": "FK-Thigh.R",
+    "RightKnee": "FK-Knee.R",
+    "RightAnkle": "FK-W-Foot.R",
+    "RightToe": "FK-Toes.R",
+    "LeftHip": "FK-Thigh.L",
+    "LeftKnee": "FK-Knee.L",
+    "LeftAnkle": "FK-W-Foot.L",
+    "LeftToe": "FK-Toes.L"
+  },
+  "limb_modes": {
+    "left_arm": "IK",
+    "right_arm": "IK",
+    "left_leg": "IK",
+    "right_leg": "IK"
+  },
+  "ik_controls": {
+    "left_arm": {"target": "IK-Wrist.L", "pole": "POLE-UpperArm.L"},
+    "right_arm": {"target": "IK-Wrist.R", "pole": "POLE-UpperArm.R"},
+    "left_leg": {"target": "IK-Foot.L", "pole": "POLE-Thigh.L"},
+    "right_leg": {"target": "IK-Foot.R", "pole": "POLE-Thigh.R"}
+  },
+  "ik_mode_props": {
+    "left_arm": {"bone": "Properties", "prop": "ik_left_upperarm", "ik_when_gt": 0.5},
+    "right_arm": {"bone": "Properties", "prop": "ik_right_upperarm", "ik_when_gt": 0.5},
+    "left_leg": {"bone": "Properties", "prop": "ik_left_thigh", "ik_when_gt": 0.5},
+    "right_leg": {"bone": "Properties", "prop": "ik_right_thigh", "ik_when_gt": 0.5}
+  },
+  "rig_prop_overrides": [
+    {"bone": "Properties", "prop": "ik_spine", "value": 0.0}
+  ]
+}

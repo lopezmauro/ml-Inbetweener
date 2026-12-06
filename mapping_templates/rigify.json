@@ -1,0 +1,77 @@
+{
+  "template": "Rigify",
+  "match_bones": ["torso", "foot_ik.L", "hand_ik.L", "DEF-thigh.L"],
+  "split_deform_control": true,
+  "read_map": {
+    "Hips": "DEF-spine",
+    "Chest": "DEF-spine.001",
+    "Chest2": "DEF-spine.002",
+    "Chest4": "DEF-spine.003",
+    "Neck": "DEF-spine.004",
+    "Head": "DEF-spine.006",
+    "RightCollar": "DEF-shoulder.R",
+    "RightShoulder": "DEF-upper_arm.R",
+    "RightElbow": "DEF-forearm.R",
+    "RightWrist": "DEF-hand.R",
+    "LeftCollar": "DEF-shoulder.L",
+    "LeftShoulder": "DEF-upper_arm.L",
+    "LeftElbow": "DEF-forearm.L",
+    "LeftWrist": "DEF-hand.L",
+    "RightHip": "DEF-thigh.R",
+    "RightKnee": "DEF-shin.R",
+    "RightAnkle": "DEF-foot.R",
+    "RightToe": "DEF-toe.R",
+    "LeftHip": "DEF-thigh.L",
+    "LeftKnee": "DEF-shin.L",
+    "LeftAnkle": "DEF-foot.L",
+    "LeftToe": "DEF-toe.L"
+  },
+  "write_map": {
+    "Hips": "torso",
+    "Chest": "spine_fk.001",
+    "Chest2": "spine_fk.002",
+    "Chest4": "spine_fk.003",
+    "Neck": "neck",
+    "Head": "head",
+    "RightCollar": "shoulder.R",
+    "RightShoulder": "upper_arm_fk.R",
+    "RightElbow": "forearm_fk.R",
+    "RightWrist": "hand_fk.R",
+    "LeftCollar": "shoulder.L",
+    "LeftShoulder": "upper_arm_fk.L",
+    "LeftElbow": "forearm_fk.L",
+    "LeftWrist": "hand_fk.L",
+    "RightHip": "thigh_fk.R",
+    "RightKnee": "shin_fk.R",
+    "RightAnkle": "foot_fk.R",
+    "RightToe": "toe_ik.R",
+    "LeftHip": "thigh_fk.L",
+    "LeftKnee": "shin_fk.L",
+    "LeftAnkle": "foot_fk.L",
+    "LeftToe": "toe_ik.L"
+  },
+  "limb_modes": {
+    "left_arm": "IK",
+    "right_arm": "IK",
+    "left_leg": "IK",
+    "right_leg": "IK"
+  },
+  "ik_controls": {
+    "left_arm": {"target": "hand_ik.L", "pole": "upper_arm_ik_target.L"},
+    "right_arm": {"target": "hand_ik.R", "pole": "upper_arm_ik_target.R"},
+    "left_leg": {"target": "foot_ik.L", "pole": "thigh_ik_target.L"},
+    "right_leg": {"target": "foot_ik.R", "pole": "thigh_ik_target.R"}
+  },
+  "ik_mode_props": {
+    "left_arm": {"bone": "upper_arm_parent.L", "prop": "IK_FK", "fk_when_gt": 0.5},
+    "right_arm": {"bone": "upper_arm_parent.R", "prop": "IK_FK", "fk_when_gt": 0.5},
+    "left_leg": {"bone": "thigh_parent.L", "prop": "IK_FK", "fk_when_gt": 0.5, "fk_toe": "toe_fk.L"},
+    "right_leg": {"bone": "thigh_parent.R", "prop": "IK_FK", "fk_when_gt": 0.5, "fk_toe": "toe_fk.R"}
+  },
+  "rig_prop_overrides": [
+    {"bone": "upper_arm_parent.L", "prop": "pole_vector", "value": true, "only_if_ik": "left_arm"},
+    {"bone": "upper_arm_parent.R", "prop": "pole_vector", "value": true, "only_if_ik": "right_arm"},
+    {"bone": "thigh_parent.L", "prop": "pole_vector", "value": true, "only_if_ik": "left_leg"},
+    {"bone": "thigh_parent.R", "prop": "pole_vector", "value": true, "only_if_ik": "right_leg"}
+  ]
+}

@@ -56,6 +56,7 @@ INFERENCE_RUNTIME_FILES = (
     "math_utils.py",
     "pipeline.py",
     "retarget.py",
+    "rig_vocab_emb.npz",
     "sampler.py",
     "style_controls.py",
     "worker.py",
@@ -291,6 +292,12 @@ def build_blender_zip(
         inf_dst.mkdir(parents=True, exist_ok=True)
         for fname in INFERENCE_RUNTIME_FILES:
             shutil.copy2(ROOT_DIR / "inference" / fname, inf_dst / fname)
+        tmpl_src = ROOT_DIR / "mapping_templates"
+        if tmpl_src.is_dir():
+            tmpl_dst = stage / "mapping_templates"
+            tmpl_dst.mkdir(parents=True, exist_ok=True)
+            for jf in sorted(tmpl_src.glob("*.json")):
+                shutil.copy2(jf, tmpl_dst / jf.name)
 
         # 4. Self-contained ONNX model bundle + reference skeleton BVH.
         model_dst = stage / "model"
@@ -430,6 +437,12 @@ def build_maya_zip(
         inf_dst.mkdir(parents=True, exist_ok=True)
         for fname in INFERENCE_RUNTIME_FILES:
             shutil.copy2(ROOT_DIR / "inference" / fname, inf_dst / fname)
+        tmpl_src = ROOT_DIR / "mapping_templates"
+        if tmpl_src.is_dir():
+            tmpl_dst = stage / "mapping_templates"
+            tmpl_dst.mkdir(parents=True, exist_ok=True)
+            for jf in sorted(tmpl_src.glob("*.json")):
+                shutil.copy2(jf, tmpl_dst / jf.name)
 
         # 5. Shared self-contained ONNX model bundle.
         model_dst = stage / "model"
