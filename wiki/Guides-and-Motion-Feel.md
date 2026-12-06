@@ -9,7 +9,7 @@ Use the **Guides** tab to direct *where* limbs and the character travel in 3D sp
 > Toggle real-time 3D viewport guides on or off anytime from the Sticky Footer: click the **eye icon** in Blender or the **`Guides`** toggle button in Maya (manages the click-through `ML_Inbetweener_Guides_GRP` node without touching your Undo stack).
 
 <p align="center">
-  <img src="media/ui_guides_handles_and_path.png" width="640" alt="Guides tab highlighting 3D Effector Handles, Floor Path Curve with Timing Markers and live speed feedback, and Viewport Guides toggle">
+  <img src="media/ui_guides_handles_and_path.png" width="100%" alt="Blender and Maya side-by-side: Guides tab highlighting 3D Effector Handles, Floor Path Curve with Timing Markers, and Viewport Guides toggle">
 </p>
 
 ---
@@ -130,7 +130,7 @@ Ready-to-drop Markdown:
 The **Feel** tab gives you continuous, speed-residualized control over how the character performs the motion across a **12-dimensional kinematic style space**—no discrete style IDs required.
 
 <p align="center">
-  <img src="media/ui_feel_presets_and_keys.png" width="640" alt="Feel tab highlighting Curated Presets, Animated Feel Curve toolbar, Primary Feel Axes with keyframe buttons, and Advanced Feel Axes">
+  <img src="media/ui_feel_presets_and_keys.png" width="100%" alt="Blender and Maya side-by-side: Feel tab highlighting Curated Presets, Animated Feel keyframing, Primary Feel Axes, and Advanced Feel Axes">
 </p>
 
 ### Presets, Pinning & `Auto All`

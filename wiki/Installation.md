@@ -99,7 +99,7 @@ Ready-to-drop Markdown:
 Both Blender and Maya let you choose the inference device under **Settings -> Engine & Model**:
 
 <p align="center">
-  <img src="media/ui_settings_engine_and_solver.png" width="640" alt="Settings tab highlighting Solver & Post-Process, Worker Device, Bundled ONNX Engine, and live worker badge">
+  <img src="media/ui_settings_engine_and_solver.png" width="100%" alt="Blender and Maya side-by-side: Settings tab highlighting Solver & Post-Process, Worker Device, Bundled ONNX Engine, and live worker badge">
 </p>
 
 - **`Auto (GPU)`** *(default)* — Uses **`DmlExecutionProvider` (DirectML)** for bundled ONNX models on NVIDIA, AMD, and Intel Windows GPUs, or **CUDA** when running raw PyTorch `.pt` checkpoints in developer mode, automatically falling back to **CPU** if no GPU provider is available.

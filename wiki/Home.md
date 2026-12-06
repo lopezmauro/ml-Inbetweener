@@ -45,7 +45,7 @@ Ready-to-drop Markdown:
 Both plugins talk to the exact same persistent warm inference worker (`inference/worker.py`) and mirror the same **6-tab layout + persistent Sticky Footer**:
 
 <p align="center">
-  <img src="media/ui_overview_poses_footer.png" width="640" alt="ML Motion Inbetweener 6-tab workspace and persistent sticky footer">
+  <img src="media/ui_overview_poses_footer.png" width="100%" alt="Blender and Maya side-by-side: 6-tab workspace and persistent sticky footer">
 </p>
 
 | Tab / Area | Purpose |

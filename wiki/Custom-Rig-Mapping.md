@@ -23,7 +23,7 @@ When you click **`Auto-Map`**, the engine combines two paths:
 ## Step-by-Step Setup
 
 <p align="center">
-  <img src="media/ui_mapping_automap_and_ik.png" width="650" alt="Mapping tab highlighting Target Rig Auto-Map, Calibration Health Badge, Retargeting options, and IK Legs slots">
+  <img src="media/ui_mapping_automap_and_ik.png" width="100%" alt="Blender and Maya side-by-side: Mapping tab highlighting Target Rig Auto-Map, Calibration Health Badge, Retargeting options, and IK Legs slots">
 </p>
 
 ### 1. Pick Your Target Rig
