@@ -414,6 +414,13 @@ def run_inference_request(
             waypoint_poses=waypoint_roots,
             path_dist_override_m=curve_dist_m,
         )
+        if isinstance(path_curve, dict):
+            extra_hold = max(0, int(path_curve.get("extra_hold_frames", 0)))
+            min_marker_f = max(0, int(path_curve.get("min_frames_for_markers", 0)))
+            if extra_hold > 0:
+                num_frames = min(max_total_frames, num_frames + extra_hold)
+            if min_marker_f > 0:
+                num_frames = min(max_total_frames, max(num_frames, min_marker_f))
 
     path_points = [start_root] + waypoint_roots + [end_root]
     path_dist_m = (
