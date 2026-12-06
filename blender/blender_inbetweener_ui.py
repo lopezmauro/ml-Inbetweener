@@ -1264,8 +1264,379 @@ def _validate_target_rig_mapping(s) -> dict:
     return out
 
 
+def _get_mapping_template_dirs(s=None) -> list:
+    """Returns candidate directories containing ``mapping_templates/*.json`` presets."""
+    dirs = [_ADDON_DIR / "mapping_templates", _REPO_ROOT / "mapping_templates"]
+    if s is not None and getattr(s, "project_dir", ""):
+        dirs.append(Path(s.project_dir) / "mapping_templates")
+    out = []
+    seen = set()
+    for d in dirs:
+        key = str(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def _build_blender_rig_descriptor(arm_obj) -> dict:
+    """Inspects Blender Armature hierarchy, rest transforms, mesh vertex groups, UI visibility, and constraints."""
+    rest_pos, _ = _collect_rig_rest_transforms_bvh(arm_obj, use_current_pose=False)
+    bone_names = [b.name for b in arm_obj.data.bones]
+    bset = set(bone_names)
+    parents = {b.name: (b.parent.name if b.parent is not None else "") for b in arm_obj.data.bones}
+    deform_bones = [b.name for b in arm_obj.data.bones if b.use_deform]
+    def_set = set(deform_bones)
+
+    # Identify bones actively referenced by scene mesh vertex groups bound to this armature.
+    vgroup_set = set()
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        bound = any(m.type == "ARMATURE" and m.object == arm_obj for m in obj.modifiers)
+        if not bound:
+            continue
+        for vg in obj.vertex_groups:
+            if vg.name in def_set:
+                vgroup_set.add(vg.name)
+
+    has_collections = hasattr(arm_obj.data, "collections")
+    drive_types = {"COPY_TRANSFORMS", "COPY_ROTATION", "IK", "ARMATURE", "DAMPED_TRACK", "STRETCH_TO"}
+    visible_free_controls = []
+    control_info = {}
+    constraints = {}
+
+    for pb in arm_obj.pose.bones:
+        b = pb.bone
+        if has_collections:
+            colls = getattr(b, "collections", ())
+            vis_coll = any(c.is_visible for c in colls) if len(colls) > 0 else True
+        else:
+            vis_coll = any(b.layers[i] and arm_obj.data.layers[i] for i in range(32))
+        is_visible = bool(vis_coll and (not b.hide))
+        free_loc = (not all(pb.lock_location)) and (not b.use_connect)
+        free_rot = not all(pb.lock_rotation)
+        has_shape = pb.custom_shape is not None
+
+        c_list = []
+        is_driven = False
+        for c in pb.constraints:
+            if getattr(c, "target", None) != arm_obj:
+                continue
+            ctype = str(c.type).upper()
+            infl = float(getattr(c, "influence", 1.0))
+            muted = bool(getattr(c, "mute", False))
+            sub = str(getattr(c, "subtarget", "") or "")
+            pole = str(getattr(c, "pole_subtarget", "") or "")
+            c_list.append({
+                "type": ctype,
+                "subtarget": sub if sub in bset else "",
+                "pole_subtarget": pole if pole in bset else "",
+                "influence": infl,
+                "mute": muted,
+            })
+            if (not muted) and infl > 0.5 and ctype in drive_types:
+                is_driven = True
+        if c_list:
+            constraints[pb.name] = c_list
+
+        control_info[pb.name] = {
+            "visible": is_visible,
+            "free_loc": free_loc,
+            "free_rot": free_rot,
+            "has_shape": has_shape,
+            "driven": is_driven,
+        }
+        if is_visible and (free_loc or free_rot) and (not is_driven):
+            visible_free_controls.append(pb.name)
+
+    return {
+        "bone_names": bone_names,
+        "parents": parents,
+        "rest_pos_m": rest_pos,
+        "deform_bones": deform_bones,
+        "vertex_group_bones": [b for b in deform_bones if b in vgroup_set],
+        "visible_free_controls": visible_free_controls,
+        "control_info": control_info,
+        "constraints": constraints,
+        "ik_props": _collect_rig_ik_props(arm_obj),
+    }
+
+
+def _probe_control_rig_sensitivity(context, arm_obj, profile: dict, rig_desc: dict) -> dict:
+    """Empirically verifies & refines live IK/FK/Core controls via fast non-destructive micro-nudges."""
+    if not profile.get("split_deform_control"):
+        return profile
+    read_map = profile.get("read_map", {})
+    write_map = dict(profile.get("write_map", {}))
+    limb_modes = dict(profile.get("limb_modes", {}))
+    ik_controls = {k: dict(v) for k, v in profile.get("ik_controls", {}).items()}
+    free_ctrls_all = list(rig_desc.get("visible_free_controls", ()))
+    ctrl_info = rig_desc.get("control_info", {})
+    rest_pos = rig_desc.get("rest_pos_m", {})
+    if not read_map or not free_ctrls_all:
+        return profile
+
+    rt = _get_retarget_module()
+    # Focus probing on clickable body controls (prefer custom widget shapes when present, skip tweak/helper bones).
+    shaped = [c for c in free_ctrls_all if ctrl_info.get(c, {}).get("has_shape")]
+    base_ctrls = shaped if len(shaped) >= 8 else free_ctrls_all
+    free_ctrls = []
+    for c in base_ctrls:
+        sc, fl = rt.score_bone_name_roles(c)
+        if not rt._is_ignored_bone(c, sc, fl):
+            free_ctrls.append(c)
+    if len(free_ctrls) < 8:
+        free_ctrls = list(base_ctrls)
+    # Mute expensive mesh modifiers during probing so view_layer.update() stays fast even on 2k-bone rigs.
+    muted_mods = []
+    heavy_types = {"SUBSURF", "MULTIRES", "CLOTH", "SOFT_BODY", "SOLIDIFY", "BEVEL", "DISPLACE"}
+    for obj in bpy.data.objects:
+        if obj.type != "MESH":
+            continue
+        if any(m.type == "ARMATURE" and m.object == arm_obj for m in obj.modifiers):
+            for m in obj.modifiers:
+                if m.type in heavy_types and m.show_viewport:
+                    muted_mods.append((m, True))
+                    m.show_viewport = False
+
+    prev_action = arm_obj.animation_data.action if arm_obj.animation_data is not None else None
+    saved_pose = {}
+    for pb in arm_obj.pose.bones:
+        saved_pose[pb.name] = (
+            pb.location.copy(),
+            pb.rotation_mode,
+            pb.rotation_quaternion.copy(),
+            pb.rotation_euler.copy(),
+            tuple(pb.rotation_axis_angle),
+            pb.scale.copy(),
+        )
+
+    tracked_deform = list({b for b in read_map.values() if b in arm_obj.pose.bones})
+
+    def _snapshot_deform():
+        pos_d = {}
+        rot_d = {}
+        mw = arm_obj.matrix_world
+        for bn in tracked_deform:
+            m = mw @ arm_obj.pose.bones[bn].matrix
+            pos_d[bn] = m.translation.copy()
+            rot_d[bn] = m.to_3x3().normalized()
+        return pos_d, rot_d
+
+    def _rot_deg(r1, r2) -> float:
+        d = r1.transposed() @ r2
+        tr = max(-1.0, min(3.0, float(d[0][0] + d[1][1] + d[2][2])))
+        return math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr - 1.0)))))
+
+    def _nudge_loc(ctrl_name: str, delta_m: float = 0.05):
+        pb = arm_obj.pose.bones.get(ctrl_name)
+        if pb is None:
+            return {}, {}
+        orig = pb.location.copy()
+        pb.location = orig + Vector((delta_m, delta_m, delta_m))
+        context.view_layer.update()
+        p_after, r_after = _snapshot_deform()
+        pb.location = orig
+        return p_after, r_after
+
+    def _nudge_rot(ctrl_name: str, delta_rad: float = 0.16):
+        pb = arm_obj.pose.bones.get(ctrl_name)
+        if pb is None:
+            return {}, {}
+        mode = pb.rotation_mode
+        orig_q = pb.rotation_quaternion.copy()
+        orig_e = pb.rotation_euler.copy()
+        orig_aa = tuple(pb.rotation_axis_angle)
+        dq = Quaternion((1.0, 0.0, 0.0), delta_rad) @ Quaternion((0.0, 0.0, 1.0), delta_rad * 0.7)
+        if mode == "QUATERNION":
+            pb.rotation_quaternion = (orig_q @ dq).normalized()
+        elif mode == "AXIS_ANGLE":
+            pb.rotation_axis_angle = (delta_rad, 1.0, 0.0, 0.0)
+        else:
+            pb.rotation_euler = (orig_e[0] + delta_rad, orig_e[1] + delta_rad * 0.5, orig_e[2] + delta_rad * 0.5)
+        context.view_layer.update()
+        p_after, r_after = _snapshot_deform()
+        pb.rotation_quaternion = orig_q
+        pb.rotation_euler = orig_e
+        pb.rotation_axis_angle = orig_aa
+        return p_after, r_after
+
+    def _dist_m(b1: str, b2: str) -> float:
+        if b1 in rest_pos and b2 in rest_pos:
+            return float(np.linalg.norm(np.asarray(rest_pos[b1]) - np.asarray(rest_pos[b2])))
+        return 999.0
+
+    try:
+        if arm_obj.animation_data is not None:
+            arm_obj.animation_data.action = None
+        for pb in arm_obj.pose.bones:
+            pb.location = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.rotation_euler = (0.0, 0.0, 0.0)
+            pb.scale = (1.0, 1.0, 1.0)
+        context.view_layer.update()
+        base_pos, base_rot = _snapshot_deform()
+
+        # 1. Verify Hips write control moves Hips deform bone (prefer main COG/torso control over sub-tweaks)!
+        hips_def = read_map.get("Hips", "")
+        if hips_def in base_pos:
+            cur_hw = write_map.get("Hips", "")
+            cand_hips = [cur_hw] if (cur_hw and cur_hw in free_ctrls) else []
+            extra_h = sorted(
+                [c for c in free_ctrls if c != cur_hw and ctrl_info.get(c, {}).get("free_loc") and rt._side_of_name(c) is None],
+                key=lambda c: _dist_m(c, hips_def),
+            )[:4]
+            for c in cand_hips + extra_h:
+                pa, _ = _nudge_loc(c, 0.05)
+                if hips_def in pa and (pa[hips_def] - base_pos[hips_def]).length > 0.02:
+                    write_map["Hips"] = c
+                    break
+
+        # 2. Verify each limb's live IK vs FK mode + IK target + Pole vector!
+        for limb, (root_j, mid_j, end_j, _) in rt.LIMB_CHAINS.items():
+            side_lbl = "left" if limb.startswith("left") else "right"
+            root_d, mid_d, end_d = read_map.get(root_j, ""), read_map.get(mid_j, ""), read_map.get(end_j, "")
+            if not (root_d in base_pos and mid_d in base_pos and end_d in base_pos):
+                continue
+
+            # Candidate IK targets: current guess (if valid widget control) + closest 3 same-side free_loc controls near end_d.
+            cur_ik = ik_controls.get(limb, {}).get("target", "")
+            ik_cands = [cur_ik] if (cur_ik and cur_ik in free_ctrls) else []
+            nearby_ik = sorted(
+                [
+                    c for c in free_ctrls
+                    if c != cur_ik and ctrl_info.get(c, {}).get("free_loc")
+                    and rt._side_of_name(c) == side_lbl
+                    and _dist_m(c, end_d) < 0.35
+                ],
+                key=lambda c: _dist_m(c, end_d),
+            )[:3]
+            found_live_ik = ""
+            for c in ik_cands + nearby_ik:
+                pa, ra = _nudge_loc(c, 0.06)
+                if end_d not in pa or mid_d not in ra:
+                    continue
+                d_end = (pa[end_d] - base_pos[end_d]).length
+                d_mid_ang = _rot_deg(base_rot[mid_d], ra[mid_d])
+                d_root_ang = _rot_deg(base_rot[root_d], ra[root_d])
+                # An active IK target translates the end effector AND bends the limb (root/mid rotate!).
+                if d_end > 0.015 and (d_mid_ang > 0.4 or d_root_ang > 0.4):
+                    found_live_ik = c
+                    break
+
+            if found_live_ik:
+                limb_modes[limb] = "IK"
+                ik_controls[limb]["target"] = found_live_ik
+                # If no pole vector was found yet, probe nearby floating controls to discover an active pole.
+                cur_pole = ik_controls.get(limb, {}).get("pole", "")
+                if not cur_pole:
+                    nearby_poles = sorted(
+                        [
+                            c for c in free_ctrls
+                            if c != found_live_ik
+                            and ctrl_info.get(c, {}).get("free_loc")
+                            and rt._side_of_name(c) == side_lbl
+                            and _dist_m(c, mid_d) < 1.0
+                        ],
+                        key=lambda c: _dist_m(c, mid_d),
+                    )[:4]
+                    for pc in nearby_poles:
+                        pa, ra = _nudge_loc(pc, 0.12)
+                        if mid_d not in pa or end_d not in pa:
+                            continue
+                        d_mid_p = (pa[mid_d] - base_pos[mid_d]).length
+                        d_end_p = (pa[end_d] - base_pos[end_d]).length
+                        d_root_r = _rot_deg(base_rot[root_d], ra[root_d])
+                        if (d_mid_p > 0.004 or d_root_r > 0.8) and d_end_p < 0.015:
+                            ik_controls[limb]["pole"] = pc
+                            break
+            else:
+                # Test if FK root control actually rotates the limb -> confirms live FK mode!
+                cur_fk_r = write_map.get(root_j, "")
+                fk_cands = [cur_fk_r] if cur_fk_r else []
+                fk_cands += sorted(
+                    [
+                        c for c in free_ctrls
+                        if c != cur_fk_r and ctrl_info.get(c, {}).get("free_rot")
+                        and rt._side_of_name(c) == side_lbl
+                        and _dist_m(c, root_d) < 0.25
+                    ],
+                    key=lambda c: _dist_m(c, root_d),
+                )[:2]
+                for fc in fk_cands:
+                    _, ra = _nudge_rot(fc, 0.16)
+                    if root_d in ra and _rot_deg(base_rot[root_d], ra[root_d]) > 2.5:
+                        limb_modes[limb] = "FK"
+                        write_map[root_j] = fc
+                        break
+
+        # 3. Verify Head & top Chest FK controls actually rotate their deform bones!
+        for cslot in ("Head", "Chest4", "Chest"):
+            def_b = read_map.get(cslot, "")
+            if def_b not in base_rot:
+                continue
+            cur_w = write_map.get(cslot, "")
+            cands = [cur_w] if (cur_w and cur_w in free_ctrls) else []
+            cands += sorted(
+                [
+                    c for c in free_ctrls
+                    if c != cur_w and c != write_map.get("Hips", "")
+                    and ctrl_info.get(c, {}).get("free_rot")
+                    and rt._side_of_name(c) is None
+                    and _dist_m(c, def_b) < 0.30
+                ],
+                key=lambda c: _dist_m(c, def_b),
+            )[:3]
+            for cc in cands:
+                _, ra = _nudge_rot(cc, 0.16)
+                if def_b in ra and _rot_deg(base_rot[def_b], ra[def_b]) > 2.0:
+                    write_map[cslot] = cc
+                    break
+    finally:
+        for bn, (loc, rmode, rq, re, raa, sc) in saved_pose.items():
+            pb = arm_obj.pose.bones.get(bn)
+            if pb is not None:
+                pb.location = loc
+                pb.rotation_mode = rmode
+                pb.rotation_quaternion = rq
+                pb.rotation_euler = re
+                pb.rotation_axis_angle = raa
+                pb.scale = sc
+        if arm_obj.animation_data is not None:
+            arm_obj.animation_data.action = prev_action
+        for m, prev in muted_mods:
+            try:
+                m.show_viewport = prev
+            except Exception:
+                pass
+        context.view_layer.update()
+
+    out = dict(profile)
+    out["write_map"] = write_map
+    out["limb_modes"] = limb_modes
+    out["ik_controls"] = ik_controls
+    return out
+
+
+def _run_automatic_rig_mapping(context, arm_obj, s) -> dict:
+    """Runs generic semantic + 3D geometry + UI-freedom auto-mapping + micro-nudge verification."""
+    rt = _get_retarget_module(s)
+    rig_desc = _build_blender_rig_descriptor(arm_obj)
+    profile = rt.auto_map_rig(
+        rig_desc["bone_names"],
+        deform_bones=rig_desc["deform_bones"],
+        ik_props=rig_desc["ik_props"],
+        rig_descriptor=rig_desc,
+    )
+    if profile.get("split_deform_control"):
+        profile = _probe_control_rig_sensitivity(context, arm_obj, profile, rig_desc)
+    _apply_mapping_profile_to_settings(s, profile)
+    return _calibrate_target_rig_from_settings(s)
+
+
 def _on_target_rig_update(self, context):
-    """Auto-maps a newly picked Target Rig when its mapping table is empty."""
+    """Checks for a saved template match (prompting the user) or runs automatic detection immediately."""
     arm = self.target_rig
     if arm is None or arm.type != "ARMATURE":
         self.mapping_status = "Assign a Target Rig"
@@ -1275,15 +1646,26 @@ def _on_target_rig_update(self, context):
     self.map_show_core = False
     self.map_show_arms = False
     self.map_show_legs = False
+
     rt = _get_retarget_module(self)
-    deform_names = [b.name for b in arm.data.bones if b.use_deform]
-    profile = rt.auto_map_rig(
+    matches = rt.find_matching_templates(
         [b.name for b in arm.data.bones],
-        deform_bones=deform_names,
+        _get_mapping_template_dirs(self),
         ik_props=_collect_rig_ik_props(arm),
     )
-    _apply_mapping_profile_to_settings(self, profile)
-    _calibrate_target_rig_from_settings(self)
+    if matches and (not getattr(bpy.app, "background", False)):
+        # Blender disallows invoke_props_dialog directly inside an update callback; defer via a 0s one-shot timer.
+        def _prompt_template_choice():
+            try:
+                bpy.ops.inbetweener.auto_map_rig("INVOKE_DEFAULT")
+            except Exception:
+                pass
+            return None
+        bpy.app.timers.register(_prompt_template_choice, first_interval=0.01)
+        self.mapping_status = f"Template match: {matches[0]['name']} (choose in prompt)"
+        return
+
+    _run_automatic_rig_mapping(context, arm, self)
 
 
 def _bvh_rt_to_bl_world_mat(rot_bvh, pos_bvh=None) -> Matrix:
@@ -3795,8 +4177,53 @@ class INBTW_OT_CaptureTargetPose(bpy.types.Operator):
 
 class INBTW_OT_AutoMapRig(bpy.types.Operator):
     bl_idname = "inbetweener.auto_map_rig"
-    bl_label = "Auto-Map"
-    bl_description = "Detect rig template (Rigify, CloudRig, Unreal, KayKit, Mixamo, Generic) and auto-fill bone mappings"
+    bl_label = "Auto-Map Target Rig"
+    bl_description = "Map Target Rig bones automatically (or load a matching saved template from mapping_templates/)"
+
+    map_choice: bpy.props.EnumProperty(
+        name="Mapping Method",
+        items=[
+            ("AUTO", "Detect Automatically", "Run generic semantic + 3D geometry + UI control detection & micro-nudge verification"),
+            ("TEMPLATE", "Use Saved Template", "Load the matching JSON preset from mapping_templates/"),
+        ],
+        default="AUTO",
+        options={"HIDDEN"},
+    )
+    force_auto: bpy.props.BoolProperty(default=False, options={"HIDDEN"})
+    _pending_match: dict = {}
+
+    def invoke(self, context, event):
+        s = context.scene.inbetweener_settings
+        arm = s.target_rig
+        if arm is None or arm.type != "ARMATURE":
+            self.report({"ERROR"}, "Please select a Target Rig armature first.")
+            return {"CANCELLED"}
+        self._pending_match = {}
+        if not self.force_auto:
+            rt = _get_retarget_module(s)
+            matches = rt.find_matching_templates(
+                [b.name for b in arm.data.bones],
+                _get_mapping_template_dirs(s),
+                ik_props=_collect_rig_ik_props(arm),
+            )
+            if matches:
+                self._pending_match = matches[0]
+                self.map_choice = "AUTO"
+                return context.window_manager.invoke_props_dialog(self, width=420)
+        self.map_choice = "AUTO"
+        return self.execute(context)
+
+    def draw(self, context):
+        layout = self.layout
+        m = self._pending_match
+        if m:
+            layout.label(
+                text=f"Saved template found: '{m['name']}' ({m['match_pct']}% bone match)",
+                icon="PRESET",
+            )
+            box = layout.box()
+            box.label(text="Choose how to map this Target Rig:", icon="CON_ARMATURE")
+            layout.prop(self, "map_choice", expand=True)
 
     def execute(self, context):
         s = context.scene.inbetweener_settings
@@ -3804,15 +4231,29 @@ class INBTW_OT_AutoMapRig(bpy.types.Operator):
         if arm is None or arm.type != "ARMATURE":
             self.report({"ERROR"}, "Please select a Target Rig armature first.")
             return {"CANCELLED"}
-        rt = _get_retarget_module(s)
-        deform_names = [b.name for b in arm.data.bones if b.use_deform]
-        profile = rt.auto_map_rig(
-            [b.name for b in arm.data.bones],
-            deform_bones=deform_names,
-            ik_props=_collect_rig_ik_props(arm),
-        )
-        _apply_mapping_profile_to_settings(s, profile)
-        calib = _calibrate_target_rig_from_settings(s)
+
+        if self.map_choice == "TEMPLATE":
+            match = self._pending_match
+            if not match:
+                rt = _get_retarget_module(s)
+                matches = rt.find_matching_templates(
+                    [b.name for b in arm.data.bones],
+                    _get_mapping_template_dirs(s),
+                    ik_props=_collect_rig_ik_props(arm),
+                )
+                match = matches[0] if matches else {}
+            if match:
+                _apply_mapping_profile_to_settings(s, match["profile"])
+                calib = _calibrate_target_rig_from_settings(s)
+                self._pending_match = {}
+                self.report(
+                    {"INFO"},
+                    f"Loaded template '{calib['template']}' ({calib['mapped_count']}/23, {calib['leg_scale']:.2f}x)",
+                )
+                return {"FINISHED"}
+
+        self._pending_match = {}
+        calib = _run_automatic_rig_mapping(context, arm, s)
         self.report({"INFO"}, f"Auto-mapped {calib['template']} ({calib['mapped_count']}/23, {calib['leg_scale']:.2f}x)")
         return {"FINISHED"}
 

@@ -15,9 +15,12 @@ Key capabilities:
   4. Target -> Canonical pose conversion (for bidirectional / single-rig timeline posing).
 """
 
+import json
 import math
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+from collections import deque
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from inference.foot_ik import _rotation_between_vectors, apply_foot_lock_ik
@@ -162,19 +165,213 @@ def _angle_between_deg(v1: np.ndarray, v2: np.ndarray) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Auto-Mapper (Template detection + Generic humanoid heuristics)
+# Template Discovery & Loading (mapping_templates/*.json)
 # ---------------------------------------------------------------------------
 
+def _filter_existing(mapping: Dict[str, str], bone_set: set) -> Dict[str, str]:
+    return {k: v for k, v in mapping.items() if v and v in bone_set}
+
+
+def load_mapping_template(
+    template_data: dict,
+    bone_names: Sequence[str],
+    ik_props: Optional[Dict[str, Dict[str, float]]] = None,
+) -> dict:
+    """Hydrates a JSON template dict against ``bone_names`` and live rig ``ik_props``."""
+    bset = set(bone_names)
+    read_map = _filter_existing(dict(template_data.get("read_map", {})), bset)
+    write_map = _filter_existing(dict(template_data.get("write_map", read_map)), bset)
+    limb_modes = {
+        limb: ("IK" if str(template_data.get("limb_modes", {}).get(limb, "FK")).upper() == "IK" else "FK")
+        for limb in LIMB_CHAINS
+    }
+    raw_ik = template_data.get("ik_controls", {})
+    ik_controls = {}
+    for limb in LIMB_CHAINS:
+        ctl = raw_ik.get(limb, {})
+        tgt = str(ctl.get("target", ""))
+        pol = str(ctl.get("pole", ""))
+        ik_controls[limb] = {
+            "target": tgt if tgt in bset else "",
+            "pole": pol if pol in bset else "",
+        }
+
+    # Resolve optional rig custom-property IK/FK switches (e.g., Rigify IK_FK, CloudRig ik_*).
+    for limb, spec in template_data.get("ik_mode_props", {}).items():
+        if limb not in limb_modes or not ik_props:
+            continue
+        pbone = str(spec.get("bone", ""))
+        pkey = str(spec.get("prop", ""))
+        if pbone in ik_props and pkey in ik_props[pbone]:
+            val = float(ik_props[pbone][pkey])
+            if "fk_when_gt" in spec:
+                limb_modes[limb] = "FK" if val > float(spec["fk_when_gt"]) else "IK"
+            elif "ik_when_gt" in spec:
+                limb_modes[limb] = "IK" if val > float(spec["ik_when_gt"]) else "FK"
+        if limb_modes[limb] == "FK" and spec.get("fk_toe") and spec["fk_toe"] in bset:
+            toe_slot = "LeftToe" if limb == "left_leg" else "RightToe"
+            write_map[toe_slot] = str(spec["fk_toe"])
+
+    rig_prop_overrides = []
+    for ov in template_data.get("rig_prop_overrides", []):
+        pbone = str(ov.get("bone", ""))
+        if pbone not in bset:
+            continue
+        only_ik = ov.get("only_if_ik")
+        if only_ik and limb_modes.get(str(only_ik)) != "IK":
+            continue
+        rig_prop_overrides.append({
+            "bone": pbone,
+            "prop": str(ov.get("prop", "")),
+            "value": ov.get("value"),
+        })
+
+    return {
+        "template": str(template_data.get("template", "Template")),
+        "split_deform_control": bool(template_data.get("split_deform_control", False)),
+        "read_map": read_map,
+        "write_map": write_map,
+        "limb_modes": limb_modes,
+        "ik_controls": ik_controls,
+        "rig_prop_overrides": rig_prop_overrides,
+    }
+
+
+def find_matching_templates(
+    bone_names: Sequence[str],
+    template_dirs: Sequence[Path],
+    ik_props: Optional[Dict[str, Dict[str, float]]] = None,
+    min_overlap: float = 0.85,
+) -> List[dict]:
+    """Scans ``mapping_templates/*.json`` and returns matching templates sorted by confidence."""
+    bset = set(bone_names)
+    if not bset:
+        return []
+    matches: List[dict] = []
+    seen_paths = set()
+    for tdir in template_dirs:
+        pdir = Path(tdir)
+        if not pdir.is_dir():
+            continue
+        for jf in sorted(pdir.glob("*.json")):
+            rpath = str(jf.resolve())
+            if rpath in seen_paths:
+                continue
+            seen_paths.add(rpath)
+            try:
+                raw = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict) or not raw.get("read_map"):
+                continue
+
+            match_bones = raw.get("match_bones")
+            if isinstance(match_bones, list) and match_bones:
+                if not set(match_bones).issubset(bset):
+                    continue
+
+            ref_bones = set(raw.get("read_map", {}).values())
+            if raw.get("split_deform_control"):
+                ref_bones.update(raw.get("write_map", {}).values())
+            for ctl in raw.get("ik_controls", {}).values():
+                if ctl.get("target"):
+                    ref_bones.add(ctl["target"])
+            ref_bones = {b for b in ref_bones if b}
+            if not ref_bones:
+                continue
+            overlap = len(ref_bones & bset) / float(len(ref_bones))
+            if overlap < float(min_overlap):
+                continue
+
+            profile = load_mapping_template(raw, bone_names, ik_props=ik_props)
+            matches.append({
+                "name": profile["template"],
+                "path": rpath,
+                "match_pct": int(round(overlap * 100.0)),
+                "overlap": overlap,
+                "profile": profile,
+            })
+    matches.sort(key=lambda m: (m["overlap"], len(m["profile"]["read_map"])), reverse=True)
+    return matches
+
+
+# ---------------------------------------------------------------------------
+# Semantic Bone Name Scorer (Precomputed E5 Table + Character N-Gram Fallback)
+# ---------------------------------------------------------------------------
+
+_VOCAB_CACHE: Optional[dict] = None
+
+_RIG_PREFIX_TOKENS: Set[str] = {
+    "def", "fk", "ik", "mstr", "master", "ctrl", "ctl", "con", "org", "mch", "mech",
+    "jnt", "joint", "bn", "bone", "skn", "skin", "rig", "bip", "bip01", "bip001",
+    "mixamorig", "mixamorig1", "cc", "base", "valvebiped", "b", "c", "j", "w",
+}
+
+
+def _load_rig_vocab_emb() -> Optional[dict]:
+    """Lazily loads ``inference/rig_vocab_emb.npz`` into memory (pure NumPy)."""
+    global _VOCAB_CACHE
+    if _VOCAB_CACHE is not None:
+        return _VOCAB_CACHE
+    npz_path = Path(__file__).with_name("rig_vocab_emb.npz")
+    if not npz_path.exists():
+        return None
+    data = np.load(npz_path, allow_pickle=False)
+    vocab = [str(x) for x in data["vocab"].tolist()]
+    roles = [str(x) for x in data["roles"].tolist()]
+    role_sim = data["role_sim"].astype(np.float32)
+    ngram_index: Dict[str, List[int]] = {}
+    vocab_ngram_lens: List[int] = []
+    for v_idx, w in enumerate(vocab):
+        ngs = _char_ngrams(w)
+        vocab_ngram_lens.append(len(ngs))
+        for ng in ngs:
+            ngram_index.setdefault(ng, []).append(v_idx)
+    _VOCAB_CACHE = {
+        "vocab": vocab,
+        "vocab_index": {w: i for i, w in enumerate(vocab)},
+        "ngram_index": ngram_index,
+        "vocab_ngram_lens": vocab_ngram_lens,
+        "ngram_cache": {},
+        "roles": roles,
+        "role_to_idx": {r: i for i, r in enumerate(roles)},
+        "role_sim": role_sim,
+    }
+    return _VOCAB_CACHE
+
+
+def _char_ngrams(token: str, ns: Tuple[int, ...] = (3, 4)) -> Set[str]:
+    padded = f"^{token.lower()}$"
+    out: Set[str] = set()
+    for n in ns:
+        if len(padded) >= n:
+            for i in range(len(padded) - n + 1):
+                out.add(padded[i : i + n])
+    if not out:
+        out.add(padded)
+    return out
+
+
 def _side_of_name(name: str) -> Optional[str]:
-    """Detects 'left' or 'right' token in a bone name without false positives like 'pelvis' or 'collar'."""
+    """Detects multilingual Left/Right side token without false positives like 'pelvis' or 'collar'."""
+    if "左" in name and "右" not in name:
+        return "left"
+    if "右" in name and "左" not in name:
+        return "right"
+
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1_\2", name)
+    parts = [p.lower() for p in re.split(r"[._\-\s:/\\]+", spaced) if p]
+    left_exact = {"l", "left", "lf", "lt", "izq", "izquierda", "gauche", "links", "esq", "esquerda", "sx", "sinistra", "hidari"}
+    right_exact = {"r", "right", "rt", "rg", "der", "derecha", "droite", "rechts", "dir", "direita", "dx", "destra", "migi"}
+
+    has_l = any(p in left_exact or re.fullmatch(r"(left|izq|links)\d*", p) for p in parts)
+    has_r = any(p in right_exact or re.fullmatch(r"(right|der|rechts)\d*", p) for p in parts)
+    if has_l and not has_r:
+        return "left"
+    if has_r and not has_l:
+        return "right"
+
     low = name.lower()
-    # Explicit dot/underscore/dash side suffixes or prefixes.
-    if re.search(r"(^|[._\-\s:])(l|left)([._\-\s:\d]|$)", low):
-        if not re.search(r"(^|[._\-\s:])(r|right)([._\-\s:\d]|$)", low):
-            return "left"
-    if re.search(r"(^|[._\-\s:])(r|right)([._\-\s:\d]|$)", low):
-        if not re.search(r"(^|[._\-\s:])(l|left)([._\-\s:\d]|$)", low):
-            return "right"
     if "left" in low and "right" not in low:
         return "left"
     if "right" in low and "left" not in low:
@@ -182,408 +379,816 @@ def _side_of_name(name: str) -> Optional[str]:
     return None
 
 
-def _is_ignored_bone(name: str) -> bool:
+def _tokenize_bone_name(name: str) -> Tuple[List[str], Dict[str, bool]]:
+    """Splits a bone name into semantic tokens (with compound joins) plus rig-tag flags."""
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1_\2", name)
+    spaced = re.sub(r"([a-zA-Z])(\d+)", r"\1_\2", spaced)
+    raw_parts = [p.lower() for p in re.split(r"[._\-\s:/\\]+", spaced) if p]
+
+    flags = {
+        "ik": any(p == "ik" or (p.startswith("ik") and len(p) <= 4) for p in raw_parts),
+        "fk": "fk" in raw_parts,
+        "pole": any(p in ("pole", "pv", "polevector", "swivel") for p in raw_parts),
+        "def": "def" in raw_parts,
+        "mch": any(p in ("mch", "org", "mech", "wgt", "vis", "tweak") for p in raw_parts),
+        "mstr": any(p in ("mstr", "master", "torso", "cog", "root") for p in raw_parts),
+        "ik_target_name": ("ik" in raw_parts and "target" in raw_parts),
+    }
+
+    side_tokens = {
+        "l", "r", "left", "right", "lf", "rt", "izq", "der", "gauche", "droite",
+        "links", "rechts", "esq", "dir", "sx", "dx", "hidari", "migi",
+    }
+    clean: List[str] = []
+    for p in raw_parts:
+        p = p.replace("左", "").replace("右", "")
+        if not p or p.isdigit() or p in side_tokens or p in _RIG_PREFIX_TOKENS:
+            continue
+        clean.append(p)
+
+    compounds: List[str] = []
+    for a, b in zip(clean[:-1], clean[1:]):
+        compounds.append(a + b)
+        compounds.append(f"{a}_{b}")
+    return clean + compounds, flags
+
+
+def score_bone_name_roles(name: str) -> Tuple[Dict[str, float], Dict[str, bool]]:
+    """Scores a bone name across all 16 semantic roles using ``rig_vocab_emb.npz`` + char n-grams."""
+    tokens, flags = _tokenize_bone_name(name)
+    emb = _load_rig_vocab_emb()
+    if emb is None:
+        return {}, flags
+
+    vocab_index = emb["vocab_index"]
+    ngram_index = emb["ngram_index"]
+    vocab_ngram_lens = emb["vocab_ngram_lens"]
+    ngram_cache = emb["ngram_cache"]
+    roles = emb["roles"]
+    role_sim = emb["role_sim"]
+    num_r = len(roles)
+
+    best_scores = np.zeros(num_r, dtype=np.float32)
+    for tok in tokens:
+        idx = vocab_index.get(tok)
+        if idx is not None:
+            vec = role_sim[idx]
+            weight = 1.15 if len(tok) >= 7 else 1.0
+            best_scores = np.maximum(best_scores, vec * weight)
+        elif len(tok) >= 3 and "_" not in tok:
+            cached = ngram_cache.get(tok)
+            if cached is None:
+                q_ng = _char_ngrams(tok)
+                q_len = float(len(q_ng))
+                hits: Dict[int, int] = {}
+                for ng in q_ng:
+                    for v_idx in ngram_index.get(ng, ()):
+                        hits[v_idx] = hits.get(v_idx, 0) + 1
+                scored = []
+                for v_idx, inter in hits.items():
+                    sim = inter / math.sqrt(q_len * float(vocab_ngram_lens[v_idx]))
+                    if sim >= 0.35:
+                        scored.append((sim, v_idx))
+                if scored:
+                    scored.sort(reverse=True)
+                    top_k = scored[:3]
+                    w_sum = sum(sv for sv, _ in top_k)
+                    blended = np.zeros(num_r, dtype=np.float32)
+                    for sv, v_idx in top_k:
+                        blended += (sv / max(w_sum, 1e-6)) * role_sim[v_idx]
+                    conf = min(1.0, top_k[0][0] / 0.58)
+                    cached = blended * conf
+                else:
+                    cached = np.zeros(num_r, dtype=np.float32)
+                ngram_cache[tok] = cached
+            best_scores = np.maximum(best_scores, cached)
+
+    scores = {r: float(best_scores[i]) for i, r in enumerate(roles)}
+    return scores, flags
+
+
+def _is_split_limb_segment(name: str, side: Optional[str]) -> bool:
+    """Detects bendy/twist split limb sub-segments (e.g., DEF-thigh.L.001, DEF-Thigh_2.L, DEF-Thigh2.L)."""
+    if side is None:
+        return False
     low = name.lower()
-    skip = (
-        "finger", "thumb", "index", "middle", "ring", "pinky", "palm", "carpal",
-        "lip", "eye", "brow", "cheek", "nose", "jaw", "teeth", "tongue", "ear", "hair",
-        "lid", "forehead", "temple", "chin", "laugh", "cloth", "shoe", "pant", "shirt",
-        "jacket", "scarf", "hood", "lace", "sleeve", "cuff", "pocket", "button", "zip",
-        "strap", "buckle", "ponytail", "glasses", "twist", "corrective", "cor-", "cor_",
-        "handslot", "weapon", "prop", "ik_", "mch-", "org-", "vis_", "tweak", "leaf",
-        "breast", "pect", "glute", "bicep", "tricep", "deltoid",
-    )
-    if any(tok in low for tok in skip):
-        return True
-    # Skip second segment of split deform bones like DEF-thigh.L.001, DEF-Thigh2.L, DEF-Thigh_2.L
     if re.search(r"\.00[1-9]$", low):
         return True
-    if re.search(r"[_\-]?[234]\.[lr]$", low):
+    if re.search(r"[_\-]?[2-9][._\-](l|r|left|right)$", low):
+        return True
+    if re.search(r"(thigh|shin|knee|calf|arm|forearm|upperarm|lowerarm|leg|hand|foot)[_\-]?[2-9]", low):
         return True
     return False
 
 
-def _filter_existing(mapping: Dict[str, str], bone_set: set) -> Dict[str, str]:
-    return {k: v for k, v in mapping.items() if v and v in bone_set}
+def _is_ignored_bone(name: str, scores: Optional[Dict[str, float]] = None, flags: Optional[Dict[str, bool]] = None) -> bool:
+    if flags and flags.get("mch"):
+        return True
+    low = name.lower()
+    if any(k in low for k in ("handslot", "twist", "corrective", "tweak", "leaf", "weapon", "prop", "root_motion")):
+        return True
+    # Skip CloudRig / Rigify / Maya helper prefixes & suffixes (COR-, STR-, -HNG-, -OS-, _Child, _Parent, P-IK-).
+    toks = [t for t in re.split(r"[._\-\s:/\\]+", low) if t]
+    if any(t in ("cor", "str", "hng", "os", "child", "parent", "tweak", "mch", "org", "wgt", "vis", "hlp", "helper") for t in toks):
+        return True
+    if scores:
+        ign = float(scores.get("ignore", 0.0))
+        body_max = max(
+            (float(scores.get(r, 0.0)) for r in (
+                "hips", "spine", "chest", "neck", "head", "collar",
+                "upper_arm", "forearm", "wrist", "thigh", "shin", "ankle", "toe",
+            )),
+            default=0.0,
+        )
+        if ign >= 0.72 and ign > body_max + 0.05:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Generic Auto-Mapper (Semantic Embeddings + 3D Geometry + Hierarchy + UI Freedom)
+# ---------------------------------------------------------------------------
+
+def _is_descendant(child: str, ancestor: str, parents: Dict[str, str], max_depth: int = 16) -> int:
+    """Returns hop count (>0) if ``child`` descends from ``ancestor``, else 0."""
+    cur = parents.get(child, "")
+    steps = 1
+    while cur and steps <= max_depth:
+        if cur == ancestor:
+            return steps
+        cur = parents.get(cur, "")
+        steps += 1
+    return 0
+
+
+def _compute_normalized_rest_coords(
+    pool: Sequence[str],
+    rest_pos_m: Dict[str, Sequence[float]],
+    bone_scores: Dict[str, Dict[str, float]],
+    bone_sides: Dict[str, Optional[str]],
+) -> Tuple[Dict[str, Tuple[float, float, float]], float]:
+    """Normalizes candidate rest positions to facing-aligned (nx, ny, nz) with ny in [0, 1] and +nx = Left."""
+    pts = {b: np.asarray(rest_pos_m[b], dtype=np.float64) for b in pool if b in rest_pos_m}
+    if len(pts) < 4:
+        return {}, 1.0
+
+    ys = [p[1] for p in pts.values()]
+    y_min = min(ys)
+    y_max = max(ys)
+    height = max(float(y_max - y_min), 0.20)
+
+    l_pts = [pts[b] for b in pts if bone_sides.get(b) == "left"]
+    r_pts = [pts[b] for b in pts if bone_sides.get(b) == "right"]
+    if l_pts and r_pts:
+        lr = np.mean(l_pts, axis=0) - np.mean(r_pts, axis=0)
+        lr[1] = 0.0
+        nrm = float(np.linalg.norm(lr))
+        left_axis = (lr / nrm) if nrm > 1e-4 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        xz = np.array([[p[0], p[2]] for p in pts.values()], dtype=np.float64)
+        xz_c = xz - xz.mean(axis=0, keepdims=True)
+        _, _, vt = np.linalg.svd(xz_c, full_matrices=False)
+        left_axis = np.array([vt[0, 0], 0.0, vt[0, 1]], dtype=np.float64)
+        if left_axis[0] < 0.0:
+            left_axis = -left_axis
+
+    fwd_axis = np.cross(left_axis, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+    fn = float(np.linalg.norm(fwd_axis))
+    fwd_axis = (fwd_axis / fn) if fn > 1e-4 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    mid_pts = [pts[b] for b in pts if bone_sides.get(b) is None]
+    origin_xz = np.mean(mid_pts if mid_pts else list(pts.values()), axis=0)
+
+    norm_coords: Dict[str, Tuple[float, float, float]] = {}
+    for b, p in pts.items():
+        rel = p - origin_xz
+        nx = float(np.dot(rel, left_axis)) / height
+        ny = float(p[1] - y_min) / height
+        nz = float(np.dot(rel, fwd_axis)) / height
+        norm_coords[b] = (nx, ny, nz)
+    return norm_coords, height
+
+
+def _pick_best_limb_chain(
+    candidates: Sequence[str],
+    side_lbl: str,
+    slot_roles: Tuple[str, str, str],
+    slot_y_targets: Tuple[float, float, float],
+    bone_scores: Dict[str, Dict[str, float]],
+    norm_coords: Dict[str, Tuple[float, float, float]],
+    parents: Dict[str, str],
+    prefer_horizontal: bool,
+) -> Tuple[str, str, str]:
+    """Finds the globally best (root, mid, end) 3-bone limb chain combining semantics, geometry, and hierarchy."""
+    if not candidates:
+        return ("", "", "")
+
+    def _slot_score(b: str, role: str, y_tgt: float) -> float:
+        sem = float(bone_scores.get(b, {}).get(role, 0.0))
+        geo = 0.0
+        if b in norm_coords:
+            nx, ny, _ = norm_coords[b]
+            geo = max(0.0, 1.0 - abs(ny - y_tgt) / 0.35)
+            if (side_lbl == "left" and nx < -0.02) or (side_lbl == "right" and nx > 0.02):
+                geo -= 0.5
+        return 1.25 * sem + 0.45 * geo
+
+    top_r = sorted(candidates, key=lambda b: _slot_score(b, slot_roles[0], slot_y_targets[0]), reverse=True)[:10]
+    top_m = sorted(candidates, key=lambda b: _slot_score(b, slot_roles[1], slot_y_targets[1]), reverse=True)[:10]
+    top_e = sorted(candidates, key=lambda b: _slot_score(b, slot_roles[2], slot_y_targets[2]), reverse=True)[:10]
+
+    best_triple = ("", "", "")
+    best_total = -1e9
+    for br in top_r:
+        sr = _slot_score(br, slot_roles[0], slot_y_targets[0])
+        for bm in top_m:
+            if bm == br:
+                continue
+            sm = _slot_score(bm, slot_roles[1], slot_y_targets[1])
+            d_rm = _is_descendant(bm, br, parents) if parents else 0
+            for be in top_e:
+                if be == br or be == bm:
+                    continue
+                se = _slot_score(be, slot_roles[2], slot_y_targets[2])
+                d_me = _is_descendant(be, bm, parents) if parents else 0
+                topo = 0.0
+                if parents:
+                    if d_rm == 1:
+                        topo += 0.85
+                    elif d_rm > 1:
+                        topo += 0.55
+                    else:
+                        topo -= 0.40
+                    if d_me == 1:
+                        topo += 0.85
+                    elif d_me > 1:
+                        topo += 0.55
+                    else:
+                        topo -= 0.40
+                geom_ord = 0.0
+                if br in norm_coords and bm in norm_coords and be in norm_coords:
+                    xr, yr, _ = norm_coords[br]
+                    xm, ym, _ = norm_coords[bm]
+                    xe, ye, _ = norm_coords[be]
+                    if prefer_horizontal:
+                        if abs(xe) > abs(xm) > abs(xr):
+                            geom_ord += 0.35 + 0.35 * abs(xe)
+                        elif abs(xe) > abs(xr):
+                            geom_ord += 0.15 + 0.20 * abs(xe)
+                    else:
+                        if yr > ym > ye:
+                            geom_ord += 0.45
+                        elif yr > ye:
+                            geom_ord += 0.10
+                        else:
+                            geom_ord -= 0.60
+                total = sr + sm + se + topo + geom_ord
+                if total > best_total:
+                    best_total = total
+                    best_triple = (br, bm, be)
+    return best_triple
+
+
+def _find_nearest_free_ancestor(
+    bone: str,
+    constraints: Dict[str, List[dict]],
+    parents: Dict[str, str],
+    free_set: Set[str],
+    max_hops: int = 6,
+) -> str:
+    if not bone:
+        return ""
+    if bone in free_set:
+        return bone
+    visited = {bone}
+    q = deque([(bone, 0)])
+    while q:
+        cur, d = q.popleft()
+        if d >= max_hops:
+            continue
+        for c in constraints.get(cur, ()):
+            if c.get("mute") or float(c.get("influence", 1.0)) <= 0.2:
+                continue
+            sub = str(c.get("subtarget", ""))
+            if sub in free_set:
+                return sub
+            if sub and sub not in visited:
+                visited.add(sub)
+                q.append((sub, d + 1))
+        par = parents.get(cur, "")
+        if par in free_set:
+            return par
+        if par and par not in visited:
+            visited.add(par)
+            q.append((par, d + 1))
+    return ""
+
+
+def _trace_upstream_free_controls(
+    start_bone: str,
+    constraints: Dict[str, List[dict]],
+    parents: Dict[str, str],
+    free_set: Set[str],
+    max_hops: int = 8,
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Walks upstream constraints from a deform bone to find driving free controls and active IK (target, pole) pairs."""
+    found_controls: List[str] = []
+    seen_ctrl: Set[str] = set()
+    ik_hits: List[Tuple[str, str]] = []
+
+    visited: Set[str] = {start_bone}
+    q = deque([(start_bone, 0)])
+    drive_types = {"COPY_TRANSFORMS", "COPY_ROTATION", "COPY_LOCATION", "ARMATURE", "DAMPED_TRACK", "STRETCH_TO", "CHILD_OF", "IK"}
+
+    while q:
+        cur, depth = q.popleft()
+        if depth > max_hops:
+            continue
+        for c in constraints.get(cur, ()):
+            if c.get("mute") or float(c.get("influence", 1.0)) <= 0.15:
+                continue
+            ctype = str(c.get("type", "")).upper()
+            if ctype not in drive_types:
+                continue
+            sub = str(c.get("subtarget", ""))
+            pole = str(c.get("pole_subtarget", ""))
+            if ctype == "IK" and float(c.get("influence", 1.0)) > 0.5:
+                tgt_ctrl = sub if sub in free_set else _find_nearest_free_ancestor(sub, constraints, parents, free_set)
+                pol_ctrl = pole if pole in free_set else _find_nearest_free_ancestor(pole, constraints, parents, free_set)
+                if tgt_ctrl:
+                    ik_hits.append((tgt_ctrl, pol_ctrl))
+                continue
+            if sub:
+                if sub in free_set and sub not in seen_ctrl:
+                    seen_ctrl.add(sub)
+                    found_controls.append(sub)
+                elif sub not in visited:
+                    visited.add(sub)
+                    q.append((sub, depth + 1))
+        par = parents.get(cur, "")
+        if par and par not in visited and par not in free_set and depth < max_hops:
+            par_low = par.lower()
+            if any(k in par_low for k in ("org", "mch", "mech", "str", "fk", "ik", "def")):
+                visited.add(par)
+                q.append((par, depth + 1))
+    return found_controls, ik_hits
 
 
 def auto_map_rig(
     bone_names: Sequence[str],
     deform_bones: Optional[Sequence[str]] = None,
     ik_props: Optional[Dict[str, Dict[str, float]]] = None,
+    rig_descriptor: Optional[dict] = None,
 ) -> dict:
-    """Detects rig template (Rigify, CloudRig v3/v4, Unreal, KayKit, Mixamo, Generic) and builds a mapping profile.
+    """Generic humanoid rig auto-mapper using multilingual E5 semantics, 3D rest geometry, hierarchy, and UI freedom.
 
-    Returns a JSON-serializable dict:
-      template              : str
-      split_deform_control  : bool
-      read_map              : Dict[canonical_joint, bone_name]
-      write_map             : Dict[canonical_joint, bone_name]
-      limb_modes            : Dict[limb, 'FK' | 'IK']
-      ik_controls           : Dict[limb, {'target': str, 'pole': str}]
-      rig_prop_overrides    : List[{'bone': str, 'prop': str, 'value': float|bool}]
+    Does NOT load hardcoded templates by default (use ``find_matching_templates`` to offer saved JSON templates).
+    Accepts either a rich DCC-agnostic ``rig_descriptor`` or just ``bone_names`` / ``deform_bones``.
     """
-    bset = set(bone_names)
+    desc = rig_descriptor or {}
+    all_bones = list(desc.get("bone_names", bone_names))
+    bset = set(all_bones)
+    parents: Dict[str, str] = dict(desc.get("parents", {}))
+    rest_pos_m: Dict[str, Sequence[float]] = dict(desc.get("rest_pos_m", {}))
+    constraints: Dict[str, List[dict]] = dict(desc.get("constraints", {}))
+    control_info: Dict[str, dict] = dict(desc.get("control_info", {}))
+    vgroup_bones = [b for b in desc.get("vertex_group_bones", ()) if b in bset]
+    def_bones = [b for b in (desc.get("deform_bones") or deform_bones or ()) if b in bset]
+    free_ctrls = [b for b in desc.get("visible_free_controls", ()) if b in bset]
+    free_set = set(free_ctrls)
 
-    # 1. Blender Rigify template
-    if {"torso", "foot_ik.L", "hand_ik.L", "DEF-thigh.L"}.issubset(bset):
-        read_map = _filter_existing({
-            "Hips": "DEF-spine",
-            "Chest": "DEF-spine.001",
-            "Chest2": "DEF-spine.002",
-            "Chest4": "DEF-spine.003",
-            "Neck": "DEF-spine.004",
-            "Head": "DEF-spine.006",
-            "RightCollar": "DEF-shoulder.R",
-            "RightShoulder": "DEF-upper_arm.R",
-            "RightElbow": "DEF-forearm.R",
-            "RightWrist": "DEF-hand.R",
-            "LeftCollar": "DEF-shoulder.L",
-            "LeftShoulder": "DEF-upper_arm.L",
-            "LeftElbow": "DEF-forearm.L",
-            "LeftWrist": "DEF-hand.L",
-            "RightHip": "DEF-thigh.R",
-            "RightKnee": "DEF-shin.R",
-            "RightAnkle": "DEF-foot.R",
-            "RightToe": "DEF-toe.R",
-            "LeftHip": "DEF-thigh.L",
-            "LeftKnee": "DEF-shin.L",
-            "LeftAnkle": "DEF-foot.L",
-            "LeftToe": "DEF-toe.L",
-        }, bset)
-        # Note: in Rigify, spine_fk.001..003 are the sequential FK torso bones under torso;
-        # head/neck/shoulder.L/R sit directly on top.
-        write_map = _filter_existing({
-            "Hips": "torso",
-            "Chest": "spine_fk.001",
-            "Chest2": "spine_fk.002",
-            "Chest4": "spine_fk.003",
-            "Neck": "neck",
-            "Head": "head",
-            "RightCollar": "shoulder.R",
-            "RightShoulder": "upper_arm_fk.R",
-            "RightElbow": "forearm_fk.R",
-            "RightWrist": "hand_fk.R",
-            "LeftCollar": "shoulder.L",
-            "LeftShoulder": "upper_arm_fk.L",
-            "LeftElbow": "forearm_fk.L",
-            "LeftWrist": "hand_fk.L",
-            "RightHip": "thigh_fk.R",
-            "RightKnee": "shin_fk.R",
-            "RightAnkle": "foot_fk.R",
-            "RightToe": "toe_ik.R",
-            "LeftHip": "thigh_fk.L",
-            "LeftKnee": "shin_fk.L",
-            "LeftAnkle": "foot_fk.L",
-            "LeftToe": "toe_ik.L",
-        }, bset)
-        ik_controls = {
-            "left_arm": {"target": "hand_ik.L" if "hand_ik.L" in bset else "", "pole": "upper_arm_ik_target.L" if "upper_arm_ik_target.L" in bset else ""},
-            "right_arm": {"target": "hand_ik.R" if "hand_ik.R" in bset else "", "pole": "upper_arm_ik_target.R" if "upper_arm_ik_target.R" in bset else ""},
-            "left_leg": {"target": "foot_ik.L" if "foot_ik.L" in bset else "", "pole": "thigh_ik_target.L" if "thigh_ik_target.L" in bset else ""},
-            "right_leg": {"target": "foot_ik.R" if "foot_ik.R" in bset else "", "pole": "thigh_ik_target.R" if "thigh_ik_target.R" in bset else ""},
-        }
-        # Detect active IK/FK modes if ik_props provided (Rigify: 0.0 == IK, 1.0 == FK).
-        limb_modes = {"left_arm": "IK", "right_arm": "IK", "left_leg": "IK", "right_leg": "IK"}
-        if ik_props:
-            for limb, pbone in (
-                ("left_arm", "upper_arm_parent.L"),
-                ("right_arm", "upper_arm_parent.R"),
-                ("left_leg", "thigh_parent.L"),
-                ("right_leg", "thigh_parent.R"),
-            ):
-                if pbone in ik_props and "IK_FK" in ik_props[pbone]:
-                    limb_modes[limb] = "FK" if float(ik_props[pbone]["IK_FK"]) > 0.5 else "IK"
-        # Rigify defaults pole_vector=False; enable it for IK limbs so pole targets actually steer knees/elbows.
-        rig_prop_overrides = []
-        for limb, pbone in (
-            ("left_arm", "upper_arm_parent.L"),
-            ("right_arm", "upper_arm_parent.R"),
-            ("left_leg", "thigh_parent.L"),
-            ("right_leg", "thigh_parent.R"),
-        ):
-            if pbone in bset and limb_modes[limb] == "IK":
-                rig_prop_overrides.append({"bone": pbone, "prop": "pole_vector", "value": True})
-        if limb_modes["left_leg"] == "FK" and "toe_fk.L" in bset:
-            write_map["LeftToe"] = "toe_fk.L"
-        if limb_modes["right_leg"] == "FK" and "toe_fk.R" in bset:
-            write_map["RightToe"] = "toe_fk.R"
-        return {
-            "template": "Rigify",
-            "split_deform_control": True,
-            "read_map": read_map,
-            "write_map": write_map,
-            "limb_modes": limb_modes,
-            "ik_controls": ik_controls,
-            "rig_prop_overrides": rig_prop_overrides,
-        }
-
-    # 2. CloudRig v4 template (e.g., Blender Studio Snow v4.2)
-    if {"TORSO-Spine", "IK-Foot.L", "DEF-Thigh_1.L"}.issubset(bset):
-        read_map = _filter_existing({
-            "Hips": "DEF-Hips" if "DEF-Hips" in bset else "DEF-Spine",
-            "Chest": "DEF-Spine",
-            "Chest2": "DEF-RibCage",
-            "Chest4": "DEF-Chest",
-            "Neck": "DEF-Neck",
-            "Head": "DEF-Head",
-            "RightCollar": "DEF-Shoulder.R",
-            "RightShoulder": "DEF-UpperArm_1.R",
-            "RightElbow": "DEF-Forearm_1.R",
-            "RightWrist": "DEF-Wrist.R",
-            "LeftCollar": "DEF-Shoulder.L",
-            "LeftShoulder": "DEF-UpperArm_1.L",
-            "LeftElbow": "DEF-Forearm_1.L",
-            "LeftWrist": "DEF-Wrist.L",
-            "RightHip": "DEF-Thigh_1.R",
-            "RightKnee": "DEF-Knee_1.R",
-            "RightAnkle": "DEF-Foot.R",
-            "RightToe": "DEF-Toes.R",
-            "LeftHip": "DEF-Thigh_1.L",
-            "LeftKnee": "DEF-Knee_1.L",
-            "LeftAnkle": "DEF-Foot.L",
-            "LeftToe": "DEF-Toes.L",
-        }, bset)
-        write_map = _filter_existing({
-            "Hips": "TORSO-Spine",
-            "Chest": "FK-Spine",
-            "Chest2": "FK-RibCage",
-            "Chest4": "FK-Chest",
-            "Neck": "FK-Neck",
-            "Head": "FK-Head",
-            "RightCollar": "FK-Shoulder.R",
-            "RightShoulder": "FK-UpperArm.R",
-            "RightElbow": "FK-Forearm.R",
-            "RightWrist": "FK-Wrist.R",
-            "LeftCollar": "FK-Shoulder.L",
-            "LeftShoulder": "FK-UpperArm.L",
-            "LeftElbow": "FK-Forearm.L",
-            "LeftWrist": "FK-Wrist.L",
-            "RightHip": "FK-Thigh.R",
-            "RightKnee": "FK-Knee.R",
-            "RightAnkle": "FK-W-Foot.R",
-            "RightToe": "FK-Toes.R",
-            "LeftHip": "FK-Thigh.L",
-            "LeftKnee": "FK-Knee.L",
-            "LeftAnkle": "FK-W-Foot.L",
-            "LeftToe": "FK-Toes.L",
-        }, bset)
-        ik_controls = {
-            "left_arm": {"target": "IK-Wrist.L" if "IK-Wrist.L" in bset else "", "pole": "POLE-UpperArm.L" if "POLE-UpperArm.L" in bset else ""},
-            "right_arm": {"target": "IK-Wrist.R" if "IK-Wrist.R" in bset else "", "pole": "POLE-UpperArm.R" if "POLE-UpperArm.R" in bset else ""},
-            "left_leg": {"target": "IK-Foot.L" if "IK-Foot.L" in bset else "", "pole": "POLE-Thigh.L" if "POLE-Thigh.L" in bset else ""},
-            "right_leg": {"target": "IK-Foot.R" if "IK-Foot.R" in bset else "", "pole": "POLE-Thigh.R" if "POLE-Thigh.R" in bset else ""},
-        }
-        limb_modes = {"left_arm": "IK", "right_arm": "IK", "left_leg": "IK", "right_leg": "IK"}
-        if ik_props and "Properties" in ik_props:
-            props = ik_props["Properties"]
-            for limb, pkey in (
-                ("left_arm", "ik_left_upperarm"),
-                ("right_arm", "ik_right_upperarm"),
-                ("left_leg", "ik_left_thigh"),
-                ("right_leg", "ik_right_thigh"),
-            ):
-                if pkey in props:
-                    limb_modes[limb] = "IK" if float(props[pkey]) > 0.5 else "FK"
-        rig_prop_overrides = []
-        if "Properties" in bset:
-            rig_prop_overrides.append({"bone": "Properties", "prop": "ik_spine", "value": 0.0})
-        return {
-            "template": "CloudRig v4",
-            "split_deform_control": True,
-            "read_map": read_map,
-            "write_map": write_map,
-            "limb_modes": limb_modes,
-            "ik_controls": ik_controls,
-            "rig_prop_overrides": rig_prop_overrides,
-        }
-
-    # 3. CloudRig v3 template (e.g., Blender Studio Rain v3.4)
-    if {"MSTR-Pelvis", "MSTR-Foot.L", "IK-Hand.L", "DEF-Thigh1.L"}.issubset(bset):
-        read_map = _filter_existing({
-            "Hips": "DEF-Pelvis",
-            "Chest": "DEF-Spine1",
-            "Chest2": "DEF-Spine2",
-            "Chest4": "DEF-Spine3",
-            "Neck": "DEF-Neck",
-            "Head": "DEF-Head",
-            "RightCollar": "DEF-Clavicle.R",
-            "RightShoulder": "DEF-Upperarm1.R",
-            "RightElbow": "DEF-Forearm1.R",
-            "RightWrist": "DEF-Hand.R",
-            "LeftCollar": "DEF-Clavicle.L",
-            "LeftShoulder": "DEF-Upperarm1.L",
-            "LeftElbow": "DEF-Forearm1.L",
-            "LeftWrist": "DEF-Hand.L",
-            "RightHip": "DEF-Thigh1.R",
-            "RightKnee": "DEF-Shin1.R",
-            "RightAnkle": "DEF-Foot.R",
-            "RightToe": "DEF-Toe.R",
-            "LeftHip": "DEF-Thigh1.L",
-            "LeftKnee": "DEF-Shin1.L",
-            "LeftAnkle": "DEF-Foot.L",
-            "LeftToe": "DEF-Toe.L",
-        }, bset)
-        write_map = _filter_existing({
-            "Hips": "MSTR-Pelvis",
-            "Chest": "FK-Spine",
-            "Chest2": "FK-RibCage",
-            "Chest4": "FK-Chest",
-            "Neck": "FK-Neck",
-            "Head": "FK-Head",
-            "RightCollar": "MSTR-Clavicle.R",
-            "RightShoulder": "FK-Upperarm.R",
-            "RightElbow": "FK-Forearm.R",
-            "RightWrist": "FK-Hand.R",
-            "LeftCollar": "MSTR-Clavicle.L",
-            "LeftShoulder": "FK-Upperarm.L",
-            "LeftElbow": "FK-Forearm.L",
-            "LeftWrist": "FK-Hand.L",
-            "RightHip": "FK-Thigh.R",
-            "RightKnee": "FK-Shin.R",
-            "RightAnkle": "FK-Foot.R",
-            "RightToe": "FK-Toe.R",
-            "LeftHip": "FK-Thigh.L",
-            "LeftKnee": "FK-Shin.L",
-            "LeftAnkle": "FK-Foot.L",
-            "LeftToe": "FK-Toe.L",
-        }, bset)
-        ik_controls = {
-            "left_arm": {"target": "IK-Hand.L" if "IK-Hand.L" in bset else "", "pole": "IK-Pole-Forearm.L" if "IK-Pole-Forearm.L" in bset else ""},
-            "right_arm": {"target": "IK-Hand.R" if "IK-Hand.R" in bset else "", "pole": "IK-Pole-Forearm.R" if "IK-Pole-Forearm.R" in bset else ""},
-            "left_leg": {"target": "MSTR-Foot.L" if "MSTR-Foot.L" in bset else "", "pole": "IK-Pole-Shin.L" if "IK-Pole-Shin.L" in bset else ""},
-            "right_leg": {"target": "MSTR-Foot.R" if "MSTR-Foot.R" in bset else "", "pole": "IK-Pole-Shin.R" if "IK-Pole-Shin.R" in bset else ""},
-        }
-        limb_modes = {"left_arm": "IK", "right_arm": "IK", "left_leg": "IK", "right_leg": "IK"}
-        if ik_props and "Properties_IKFK" in ik_props:
-            props = ik_props["Properties_IKFK"]
-            for limb, pkey in (
-                ("left_arm", "ik_arm_left"),
-                ("right_arm", "ik_arm_right"),
-                ("left_leg", "ik_leg_left"),
-                ("right_leg", "ik_leg_right"),
-            ):
-                if pkey in props:
-                    limb_modes[limb] = "IK" if float(props[pkey]) > 0.5 else "FK"
-        # Rain defaults ik_spine=1.0; switch to FK spine (0.0) so FK-Spine/FK-RibCage/FK-Chest drive the torso cleanly.
-        rig_prop_overrides = []
-        if "Properties_IKFK" in bset:
-            rig_prop_overrides.append({"bone": "Properties_IKFK", "prop": "ik_spine", "value": 0.0})
-        return {
-            "template": "CloudRig v3",
-            "split_deform_control": True,
-            "read_map": read_map,
-            "write_map": write_map,
-            "limb_modes": limb_modes,
-            "ik_controls": ik_controls,
-            "rig_prop_overrides": rig_prop_overrides,
-        }
-
-    # 4. Canonical 100STYLE skeleton (exact match)
-    if all(j in bset for j in ("Hips", "Chest", "LeftHip", "LeftKnee", "LeftAnkle")):
-        exact = _filter_existing({j: j for j in CANONICAL_JOINTS}, bset)
-        return {
-            "template": "100STYLE",
-            "split_deform_control": False,
-            "read_map": dict(exact),
-            "write_map": dict(exact),
-            "limb_modes": {"left_arm": "FK", "right_arm": "FK", "left_leg": "FK", "right_leg": "FK"},
-            "ik_controls": {k: {"target": "", "pole": ""} for k in LIMB_CHAINS},
-            "rig_prop_overrides": [],
-        }
-
-    # 5. Generic / Game FK skeleton heuristic (Unreal, KayKit, Mixamo, Quaternius, VRM, custom)
-    pool = [b for b in (deform_bones if deform_bones else bone_names) if not _is_ignored_bone(b)]
-    if not pool:
-        pool = list(bone_names)
-
-    used = set()
-
-    def _pick(patterns: Sequence[str], side: Optional[str] = None) -> str:
-        for pat in patterns:
-            rx = re.compile(pat, re.IGNORECASE)
-            for b in pool:
-                if b in used:
-                    continue
-                b_side = _side_of_name(b)
-                if side is not None and b_side != side:
-                    continue
-                if side is None and b_side is not None:
-                    continue
-                if rx.search(b):
-                    used.add(b)
-                    return b
-        return ""
-
-    # Detect template label for user feedback.
-    low_set = {b.lower() for b in bone_names}
-    if {"pelvis", "thigh_l", "calf_l"}.issubset(low_set):
-        template_name = "Unreal Mannequin"
-    elif {"upperleg.l", "lowerleg.l", "upperarm.l"}.issubset(low_set):
-        template_name = "KayKit / Humanoid FK"
-    elif any("mixamorig" in b.lower() for b in bone_names):
-        template_name = "Mixamo"
+    if len(vgroup_bones) >= 10:
+        raw_pool = vgroup_bones
+    elif len(def_bones) >= 10:
+        raw_pool = def_bones
     else:
-        template_name = "Generic Humanoid"
+        raw_pool = list(all_bones)
 
-    mapped: Dict[str, str] = {}
-    mapped["Hips"] = _pick([r"(^|[._:\-])(hips|pelvis|hip)($|[._:\-])", r"hips|pelvis"])
+    bone_scores: Dict[str, Dict[str, float]] = {}
+    bone_flags: Dict[str, Dict[str, bool]] = {}
+    bone_sides: Dict[str, Optional[str]] = {}
+    for b in all_bones:
+        sc, fl = score_bone_name_roles(b)
+        bone_scores[b] = sc
+        bone_flags[b] = fl
+        bone_sides[b] = _side_of_name(b)
 
-    # Collect spine chain bones in order (e.g. spine, spine_01..03, spine1..2, chest, upperchest)
-    spine_candidates = []
+    pool = [
+        b for b in raw_pool
+        if (not _is_ignored_bone(b, bone_scores[b], bone_flags[b]))
+        and (not _is_split_limb_segment(b, bone_sides[b]))
+    ]
+    if len(pool) < 8:
+        pool = [b for b in raw_pool if not _is_split_limb_segment(b, bone_sides[b])] or list(raw_pool)
+
+    norm_coords, char_height = _compute_normalized_rest_coords(pool, rest_pos_m, bone_scores, bone_sides)
     for b in pool:
-        if b in used or _side_of_name(b) is not None:
+        if bone_sides[b] is None and b in norm_coords:
+            nx = norm_coords[b][0]
+            if nx > 0.015:
+                bone_sides[b] = "left"
+            elif nx < -0.015:
+                bone_sides[b] = "right"
+
+    desc_count: Dict[str, int] = {b: 0 for b in pool}
+    if parents:
+        pool_set = set(pool)
+        for b in pool:
+            cur = parents.get(b, "")
+            hops = 0
+            while cur and hops < 20:
+                if cur in pool_set:
+                    desc_count[cur] += 1
+                cur = parents.get(cur, "")
+                hops += 1
+
+    used: Set[str] = set()
+    read_map: Dict[str, str] = {}
+
+    for side_key, side_lbl in (("Left", "left"), ("Right", "right")):
+        side_pool = [b for b in pool if bone_sides.get(b) == side_lbl and b not in used]
+        if not side_pool:
+            continue
+
+        b_hip, b_knee, b_ankle = _pick_best_limb_chain(
+            side_pool, side_lbl,
+            slot_roles=("thigh", "shin", "ankle"),
+            slot_y_targets=(0.50, 0.27, 0.06),
+            bone_scores=bone_scores, norm_coords=norm_coords, parents=parents, prefer_horizontal=False,
+        )
+        if b_hip:
+            read_map[f"{side_key}Hip"] = b_hip
+            used.add(b_hip)
+        if b_knee:
+            read_map[f"{side_key}Knee"] = b_knee
+            used.add(b_knee)
+        if b_ankle:
+            read_map[f"{side_key}Ankle"] = b_ankle
+            used.add(b_ankle)
+            toe_cands = [b for b in side_pool if b not in used]
+            best_toe, best_ts = "", 0.35
+            for b in toe_cands:
+                ts = 1.2 * bone_scores[b].get("toe", 0.0)
+                if parents and _is_descendant(b, b_ankle, parents, max_depth=3):
+                    ts += 0.70
+                if b in norm_coords and norm_coords[b][1] <= 0.14:
+                    ts += 0.25
+                if ts > best_ts:
+                    best_ts, best_toe = ts, b
+            if best_toe:
+                read_map[f"{side_key}Toe"] = best_toe
+                used.add(best_toe)
+
+        arm_pool = [b for b in side_pool if b not in used]
+        b_sh, b_el, b_wr = _pick_best_limb_chain(
+            arm_pool, side_lbl,
+            slot_roles=("upper_arm", "forearm", "wrist"),
+            slot_y_targets=(0.80, 0.76, 0.72),
+            bone_scores=bone_scores, norm_coords=norm_coords, parents=parents, prefer_horizontal=True,
+        )
+        if b_sh:
+            read_map[f"{side_key}Shoulder"] = b_sh
+            used.add(b_sh)
+            col_cands = [b for b in arm_pool if b not in used]
+            best_col, best_cs = "", 0.55
+            for b in col_cands:
+                cs = 1.15 * bone_scores[b].get("collar", 0.0) + 0.35 * bone_scores[b].get("upper_arm", 0.0)
+                if parents and _is_descendant(b_sh, b, parents, max_depth=2):
+                    cs += 0.85
+                if b in norm_coords and b_sh in norm_coords:
+                    if abs(norm_coords[b][0]) < abs(norm_coords[b_sh][0]) + 0.02 and abs(norm_coords[b][1] - norm_coords[b_sh][1]) < 0.15:
+                        cs += 0.25
+                if cs > best_cs:
+                    best_cs, best_col = cs, b
+            if best_col:
+                read_map[f"{side_key}Collar"] = best_col
+                used.add(best_col)
+        if b_el:
+            read_map[f"{side_key}Elbow"] = b_el
+            used.add(b_el)
+        if b_wr:
+            read_map[f"{side_key}Wrist"] = b_wr
+            used.add(b_wr)
+
+    mid_pool = [b for b in pool if bone_sides.get(b) is None and b not in used]
+    sh_ys = [norm_coords[read_map[k]][1] for k in ("LeftShoulder", "RightShoulder") if k in read_map and read_map[k] in norm_coords]
+    hip_ys = [norm_coords[read_map[k]][1] for k in ("LeftHip", "RightHip") if k in read_map and read_map[k] in norm_coords]
+    ref_sh_y = float(np.mean(sh_ys)) if sh_ys else 0.80
+    ref_hip_y = float(np.mean(hip_ys)) if hip_ys else 0.50
+
+    best_hips, best_hs = "", -1e9
+    max_desc = max((desc_count.get(b, 0) for b in mid_pool), default=1) or 1
+    for b in mid_pool:
+        low = b.lower()
+        if low in ("root", "armature", "reference", "origin"):
+            continue
+        hs = 1.40 * bone_scores[b].get("hips", 0.0) + 0.35 * bone_scores[b].get("spine", 0.0)
+        if b in norm_coords:
+            nx, ny, _ = norm_coords[b]
+            if ny < 0.18:
+                hs -= 1.5
+            else:
+                hs += 0.65 * max(0.0, 1.0 - abs(ny - ref_hip_y) / 0.25)
+            hs -= 0.5 * abs(nx)
+        hs += 0.35 * (desc_count.get(b, 0) / float(max_desc))
+        if hs > best_hs:
+            best_hs, best_hips = hs, b
+    if best_hips:
+        read_map["Hips"] = best_hips
+        used.add(best_hips)
+
+    hips_y = norm_coords[best_hips][1] if (best_hips and best_hips in norm_coords) else ref_hip_y
+    torso_cands = []
+    for b in mid_pool:
+        if b in used:
             continue
         low = b.lower()
-        if any(k in low for k in ("spine", "chest", "torso", "ribcage", "waist", "abdomen")):
-            if "root" not in low:
-                spine_candidates.append(b)
-    # Sort so spine -> spine1/01 -> spine2/02 -> chest -> upperchest
-    def _spine_sort_key(n: str):
-        low = n.lower()
-        if "upper" in low and "chest" in low:
-            return (3, low)
-        if "chest" in low or "rib" in low:
-            return (2, low)
+        if low in ("root", "armature", "reference", "origin"):
+            continue
+        if b in norm_coords and norm_coords[b][1] < hips_y - 0.03:
+            continue
+        core_sem = max(
+            bone_scores[b].get("spine", 0.0),
+            bone_scores[b].get("chest", 0.0),
+            bone_scores[b].get("neck", 0.0),
+            bone_scores[b].get("head", 0.0),
+        )
+        is_desc = bool(parents and best_hips and _is_descendant(b, best_hips, parents, max_depth=12))
+        if core_sem >= 0.30 or is_desc:
+            torso_cands.append(b)
+
+    def _mid_sort_key(b: str):
+        if b in norm_coords:
+            return (0, round(norm_coords[b][1], 4), _is_descendant(b, best_hips, parents) if (parents and best_hips) else 0)
+        low = b.lower()
+        if bone_scores[b].get("head", 0.0) > 0.7:
+            return (3, 0, low)
+        if bone_scores[b].get("neck", 0.0) > 0.7:
+            return (2, 0, low)
         m = re.search(r"(\d+)", low)
         return (1, int(m.group(1)) if m else 0, low)
-    spine_candidates.sort(key=_spine_sort_key)
-    # Anchor the top spine bone to Chest4 (where Neck & Collars attach in 100STYLE) so fewer
-    # spine bones still accumulate the full upper-torso rotation cleanly!
-    n_sp = min(len(spine_candidates), 4)
+
+    torso_cands.sort(key=_mid_sort_key)
+
+    # Pick Head (prefer primary head bone over secondary sub-bones like Head_Top / Head_End).
+    best_head, best_hds = "", 0.45
+    for b in torso_cands:
+        low_b = b.lower()
+        hds = 1.40 * bone_scores[b].get("head", 0.0)
+        if any(k in low_b for k in ("_top", "_end", "tip", "nub", "hair", "hat")):
+            hds -= 0.45
+        if b in norm_coords:
+            ny = norm_coords[b][1]
+            if ny >= ref_sh_y + 0.03:
+                hds += 0.55 + 0.30 * ny
+            else:
+                hds -= 0.60
+        if hds > best_hds:
+            best_hds, best_head = hds, b
+    if not best_head and torso_cands:
+        best_head = torso_cands[-1]
+    if best_head:
+        read_map["Head"] = best_head
+        used.add(best_head)
+
+    head_y = norm_coords[best_head][1] if (best_head and best_head in norm_coords) else 0.92
+
+    best_neck, best_nks = "", 0.55
+    for b in torso_cands:
+        if b in used:
+            continue
+        nks = 1.35 * bone_scores[b].get("neck", 0.0)
+        if b in norm_coords:
+            ny = norm_coords[b][1]
+            if ref_sh_y - 0.02 <= ny < head_y - 0.01:
+                nks += 0.65
+            elif ny < ref_sh_y - 0.05:
+                nks -= 0.40
+        if nks > best_nks:
+            best_nks, best_neck = nks, b
+    if best_neck:
+        read_map["Neck"] = best_neck
+        used.add(best_neck)
+
+    neck_y = norm_coords[best_neck][1] if (best_neck and best_neck in norm_coords) else head_y
+    spine_chain = [
+        b for b in torso_cands
+        if b not in used and (b not in norm_coords or norm_coords[b][1] <= neck_y + 0.01)
+    ]
+    if len(spine_chain) > 4:
+        idxs = [int(round(i * (len(spine_chain) - 1) / 3.0)) for i in range(4)]
+        spine_chain = [spine_chain[i] for i in idxs]
     spine_slot_table = {
         1: ("Chest4",),
         2: ("Chest", "Chest4"),
         3: ("Chest", "Chest2", "Chest4"),
         4: ("Chest", "Chest2", "Chest3", "Chest4"),
     }
-    for canon_slot, b in zip(spine_slot_table.get(n_sp, ()), spine_candidates[:n_sp]):
-        mapped[canon_slot] = b
+    for cslot, b in zip(spine_slot_table.get(len(spine_chain), ()), spine_chain):
+        read_map[cslot] = b
         used.add(b)
 
-    mapped["Neck"] = _pick([r"(^|[._:\-])neck", r"neck"])
-    mapped["Head"] = _pick([r"(^|[._:\-])head($|[._:\-\d])", r"head"])
+    read_free_hits = sum(1 for b in read_map.values() if b in free_set)
+    split_controls = (
+        len(free_ctrls) >= 8
+        and len(read_map) > 0
+        and (read_free_hits / float(len(read_map))) < 0.60
+    )
 
-    for side_key, side_lbl in (("Left", "left"), ("Right", "right")):
-        mapped[f"{side_key}Collar"] = _pick([r"clavicle|collar", r"(^|[._:\-])shoulder"], side=side_lbl)
-        mapped[f"{side_key}Shoulder"] = _pick([r"upper[_\-\s]?arm|up[_\-\s]?arm|bicep", r"(^|[._:\-])arm([._:\-]|$)", r"shoulder"], side=side_lbl)
-        mapped[f"{side_key}Elbow"] = _pick([r"lower[_\-\s]?arm|fore[_\-\s]?arm|elbow"], side=side_lbl)
-        # Prefer wrist if distinct wrist bone exists (e.g. KayKit has wrist.l right at forearm tip), else hand
-        mapped[f"{side_key}Wrist"] = _pick([r"wrist", r"(^|[._:\-])hand($|[._:\-])", r"hand"], side=side_lbl)
+    if not split_controls:
+        return {
+            "template": "Auto (FK Skeleton)",
+            "split_deform_control": False,
+            "read_map": dict(read_map),
+            "write_map": dict(read_map),
+            "limb_modes": {limb: "FK" for limb in LIMB_CHAINS},
+            "ik_controls": {limb: {"target": "", "pole": ""} for limb in LIMB_CHAINS},
+            "rig_prop_overrides": [],
+        }
 
-        mapped[f"{side_key}Hip"] = _pick([r"upper[_\-\s]?leg|up[_\-\s]?leg|thigh", r"hip"], side=side_lbl)
-        mapped[f"{side_key}Knee"] = _pick([r"lower[_\-\s]?leg|calf|shin|knee", r"(^|[._:\-])leg([._:\-]|$)"], side=side_lbl)
-        mapped[f"{side_key}Ankle"] = _pick([r"ankle|foot"], side=side_lbl)
-        mapped[f"{side_key}Toe"] = _pick([r"toes?|ball"], side=side_lbl)
+    write_map: Dict[str, str] = {}
+    limb_modes: Dict[str, str] = {limb: "FK" for limb in LIMB_CHAINS}
+    ik_controls: Dict[str, Dict[str, str]] = {limb: {"target": "", "pole": ""} for limb in LIMB_CHAINS}
 
-    mapped = {k: v for k, v in mapped.items() if v}
+    # Prefer clickable viewport-widget controls (has_shape=True) when the rig uses custom control shapes!
+    shaped_ctrls = [b for b in free_ctrls if control_info.get(b, {}).get("has_shape")]
+    eff_free_ctrls = shaped_ctrls if len(shaped_ctrls) >= 8 else free_ctrls
+    body_ctrls = [b for b in eff_free_ctrls if not _is_ignored_bone(b, bone_scores[b], bone_flags[b])]
+    if len(body_ctrls) < 8:
+        body_ctrls = list(eff_free_ctrls)
+    body_ctrl_set = set(body_ctrls)
+    ctrl_norm, _ = _compute_normalized_rest_coords(body_ctrls, rest_pos_m, bone_scores, bone_sides)
+    for b in body_ctrls:
+        if bone_sides[b] is None and b in ctrl_norm:
+            if ctrl_norm[b][0] > 0.045:
+                bone_sides[b] = "left"
+            elif ctrl_norm[b][0] < -0.045:
+                bone_sides[b] = "right"
+
+    def _dist_m(b1: str, b2: str) -> float:
+        if b1 in rest_pos_m and b2 in rest_pos_m:
+            p1, p2 = np.asarray(rest_pos_m[b1], dtype=np.float64), np.asarray(rest_pos_m[b2], dtype=np.float64)
+            return float(np.linalg.norm(p1 - p2))
+        return 999.0
+
+    for limb, (root_j, mid_j, end_j, _) in LIMB_CHAINS.items():
+        side_lbl = "left" if limb.startswith("left") else "right"
+        is_arm = "arm" in limb
+        end_def = read_map.get(end_j, "")
+        mid_def = read_map.get(mid_j, "")
+        root_def = read_map.get(root_j, "")
+
+        ik_hits: List[Tuple[str, str]] = []
+        for db in (mid_def, end_def, root_def):
+            if db:
+                _, hits = _trace_upstream_free_controls(db, constraints, parents, body_ctrl_set)
+                ik_hits.extend(hits)
+        if ik_hits:
+            limb_modes[limb] = "IK"
+            ik_t, ik_p = ik_hits[0]
+            # Prefer a direct child IK control over a parent-switch wrapper (e.g., P-IK-Wrist.L -> IK-Wrist.L).
+            if ik_t.lower().startswith("p-"):
+                child_ik = next((c for c in body_ctrls if parents.get(c) == ik_t and bone_flags[c].get("ik")), "")
+                if child_ik:
+                    ik_t = child_ik
+            ik_controls[limb]["target"] = ik_t
+            ik_controls[limb]["pole"] = ik_p
+
+        if not ik_controls[limb]["target"] and end_def:
+            best_ik, best_iks = "", 0.80
+            for c in body_ctrls:
+                if bone_sides.get(c) != side_lbl:
+                    continue
+                ci = control_info.get(c, {})
+                if not ci.get("free_loc", True):
+                    continue
+                d_rel = _dist_m(c, end_def) / max(char_height, 0.2)
+                if d_rel > 0.22:
+                    continue
+                fl = bone_flags[c]
+                if fl.get("pole") or fl.get("fk"):
+                    continue
+                role_key = "wrist" if is_arm else "ankle"
+                sc = (
+                    (0.95 if fl.get("ik") else 0.0)
+                    + (0.45 if fl.get("mstr") else 0.0)
+                    + 0.70 * bone_scores[c].get(role_key, 0.0)
+                    + 0.45 * bone_scores[c].get("ik_target", 0.0)
+                    + 0.80 * max(0.0, 1.0 - d_rel / 0.18)
+                    + (0.20 if ci.get("has_shape") else 0.0)
+                )
+                if sc > best_iks:
+                    best_iks, best_ik = sc, c
+            if best_ik:
+                ik_controls[limb]["target"] = best_ik
+
+        if not ik_controls[limb]["pole"] and mid_def:
+            best_pol, best_ps = "", 0.75
+            for c in body_ctrls:
+                if bone_sides.get(c) != side_lbl or c == ik_controls[limb]["target"]:
+                    continue
+                ci = control_info.get(c, {})
+                if not ci.get("free_loc", True):
+                    continue
+                fl = bone_flags[c]
+                if fl.get("fk"):
+                    continue
+                d_rel = _dist_m(c, mid_def) / max(char_height, 0.2)
+                if d_rel > 0.85:
+                    continue
+                mid_role = "forearm" if is_arm else "shin"
+                root_role = "upper_arm" if is_arm else "thigh"
+                is_pole_named = fl.get("pole") or fl.get("ik_target_name") or (bone_scores[c].get("pole", 0.0) > 0.65)
+                if not is_pole_named:
+                    continue
+                sc = (
+                    (1.10 if fl.get("pole") else 0.75)
+                    + 0.65 * max(bone_scores[c].get(mid_role, 0.0), bone_scores[c].get(root_role, 0.0))
+                    + 0.50 * max(0.0, 1.0 - d_rel / 0.80)
+                    + (0.20 if (not ci.get("free_rot", True)) else 0.0)
+                )
+                if sc > best_ps:
+                    best_ps, best_pol = sc, c
+            if best_pol:
+                ik_controls[limb]["pole"] = best_pol
+
+    used_write: Set[str] = set()
+    slot_to_role = {
+        "Hips": "hips", "Chest": "spine", "Chest2": "spine", "Chest3": "spine", "Chest4": "chest",
+        "Neck": "neck", "Head": "head",
+        "LeftCollar": "collar", "RightCollar": "collar",
+        "LeftShoulder": "upper_arm", "RightShoulder": "upper_arm",
+        "LeftElbow": "forearm", "RightElbow": "forearm",
+        "LeftWrist": "wrist", "RightWrist": "wrist",
+        "LeftHip": "thigh", "RightHip": "thigh",
+        "LeftKnee": "shin", "RightKnee": "shin",
+        "LeftAnkle": "ankle", "RightAnkle": "ankle",
+        "LeftToe": "toe", "RightToe": "toe",
+    }
+    ik_target_set = {v["target"] for v in ik_controls.values() if v["target"]}
+    ik_pole_set = {v["pole"] for v in ik_controls.values() if v["pole"]}
+
+    for cslot in CANONICAL_JOINTS:
+        def_b = read_map.get(cslot, "")
+        if not def_b:
+            continue
+        side_req = "left" if cslot.startswith("Left") else ("right" if cslot.startswith("Right") else None)
+        role = slot_to_role.get(cslot, "spine")
+
+        traced, _ = _trace_upstream_free_controls(def_b, constraints, parents, body_ctrl_set)
+        traced_valid = [
+            c for c in traced
+            if c in body_ctrl_set
+            and c not in used_write
+            and c not in ik_pole_set
+            and (c not in ik_target_set or cslot in ("LeftToe", "RightToe"))
+            and (bone_sides.get(c) == side_req)
+            and control_info.get(c, {}).get("free_rot", True)
+            and (cslot != "Hips" or control_info.get(c, {}).get("free_loc", True))
+        ]
+        cand_pool = set(traced_valid)
+        for c in body_ctrls:
+            if c in used_write or c in ik_pole_set:
+                continue
+            if c in ik_target_set and cslot not in ("LeftToe", "RightToe"):
+                continue
+            if bone_sides.get(c) != side_req:
+                continue
+            ci = control_info.get(c, {})
+            if not ci.get("free_rot", True):
+                continue
+            if cslot == "Hips" and not ci.get("free_loc", True):
+                continue
+            if _dist_m(c, def_b) / max(char_height, 0.2) <= 0.16:
+                cand_pool.add(c)
+
+        best_w, best_ws = "", -1e9
+        for c in cand_pool:
+            d_rel = _dist_m(c, def_b) / max(char_height, 0.2)
+            fl = bone_flags[c]
+            ci = control_info.get(c, {})
+            ws = (
+                (0.75 if c in traced_valid else 0.0)
+                + 1.00 * max(0.0, 1.0 - d_rel / 0.15)
+                + 0.70 * bone_scores[c].get(role, 0.0)
+                + (0.35 if fl.get("fk") and cslot != "Hips" else 0.0)
+                + (0.50 if cslot == "Hips" and fl.get("mstr") else 0.0)
+                + (0.20 if ci.get("has_shape") else 0.0)
+                - (0.45 if fl.get("ik") and cslot not in ("LeftToe", "RightToe") else 0.0)
+            )
+            if ws > best_ws:
+                best_ws, best_w = ws, c
+        if best_w:
+            write_map[cslot] = best_w
+            used_write.add(best_w)
+
     return {
-        "template": template_name,
-        "split_deform_control": False,
-        "read_map": dict(mapped),
-        "write_map": dict(mapped),
-        "limb_modes": {"left_arm": "FK", "right_arm": "FK", "left_leg": "FK", "right_leg": "FK"},
-        "ik_controls": {k: {"target": "", "pole": ""} for k in LIMB_CHAINS},
+        "template": "Auto (Control Rig)",
+        "split_deform_control": True,
+        "read_map": read_map,
+        "write_map": write_map,
+        "limb_modes": limb_modes,
+        "ik_controls": ik_controls,
         "rig_prop_overrides": [],
     }
 
