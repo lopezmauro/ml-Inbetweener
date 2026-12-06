@@ -16,14 +16,17 @@ import math
 import tempfile
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from maya import cmds
 
+import ml_inbetweener
 from ml_inbetweener import maya_bridge
 from ml_inbetweener.mapping_tab import MappingTabWidget, _CollapsibleSection
-from ml_inbetweener.qt_compat import QtCore, QtGui, QtWidgets, get_maya_main_window
+from ml_inbetweener.qt_compat import QtCore, QtGui, QtWidgets, get_icon, get_maya_main_window
+from ml_inbetweener.style import apply_theme
 from ml_inbetweener.worker_client import (
     IS_BUNDLED_RELEASE,
     REPO_ROOT,
@@ -161,13 +164,13 @@ class _BodyWeightsWidget(QtWidgets.QWidget):
             row = idx // 2
             col = (idx % 2) * 2
             lbl = QtWidgets.QLabel(label + ":")
-            lbl.setStyleSheet("font-size: 11px;")
+            lbl.setStyleSheet("font-size: 16px;")
             sp = QtWidgets.QDoubleSpinBox()
             sp.setRange(0.0, 1.0)
             sp.setSingleStep(0.1)
             sp.setDecimals(2)
             sp.setValue(1.0)
-            sp.setFixedWidth(58)
+            sp.setFixedWidth(76)
             sp.valueChanged.connect(self.weightsChanged.emit)
             grid.addWidget(lbl, row, col)
             grid.addWidget(sp, row, col + 1)
@@ -196,7 +199,7 @@ class _FloatSliderRow(QtWidgets.QWidget):
         lay.setContentsMargins(0, 1, 0, 1)
 
         self.chk = QtWidgets.QCheckBox(label)
-        self.chk.setFixedWidth(116)
+        self.chk.setFixedWidth(165)
         self.chk.setToolTip(tooltip or label)
         self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.slider.setRange(int(min_val * self._scale), int(max_val * self._scale))
@@ -206,7 +209,7 @@ class _FloatSliderRow(QtWidgets.QWidget):
         self.spin.setRange(min_val, max_val)
         self.spin.setSingleStep(0.1)
         self.spin.setDecimals(2)
-        self.spin.setFixedWidth(58)
+        self.spin.setFixedWidth(76)
         self.spin.setToolTip(tooltip or label)
 
         lay.addWidget(self.chk)
@@ -267,13 +270,14 @@ class _BusyProgressDialog(QtWidgets.QDialog):
         self._allow_close = False
         self.setWindowTitle(title)
         self.setWindowModality(QtCore.Qt.ApplicationModal)
-        self.setFixedWidth(360)
+        self.setFixedWidth(440)
         flags = (
             (self.windowFlags() | QtCore.Qt.CustomizeWindowHint | QtCore.Qt.WindowTitleHint)
             & ~QtCore.Qt.WindowCloseButtonHint
             & ~QtCore.Qt.WindowContextHelpButtonHint
         )
         self.setWindowFlags(flags)
+        apply_theme(self)
 
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -281,7 +285,7 @@ class _BusyProgressDialog(QtWidgets.QDialog):
 
         hdr = QtWidgets.QHBoxLayout()
         self.lbl_stage = QtWidgets.QLabel("Working...")
-        self.lbl_stage.setStyleSheet("font-weight: bold; font-size: 13px;")
+        self.lbl_stage.setStyleSheet("font-weight: bold; font-size: 20px;")
         self.lbl_elapsed = QtWidgets.QLabel("0.0s")
         self.lbl_elapsed.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lbl_elapsed.setStyleSheet("color: #9aa0a6;")
@@ -370,6 +374,7 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         self.setWindowTitle("Generate Motion — Pre-Check")
         self.setMinimumWidth(460)
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
+        apply_theme(self)
 
         self._missing_poses = list(missing_poses)
         self._uncap_indices = [idx for idx, _ in uncap_inb_labels]
@@ -395,7 +400,7 @@ class _PreGenerateDialog(QtWidgets.QDialog):
             if "END" in self._missing_poses:
                 lines.append(f"• Missing End Pose (Timeline F{clip_end})")
             lbl_m = QtWidgets.QLabel("\n".join(lines))
-            lbl_m.setStyleSheet("color: #f6ad55; font-size: 11px;")
+            lbl_m.setStyleSheet("color: #f6ad55; font-size: 16px;")
             mlay.addWidget(lbl_m)
 
             self.rb_cap_tl.setToolTip("Capture missing Start/End snapshots from Target Rig at Clip Start / Clip End")
@@ -426,7 +431,7 @@ class _PreGenerateDialog(QtWidgets.QDialog):
             self.lbl_uncap_list = QtWidgets.QLabel(
                 "\n".join(f"• {lbl} -> {target_rig_short} (same pose & path spot)" for _, lbl in uncap_inb_labels[:6])
             )
-            self.lbl_uncap_list.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+            self.lbl_uncap_list.setStyleSheet("color: #9aa0a6; font-size: 16px;")
             ulay.addWidget(self.lbl_uncap_list)
             tlay.addWidget(ubox)
 
@@ -436,7 +441,7 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         clay.setSpacing(4)
         self.lbl_conflicts = QtWidgets.QLabel("")
         self.lbl_conflicts.setWordWrap(True)
-        self.lbl_conflicts.setStyleSheet("color: #f6ad55; font-size: 11px;")
+        self.lbl_conflicts.setStyleSheet("color: #f6ad55; font-size: 16px;")
         clay.addWidget(self.lbl_conflicts)
         self.rb_move_path = QtWidgets.QRadioButton("Move Pose(s) to Path")
         self.rb_fit_path = QtWidgets.QRadioButton("Fit Path Curve to Start/End")
@@ -466,12 +471,12 @@ class _PreGenerateDialog(QtWidgets.QDialog):
             if inb_items:
                 tplay.addWidget(self.chk_rescale_inbs)
                 lbl_i = QtWidgets.QLabel("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in inb_items[:6]))
-                lbl_i.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+                lbl_i.setStyleSheet("color: #9aa0a6; font-size: 16px;")
                 tplay.addWidget(lbl_i)
             if hdl_items:
                 tplay.addWidget(self.chk_rescale_hdls)
                 lbl_h = QtWidgets.QLabel("\n".join(f"• {it['label']}: {it['old']} -> {it['new']}" for it in hdl_items[:6]))
-                lbl_h.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+                lbl_h.setStyleSheet("color: #9aa0a6; font-size: 16px;")
                 tplay.addWidget(lbl_h)
             tlay.addWidget(self.tpbox)
         else:
@@ -484,6 +489,8 @@ class _PreGenerateDialog(QtWidgets.QDialog):
         ok_btn = btns.button(QtWidgets.QDialogButtonBox.Ok)
         if ok_btn is not None:
             ok_btn.setText("Generate")
+            ok_btn.setIcon(get_icon("ml_inbetweener.png"))
+            ok_btn.setProperty("role", "primary")
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         lay.addWidget(btns)
@@ -550,7 +557,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         super().__init__(parent or get_maya_main_window())
         self.setObjectName(self.OBJECT_NAME)
         self.setWindowTitle(self.WINDOW_TITLE)
-        self.resize(470, 740)
+        self.setWindowIcon(get_icon("ml_inbetweener.png"))
+        self.resize(620, 820)
         self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
 
         # Scene workflow state
@@ -567,8 +575,24 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self._last_timing_ref_frames: int = 0
 
         self._build_ui()
+        apply_theme(self)
         self._load_settings()
         self._refresh_all_dynamic_ui()
+
+        # Ensure initial size fits all 6 tabs horizontally and the full Poses tab vertically without scrollbars.
+        self.tabs.tabBar().adjustSize()
+        self._poses_page.adjustSize()
+        self._footer_box.adjustSize()
+        tab_bar_w = self.tabs.tabBar().sizeHint().width() + 36
+        poses_h = self._poses_page.sizeHint().height()
+        tab_h = self.tabs.tabBar().sizeHint().height()
+        footer_h = self._footer_box.sizeHint().height()
+        ideal_h = poses_h + tab_h + footer_h + 52
+        screen = QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            avail_h = screen.availableGeometry().height()
+            ideal_h = min(ideal_h, max(640, avail_h - 64))
+        self.resize(max(740, tab_bar_w), max(840, ideal_h))
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -589,19 +613,23 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.mapping_tab.mappingChanged.connect(self._on_mapping_state_changed)
         self.mapping_tab.retargetRequested.connect(self._on_retarget_generated_now)
 
-        self.tabs.addTab(self._build_tab_poses(), "Poses")
-        self.tabs.addTab(self._build_tab_guides(), "Guides")
-        self.tabs.addTab(self._build_tab_feel(), "Feel")
-        self.tabs.addTab(self.mapping_tab, "Mapping")
-        self.tabs.addTab(self._build_tab_settings(), "Settings")
+        self.tabs.addTab(self._build_tab_poses(), get_icon("bookmark-24.png"), "Poses")
+        self.tabs.addTab(self._build_tab_guides(), get_icon("edit-pencil-24.png"), "Guides")
+        self.tabs.addTab(self._build_tab_feel(), get_icon("sun-24.png"), "Feel")
+        self.tabs.addTab(self.mapping_tab, get_icon("connect-24.png"), "Mapping")
+        self.tabs.addTab(self._build_tab_settings(), get_icon("settings-24.png"), "Settings")
+        self.tabs.addTab(self._build_tab_about(), get_icon("info-24.png"), "About")
+        self.tabs.setIconSize(QtCore.QSize(18, 18))
         root.addWidget(self.tabs, 1)
 
-        root.addWidget(self._build_footer())
+        self._footer_box = self._build_footer()
+        root.addWidget(self._footer_box)
 
     def _build_tab_poses(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         page = QtWidgets.QWidget()
+        self._poses_page = page
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(6)
@@ -632,7 +660,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         self.lbl_target_tl_info = QtWidgets.QLabel("")
         self.lbl_target_tl_info.setWordWrap(True)
-        self.lbl_target_tl_info.setStyleSheet("color: #8ab4f8; font-size: 11px; padding: 4px; background: rgba(138,180,248,0.08); border-radius: 3px;")
+        self.lbl_target_tl_info.setStyleSheet("color: #8ab4f8; font-size: 16px; padding: 4px; background: rgba(138,180,248,0.08); border-radius: 3px;")
         self.lbl_target_tl_info.setVisible(False)
         tp_lay.addWidget(self.lbl_target_tl_info)
 
@@ -643,9 +671,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         r_ts = QtWidgets.QHBoxLayout()
         self.btn_cap_start = QtWidgets.QPushButton("Capture Start Pose")
+        self.btn_cap_start.setIcon(get_icon("bookmark-24.png"))
         self.btn_cap_start.clicked.connect(lambda: self._on_capture_target_pose("START"))
         self.btn_rst_start = QtWidgets.QPushButton("Restore")
-        self.btn_rst_start.setFixedWidth(64)
+        self.btn_rst_start.setIcon(get_icon("restart-24.png"))
+        self.btn_rst_start.setFixedWidth(105)
         self.btn_rst_start.setEnabled(False)
         self.btn_rst_start.clicked.connect(lambda: self._on_restore_target_pose("START"))
         r_ts.addWidget(self.btn_cap_start, 1)
@@ -654,9 +684,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         r_te = QtWidgets.QHBoxLayout()
         self.btn_cap_end = QtWidgets.QPushButton("Capture End Pose")
+        self.btn_cap_end.setIcon(get_icon("bookmark-24.png"))
         self.btn_cap_end.clicked.connect(lambda: self._on_capture_target_pose("END"))
         self.btn_rst_end = QtWidgets.QPushButton("Restore")
-        self.btn_rst_end.setFixedWidth(64)
+        self.btn_rst_end.setIcon(get_icon("restart-24.png"))
+        self.btn_rst_end.setFixedWidth(105)
         self.btn_rst_end.setEnabled(False)
         self.btn_rst_end.clicked.connect(lambda: self._on_restore_target_pose("END"))
         r_te.addWidget(self.btn_cap_end, 1)
@@ -664,6 +696,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         ts_lay.addLayout(r_te)
 
         self.btn_cap_both_tl = QtWidgets.QPushButton("Capture Both From Timeline (F1 & F90)")
+        self.btn_cap_both_tl.setIcon(get_icon("clock-24.png"))
         self.btn_cap_both_tl.clicked.connect(lambda: self._on_capture_target_pose("RANGE"))
         ts_lay.addWidget(self.btn_cap_both_tl)
 
@@ -678,8 +711,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         spawn_row = QtWidgets.QHBoxLayout()
         btn_spawn_start = QtWidgets.QPushButton("Spawn Start + End Rigs")
+        btn_spawn_start.setIcon(get_icon("spawn-rig-24.png"))
         btn_spawn_start.clicked.connect(self._on_spawn_start_end_rigs)
         btn_spawn_one = QtWidgets.QPushButton("Spawn Single Rig")
+        btn_spawn_one.setIcon(get_icon("spawn-rig-24.png"))
         btn_spawn_one.clicked.connect(self._on_spawn_single_rig)
         spawn_row.addWidget(btn_spawn_start)
         spawn_row.addWidget(btn_spawn_one)
@@ -689,6 +724,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.ed_start_rig = QtWidgets.QLineEdit()
         self.ed_start_rig.setPlaceholderText("Select Start Hips joint -> Use Sel")
         btn_pick_start = QtWidgets.QPushButton("Use Sel")
+        btn_pick_start.setIcon(get_icon("search-24.png"))
         btn_pick_start.clicked.connect(lambda: self._pick_selected_into(self.ed_start_rig, True))
         r_start = QtWidgets.QHBoxLayout()
         r_start.addWidget(self.ed_start_rig, 1)
@@ -698,6 +734,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.ed_end_rig = QtWidgets.QLineEdit()
         self.ed_end_rig.setPlaceholderText("Select End Hips joint -> Use Sel")
         btn_pick_end = QtWidgets.QPushButton("Use Sel")
+        btn_pick_end.setIcon(get_icon("search-24.png"))
         btn_pick_end.clicked.connect(lambda: self._pick_selected_into(self.ed_end_rig, True))
         r_end = QtWidgets.QHBoxLayout()
         r_end.addWidget(self.ed_end_rig, 1)
@@ -727,14 +764,18 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.inb_canon_btns = QtWidgets.QWidget()
         ic_lay = QtWidgets.QHBoxLayout(self.inb_canon_btns)
         ic_lay.setContentsMargins(0, 0, 0, 0)
-        btn_add_inb = QtWidgets.QPushButton("+ Add Sel")
+        btn_add_inb = QtWidgets.QPushButton("Add Sel")
+        btn_add_inb.setIcon(get_icon("plus-24.png"))
         btn_add_inb.clicked.connect(self._on_add_inbetween_selected)
-        btn_dup_inb = QtWidgets.QPushButton("+ Dup Start")
+        btn_dup_inb = QtWidgets.QPushButton("Dup Start")
+        btn_dup_inb.setIcon(get_icon("duplicate-24.png"))
         btn_dup_inb.clicked.connect(self._on_dup_start_inbetween)
         btn_snap_inb = QtWidgets.QPushButton("Snap")
+        btn_snap_inb.setIcon(get_icon("snap-24.png"))
         btn_snap_inb.setToolTip("Copy Generated_Motion's pose at the current frame onto the selected In-Between rig")
         btn_snap_inb.clicked.connect(self._on_snap_inbetween)
         btn_del_inb = QtWidgets.QPushButton("Remove")
+        btn_del_inb.setIcon(get_icon("trash-24.png"))
         btn_del_inb.clicked.connect(self._on_remove_inbetween)
         ic_lay.addWidget(btn_add_inb)
         ic_lay.addWidget(btn_dup_inb)
@@ -746,13 +787,18 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.inb_target_btns = QtWidgets.QWidget()
         it_lay = QtWidgets.QHBoxLayout(self.inb_target_btns)
         it_lay.setContentsMargins(0, 0, 0, 0)
-        btn_cap_inb_add = QtWidgets.QPushButton("+ Capture Current")
+        btn_cap_inb_add = QtWidgets.QPushButton("Capture")
+        btn_cap_inb_add.setIcon(get_icon("plus-24.png"))
+        btn_cap_inb_add.setToolTip("Capture current Target Rig pose as a new In-Between")
         btn_cap_inb_add.clicked.connect(lambda: self._on_capture_target_pose("INBETWEEN_ADD"))
         btn_cap_inb_upd = QtWidgets.QPushButton("Re-Capture")
+        btn_cap_inb_upd.setIcon(get_icon("bookmark-24.png"))
         btn_cap_inb_upd.clicked.connect(lambda: self._on_capture_target_pose("INBETWEEN_ACTIVE"))
         btn_rst_inb = QtWidgets.QPushButton("Restore")
+        btn_rst_inb.setIcon(get_icon("restart-24.png"))
         btn_rst_inb.clicked.connect(lambda: self._on_restore_target_pose("INBETWEEN_ACTIVE"))
         btn_del_inb_t = QtWidgets.QPushButton("Remove")
+        btn_del_inb_t.setIcon(get_icon("trash-24.png"))
         btn_del_inb_t.clicked.connect(self._on_remove_inbetween)
         it_lay.addWidget(btn_cap_inb_add)
         it_lay.addWidget(btn_cap_inb_upd)
@@ -806,15 +852,19 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         h_lay.setSpacing(5)
 
         h_btns = QtWidgets.QHBoxLayout()
-        btn_spawn_hdl = QtWidgets.QPushButton("+ Spawn")
+        btn_spawn_hdl = QtWidgets.QPushButton("Spawn")
+        btn_spawn_hdl.setIcon(get_icon("spawn-handle-24.png"))
         btn_spawn_hdl.setToolTip("Spawn a handle Locator at the character's effector on the current frame")
         btn_spawn_hdl.clicked.connect(self._on_spawn_handle)
-        btn_add_hdl = QtWidgets.QPushButton("+ Add Sel")
+        btn_add_hdl = QtWidgets.QPushButton("Add Sel")
+        btn_add_hdl.setIcon(get_icon("plus-24.png"))
         btn_add_hdl.clicked.connect(self._on_add_handle_selected)
         btn_snap_hdl = QtWidgets.QPushButton("Snap")
+        btn_snap_hdl.setIcon(get_icon("snap-24.png"))
         btn_snap_hdl.setToolTip("Snap the active handle Locator onto the character's effector at the current frame")
         btn_snap_hdl.clicked.connect(self._on_snap_handle)
         btn_del_hdl = QtWidgets.QPushButton("Remove")
+        btn_del_hdl.setIcon(get_icon("trash-24.png"))
         btn_del_hdl.clicked.connect(self._on_remove_handle)
         h_btns.addWidget(btn_spawn_hdl)
         h_btns.addWidget(btn_add_hdl)
@@ -886,14 +936,17 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         r_curve = QtWidgets.QHBoxLayout()
         btn_spawn_curve = QtWidgets.QPushButton("Spawn")
+        btn_spawn_curve.setIcon(get_icon("spawn-path-24.png"))
         btn_spawn_curve.setToolTip("Create an editable Motion_Path NURBS floor curve connecting Start, In-Betweens, and End")
         btn_spawn_curve.clicked.connect(self._on_spawn_path_curve)
         self.ed_path_curve = QtWidgets.QLineEdit()
         self.ed_path_curve.setPlaceholderText("Optional NURBS curve")
         self.ed_path_curve.textChanged.connect(lambda _t: self._refresh_path_speed_label())
         btn_pick_curve = QtWidgets.QPushButton("Use Sel")
+        btn_pick_curve.setIcon(get_icon("search-24.png"))
         btn_pick_curve.clicked.connect(lambda: self._pick_selected_into(self.ed_path_curve, False))
         btn_clr_curve = QtWidgets.QPushButton("Clear")
+        btn_clr_curve.setIcon(get_icon("close-24.png"))
         btn_clr_curve.clicked.connect(self.ed_path_curve.clear)
         r_curve.addWidget(btn_spawn_curve)
         r_curve.addWidget(self.ed_path_curve, 1)
@@ -916,12 +969,15 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         # Path Timing Markers
         pm_hdr = QtWidgets.QHBoxLayout()
         self.lbl_pm_hdr = QtWidgets.QLabel("Path Timing (Constant Speed)")
-        self.lbl_pm_hdr.setStyleSheet("font-weight: bold; font-size: 11px;")
-        btn_add_pm = QtWidgets.QPushButton("+ Add")
+        self.lbl_pm_hdr.setStyleSheet("font-weight: bold; font-size: 16px;")
+        btn_add_pm = QtWidgets.QPushButton("Add")
+        btn_add_pm.setIcon(get_icon("plus-24.png"))
         btn_add_pm.clicked.connect(self._on_add_path_marker)
         btn_del_pm = QtWidgets.QPushButton("Remove")
+        btn_del_pm.setIcon(get_icon("trash-24.png"))
         btn_del_pm.clicked.connect(self._on_remove_path_marker)
         btn_clr_pm = QtWidgets.QPushButton("Reset")
+        btn_clr_pm.setIcon(get_icon("restart-24.png"))
         btn_clr_pm.clicked.connect(self._on_clear_path_markers)
         pm_hdr.addWidget(self.lbl_pm_hdr, 1)
         pm_hdr.addWidget(btn_add_pm)
@@ -946,7 +1002,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_pm_pos.setSingleStep(5.0)
         self.spin_pm_pos.setSuffix("%")
         self.spin_pm_pos.setValue(50.0)
-        btn_snap_pm = QtWidgets.QPushButton("Snap Sel")
+        btn_snap_pm = QtWidgets.QPushButton("Snap")
+        btn_snap_pm.setIcon(get_icon("snap-24.png"))
         btn_snap_pm.setToolTip("Set marker Pos% to closest point on curve to currently selected Maya object")
         btn_snap_pm.clicked.connect(self._on_snap_path_marker_to_selected)
         self.cmb_pm_ease = QtWidgets.QComboBox()
@@ -971,7 +1028,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         p_lay.addLayout(pm_grid)
 
         self.lbl_pm_speed = QtWidgets.QLabel("")
-        self.lbl_pm_speed.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        self.lbl_pm_speed.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         self.lbl_pm_speed.setVisible(False)
         p_lay.addWidget(self.lbl_pm_speed)
 
@@ -999,6 +1056,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             self.cmb_preset.addItem(label, key)
         self.cmb_preset.currentIndexChanged.connect(self._on_preset_changed)
         btn_auto_all = QtWidgets.QPushButton("Auto All")
+        btn_auto_all.setIcon(get_icon("restart-24.png"))
         btn_auto_all.setToolTip("Unpin all Motion Feel axes and return to Auto")
         btn_auto_all.clicked.connect(self._on_reset_auto_motion)
         hdr.addWidget(QtWidgets.QLabel("Feel:"))
@@ -1121,8 +1179,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         def _browse_row(default_text: str, is_dir: bool = False, filt: str = "All Files (*.*)") -> Tuple[QtWidgets.QLineEdit, QtWidgets.QHBoxLayout]:
             ed = QtWidgets.QLineEdit(default_text)
-            btn = QtWidgets.QPushButton("...")
-            btn.setFixedWidth(28)
+            btn = QtWidgets.QPushButton()
+            btn.setIcon(get_icon("folder-24.png" if is_dir else "opened-folder-24.png"))
+            btn.setIconSize(QtCore.QSize(16, 16))
+            btn.setFixedWidth(34)
+            btn.setToolTip("Browse..." if is_dir else "Browse file...")
 
             def _browse():
                 start = ed.text().strip() or str(REPO_ROOT)
@@ -1158,6 +1219,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         e_form.addRow(self.chk_save_bvh)
 
         self.btn_stop_worker = QtWidgets.QPushButton("Stop Background Worker")
+        self.btn_stop_worker.setIcon(get_icon("close-24.png"))
+        self.btn_stop_worker.setProperty("role", "danger")
         self.btn_stop_worker.clicked.connect(self._on_stop_worker)
         e_form.addRow(self.btn_stop_worker)
 
@@ -1166,8 +1229,125 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         scroll.setWidget(page)
         return scroll
 
+    def _resolve_release_version(self) -> str:
+        from ml_inbetweener.worker_client import MODULE_ROOT
+        mod_file = MODULE_ROOT / "ml_inbetweener.mod"
+        if mod_file.is_file():
+            try:
+                for line in mod_file.read_text(encoding="utf-8").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 3 and parts[0] == "+" and parts[1] == "ml_inbetweener":
+                        return parts[2]
+            except Exception:
+                pass
+        return str(getattr(ml_inbetweener, "__version__", "0.3.0"))
+
+    def _build_tab_about(self) -> QtWidgets.QWidget:
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        ver = self._resolve_release_version()
+
+        # Header card (2x larger typography for main title, info, and description)
+        hdr_box = QtWidgets.QGroupBox()
+        hdr_box.setObjectName("HeroCard")
+        hdr_lay = QtWidgets.QVBoxLayout(hdr_box)
+        hdr_lay.setContentsMargins(14, 14, 14, 14)
+        hdr_lay.setSpacing(8)
+
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.setSpacing(10)
+        self.lbl_about_icon = QtWidgets.QLabel()
+        self.lbl_about_icon.setPixmap(get_icon("ml_inbetweener.png").pixmap(44, 44))
+        lbl_title = QtWidgets.QLabel("ML Motion Inbetweener")
+        lbl_title.setStyleSheet("font-size: 28px; font-weight: bold;")
+        title_row.addWidget(self.lbl_about_icon)
+        title_row.addWidget(lbl_title, 1)
+        hdr_lay.addLayout(title_row)
+
+        lbl_meta = QtWidgets.QLabel(
+            f"<b>Release:</b> v{ver}  &nbsp;·&nbsp;  <b>Author:</b> Mauro Lopez<br>"
+            "<b>License:</b> GNU GPL v3.0 (Code) &nbsp;·&nbsp; CC BY-NC 4.0 (Weights)"
+        )
+        lbl_meta.setWordWrap(True)
+        lbl_meta.setStyleSheet("color: #8ab4f8; font-size: 18px;")
+        hdr_lay.addWidget(lbl_meta)
+
+        lbl_desc = QtWidgets.QLabel(
+            "Neural character motion in-betweening tool for Autodesk Maya & Blender. "
+            "Generates stylized locomotion and transitions between key poses with interactive "
+            "Motion Feel controls, Floor Path Curves, 3D Effector Handles, 3-Pass Foot-Lock IK, "
+            "and automatic custom character rig retargeting."
+        )
+        lbl_desc.setWordWrap(True)
+        lbl_desc.setStyleSheet("color: #d4d8df; font-size: 20px;")
+        hdr_lay.addWidget(lbl_desc)
+        lay.addWidget(hdr_box)
+
+        def _link_btn(text: str, icon_name: str, url: str, tooltip: str = "") -> QtWidgets.QPushButton:
+            btn = QtWidgets.QPushButton(f"  {text}")
+            btn.setIcon(get_icon(icon_name))
+            btn.setIconSize(QtCore.QSize(20, 20))
+            btn.setMinimumHeight(34)
+            btn.setToolTip(tooltip or url)
+            btn.clicked.connect(lambda: webbrowser.open(url))
+            return btn
+
+        # Project & Documentation links
+        proj_box = QtWidgets.QGroupBox("Project & Documentation")
+        proj_lay = QtWidgets.QVBoxLayout(proj_box)
+        proj_lay.setSpacing(6)
+        proj_lay.addWidget(
+            _link_btn(
+                "GitHub Repository",
+                "github.png",
+                "https://github.com/lopezmauro/ml-Inbetweener",
+                "Open GitHub repository (source code, releases, and issues)",
+            )
+        )
+        proj_lay.addWidget(
+            _link_btn(
+                "Documentation / Wiki (Coming Soon)",
+                "document-24.png",
+                "https://github.com/lopezmauro/ml-Inbetweener/wiki",
+                "Project Wiki & user guide (work in progress)",
+            )
+        )
+        lay.addWidget(proj_box)
+
+        # Contact & Social links
+        contact_box = QtWidgets.QGroupBox("Contact")
+        contact_lay = QtWidgets.QHBoxLayout(contact_box)
+        contact_lay.setSpacing(8)
+        contact_lay.addWidget(
+            _link_btn(
+                "LinkedIn",
+                "linkedin-24.png",
+                "https://www.linkedin.com/in/mauro-lopez-gimenez/",
+                "Mauro Lopez on LinkedIn",
+            )
+        )
+        contact_lay.addWidget(
+            _link_btn(
+                "Bluesky",
+                "bluesky.png",
+                "https://bsky.app/profile/vincentzaraek.bsky.social",
+                "@vincentzaraek.bsky.social on Bluesky",
+            )
+        )
+        lay.addWidget(contact_box)
+
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        return scroll
+
     def _build_footer(self) -> QtWidgets.QWidget:
         box = QtWidgets.QGroupBox()
+        box.setObjectName("FooterBox")
         lay = QtWidgets.QVBoxLayout(box)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(5)
@@ -1186,12 +1366,12 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_dur_scale.setRange(0.5, 1.5)
         self.spin_dur_scale.setSingleStep(0.05)
         self.spin_dur_scale.setValue(1.0)
-        self.spin_dur_scale.setFixedWidth(56)
+        self.spin_dur_scale.setFixedWidth(76)
 
         self.spin_seed = QtWidgets.QSpinBox()
         self.spin_seed.setRange(0, 999999)
         self.spin_seed.setValue(42)
-        self.spin_seed.setFixedWidth(68)
+        self.spin_seed.setFixedWidth(92)
 
         row1.addWidget(self.chk_regen_range)
         row1.addWidget(self.chk_auto_dur)
@@ -1227,7 +1407,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_regen_end.valueChanged.connect(self._refresh_footer_ui)
 
         btn_sync_range = QtWidgets.QPushButton("Sync")
-        btn_sync_range.setFixedWidth(48)
+        btn_sync_range.setIcon(get_icon("clock-24.png"))
+        btn_sync_range.setFixedWidth(86)
         btn_sync_range.setToolTip("Sync Start / End frames from Maya's active playback range")
         btn_sync_range.clicked.connect(self._on_sync_playback_range)
 
@@ -1243,13 +1424,16 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         # Row 3: Unified Generate + Next Seed
         row3 = QtWidgets.QHBoxLayout()
         self.btn_generate = QtWidgets.QPushButton("Generate Motion")
-        self.btn_generate.setMinimumHeight(34)
-        self.btn_generate.setStyleSheet("font-weight: bold;")
+        self.btn_generate.setIcon(get_icon("ml_inbetweener.png"))
+        self.btn_generate.setIconSize(QtCore.QSize(22, 22))
+        self.btn_generate.setProperty("role", "primary")
+        self.btn_generate.setMinimumHeight(44)
         self.btn_generate.setToolTip("Generate full clip or locally regenerate the selected Start-End frame range (auto-warms worker)")
         self.btn_generate.clicked.connect(lambda: self._run_generate(increment_seed=False))
 
         self.btn_next_seed = QtWidgets.QPushButton("Next Seed")
-        self.btn_next_seed.setMinimumHeight(34)
+        self.btn_next_seed.setIcon(get_icon("restart-24.png"))
+        self.btn_next_seed.setMinimumHeight(44)
         self.btn_next_seed.setToolTip("Next Seed: increment Seed (+1) and generate a new motion variation")
         self.btn_next_seed.clicked.connect(lambda: self._run_generate(increment_seed=True))
 
@@ -1260,10 +1444,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         # Row 4: Status + Worker status indicator
         row4 = QtWidgets.QHBoxLayout()
         self.lbl_status = QtWidgets.QLabel("Ready")
-        self.lbl_status.setStyleSheet("font-size: 11px;")
+        self.lbl_status.setStyleSheet("font-size: 16px;")
         self.lbl_worker = QtWidgets.QLabel("Worker: Idle")
         self.lbl_worker.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        self.lbl_worker.setStyleSheet("font-size: 11px; color: #9aa0a6;")
+        self.lbl_worker.setStyleSheet("font-size: 16px; color: #9aa0a6;")
         row4.addWidget(self.lbl_status, 1)
         row4.addWidget(self.lbl_worker)
         lay.addLayout(row4)
@@ -1342,16 +1526,20 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 "Keys outside this range are preserved; Start/End stay exact."
             )
             if self._target_start_snap is not None:
-                self.btn_cap_start.setText(f"Start Pose (F{self._target_start_snap['frame']}) ✓")
+                self.btn_cap_start.setText(f"Start Pose (F{self._target_start_snap['frame']})")
+                self.btn_cap_start.setIcon(get_icon("checkmark-24.png"))
                 self.btn_rst_start.setEnabled(True)
             else:
                 self.btn_cap_start.setText("Capture Start Pose")
+                self.btn_cap_start.setIcon(get_icon("bookmark-24.png"))
                 self.btn_rst_start.setEnabled(False)
             if self._target_end_snap is not None:
-                self.btn_cap_end.setText(f"End Pose (F{self._target_end_snap['frame']}) ✓")
+                self.btn_cap_end.setText(f"End Pose (F{self._target_end_snap['frame']})")
+                self.btn_cap_end.setIcon(get_icon("checkmark-24.png"))
                 self.btn_rst_end.setEnabled(True)
             else:
                 self.btn_cap_end.setText("Capture End Pose")
+                self.btn_cap_end.setIcon(get_icon("bookmark-24.png"))
                 self.btn_rst_end.setEnabled(False)
             self.btn_cap_both_tl.setText(f"Capture Both From Timeline (F{c0} & F{c1})")
         self._refresh_inbetween_list()
@@ -1401,7 +1589,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         dot = "●" if alive else "○"
         color = "#66d17a" if alive else "#9aa0a6"
         self.lbl_worker.setText(f"{dot} {WORKER.status}")
-        self.lbl_worker.setStyleSheet(f"font-size: 11px; color: {color};")
+        self.lbl_worker.setStyleSheet(f"font-size: 16px; color: {color};")
         self.btn_stop_worker.setEnabled(alive)
 
     # ------------------------------------------------------------------
@@ -2036,7 +2224,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             fast_warn = (v_in or 0.0) > 4.2 or (v_out or 0.0) > 4.2
             self.lbl_pm_speed.setText("  |  ".join(parts))
             self.lbl_pm_speed.setStyleSheet(
-                "color: #ff6b6b; font-weight: bold; font-size: 11px;" if fast_warn else "color: #9aa0a6; font-size: 11px;"
+                "color: #ff6b6b; font-weight: bold; font-size: 16px;" if fast_warn else "color: #9aa0a6; font-size: 16px;"
             )
             self.lbl_pm_speed.setVisible(True)
         else:

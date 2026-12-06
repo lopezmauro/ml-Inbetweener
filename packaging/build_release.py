@@ -298,6 +298,9 @@ def build_blender_zip(
             tmpl_dst.mkdir(parents=True, exist_ok=True)
             for jf in sorted(tmpl_src.glob("*.json")):
                 shutil.copy2(jf, tmpl_dst / jf.name)
+        icons_src = ROOT_DIR / "icons"
+        if icons_src.is_dir():
+            shutil.copytree(icons_src, stage / "icons")
 
         # 4. Self-contained ONNX model bundle + reference skeleton BVH.
         model_dst = stage / "model"
@@ -417,7 +420,9 @@ def build_maya_zip(
 
         # 1. Drag-and-drop viewport installer, .mod descriptor, and install README.
         shutil.copy2(ROOT_DIR / "maya" / "drag_and_drop_install.py", stage / "drag_and_drop_install.py")
-        (stage / "ml_inbetweener.mod").write_text(f"+ ml_inbetweener {version} .\nscripts: scripts\n", encoding="utf-8")
+        (stage / "ml_inbetweener.mod").write_text(
+            f"+ ml_inbetweener {version} .\nscripts: scripts\nicons: icons\n", encoding="utf-8"
+        )
         (stage / "README_INSTALL.txt").write_text(MAYA_INSTALL_README, encoding="utf-8")
 
         # 2. License notices.
@@ -443,6 +448,9 @@ def build_maya_zip(
             tmpl_dst.mkdir(parents=True, exist_ok=True)
             for jf in sorted(tmpl_src.glob("*.json")):
                 shutil.copy2(jf, tmpl_dst / jf.name)
+        icons_src = ROOT_DIR / "icons"
+        if icons_src.is_dir():
+            shutil.copytree(icons_src, stage / "icons")
 
         # 5. Shared self-contained ONNX model bundle.
         model_dst = stage / "model"

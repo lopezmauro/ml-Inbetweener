@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from ml_inbetweener.qt_compat import QtCore, QtWidgets
+from ml_inbetweener.qt_compat import QtCore, QtWidgets, get_icon
 from ml_inbetweener.worker_client import MODULE_ROOT, REPO_ROOT
 
 MAPPING_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
@@ -193,13 +193,13 @@ class _CollapsibleSection(QtWidgets.QWidget):
         if grp_val["errors"]:
             n = len(grp_val["errors"])
             self.lbl_badge.setText(f"Missing {n}")
-            self.lbl_badge.setStyleSheet("color: #ff6b6b; font-weight: bold; font-size: 11px;")
+            self.lbl_badge.setStyleSheet("color: #ff6b6b; font-weight: bold; font-size: 16px;")
         elif grp_val["optional"]:
             self.lbl_badge.setText("Partial")
-            self.lbl_badge.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+            self.lbl_badge.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         else:
             self.lbl_badge.setText("OK")
-            self.lbl_badge.setStyleSheet("color: #66d17a; font-weight: bold; font-size: 11px;")
+            self.lbl_badge.setStyleSheet("color: #66d17a; font-weight: bold; font-size: 16px;")
 
 
 class _BoneField(QtWidgets.QWidget):
@@ -225,8 +225,10 @@ class _BoneField(QtWidgets.QWidget):
             completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
         self.combo.currentTextChanged.connect(self.valueChanged.emit)
 
-        self.btn_pick = QtWidgets.QPushButton("Sel")
-        self.btn_pick.setFixedWidth(28)
+        self.btn_pick = QtWidgets.QPushButton()
+        self.btn_pick.setIcon(get_icon("search-24.png"))
+        self.btn_pick.setIconSize(QtCore.QSize(16, 16))
+        self.btn_pick.setFixedWidth(32)
         self.btn_pick.setToolTip("Assign currently selected Maya joint/control")
         self.btn_pick.clicked.connect(self._handle_pick)
 
@@ -313,8 +315,10 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         self.ed_target_rig.setPlaceholderText("Select character rig root / group / HIK -> Use Sel")
         self.ed_target_rig.editingFinished.connect(self._on_target_rig_changed)
         btn_pick_rig = QtWidgets.QPushButton("Use Sel")
+        btn_pick_rig.setIcon(get_icon("search-24.png"))
         btn_pick_rig.clicked.connect(self._on_pick_target_rig)
         btn_clr_rig = QtWidgets.QPushButton("Clear")
+        btn_clr_rig.setIcon(get_icon("close-24.png"))
         btn_clr_rig.clicked.connect(self._on_clear_target_rig)
         rig_row.addWidget(QtWidgets.QLabel("Target Rig:"))
         rig_row.addWidget(self.ed_target_rig, 1)
@@ -325,11 +329,14 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         # Quick action bar: Auto-Map | Save | Load
         act_row = QtWidgets.QHBoxLayout()
         self.btn_automap = QtWidgets.QPushButton("Auto-Map")
-        self.btn_automap.setStyleSheet("font-weight: bold;")
+        self.btn_automap.setIcon(get_icon("wrench-24.png"))
+        self.btn_automap.setProperty("role", "primary")
         self.btn_automap.clicked.connect(self._on_auto_map)
         self.btn_save_map = QtWidgets.QPushButton("Save")
+        self.btn_save_map.setIcon(get_icon("file-24.png"))
         self.btn_save_map.clicked.connect(self._on_save_preset)
         self.btn_load_map = QtWidgets.QPushButton("Load")
+        self.btn_load_map.setIcon(get_icon("opened-folder-24.png"))
         self.btn_load_map.clicked.connect(self._on_load_preset)
         act_row.addWidget(self.btn_automap, 2)
         act_row.addWidget(self.btn_save_map, 1)
@@ -338,7 +345,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
 
         self.lbl_health = QtWidgets.QLabel("Pick any character rig root, then click Auto-Map.")
         self.lbl_health.setWordWrap(True)
-        self.lbl_health.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        self.lbl_health.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         top_lay.addWidget(self.lbl_health)
         lay.addWidget(top_box)
 
@@ -366,9 +373,11 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         self.chk_auto_tpose.setChecked(True)
         self.chk_auto_tpose.toggled.connect(self._on_calibration_option_changed)
         self.btn_capture_tpose = QtWidgets.QPushButton("Capture T-Pose")
+        self.btn_capture_tpose.setIcon(get_icon("bookmark-24.png"))
         self.btn_capture_tpose.setToolTip("Capture current rig pose as T-Pose calibration reference")
         self.btn_capture_tpose.clicked.connect(self._on_capture_tpose)
         self.btn_reset_tpose = QtWidgets.QPushButton("Reset")
+        self.btn_reset_tpose.setIcon(get_icon("restart-24.png"))
         self.btn_reset_tpose.setToolTip("Reset T-Pose calibration back to default pose")
         self.btn_reset_tpose.setVisible(False)
         self.btn_reset_tpose.clicked.connect(self._on_reset_tpose)
@@ -378,7 +387,9 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         opt_lay.addLayout(tp_row)
 
         self.btn_retarget_now = QtWidgets.QPushButton("Retarget Generated_Motion Now")
-        self.btn_retarget_now.setMinimumHeight(28)
+        self.btn_retarget_now.setIcon(get_icon("connect-24.png"))
+        self.btn_retarget_now.setProperty("role", "accent")
+        self.btn_retarget_now.setMinimumHeight(38)
         self.btn_retarget_now.setEnabled(False)
         self.btn_retarget_now.setToolTip("Retarget existing Generated_Motion clip onto Target Rig without re-running inference")
         self.btn_retarget_now.clicked.connect(self.retargetRequested.emit)
@@ -390,12 +401,12 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         hdr_lay = QtWidgets.QHBoxLayout(self.col_hdr)
         hdr_lay.setContentsMargins(6, 0, 6, 0)
         lbl_s = QtWidgets.QLabel("Slot")
-        lbl_s.setFixedWidth(96)
-        lbl_s.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        lbl_s.setFixedWidth(134)
+        lbl_s.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         lbl_r = QtWidgets.QLabel("Read (Deform)")
-        lbl_r.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        lbl_r.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         lbl_w = QtWidgets.QLabel("Write (Control)")
-        lbl_w.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+        lbl_w.setStyleSheet("color: #9aa0a6; font-size: 16px;")
         hdr_lay.addWidget(lbl_s)
         hdr_lay.addWidget(lbl_r, 1)
         hdr_lay.addWidget(lbl_w, 1)
@@ -429,7 +440,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         lay.setSpacing(4)
 
         lbl = QtWidgets.QLabel(label)
-        lbl.setFixedWidth(92)
+        lbl.setFixedWidth(130)
         read_f = _BoneField(self._pick_selected_rig_node)
         write_f = _BoneField(self._pick_selected_rig_node)
         write_f.setVisible(False)
@@ -468,7 +479,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         r_ik = QtWidgets.QHBoxLayout()
         r_ik.setContentsMargins(0, 0, 0, 0)
         lbl_ik = QtWidgets.QLabel(ik_lbl)
-        lbl_ik.setFixedWidth(92)
+        lbl_ik.setFixedWidth(130)
         f_ik = _BoneField(self._pick_selected_rig_node)
         f_ik.valueChanged.connect(self._on_any_slot_changed)
         r_ik.addWidget(lbl_ik)
@@ -478,7 +489,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         r_pole = QtWidgets.QHBoxLayout()
         r_pole.setContentsMargins(0, 0, 0, 0)
         lbl_pole = QtWidgets.QLabel(pole_lbl)
-        lbl_pole.setFixedWidth(92)
+        lbl_pole.setFixedWidth(130)
         f_pole = _BoneField(self._pick_selected_rig_node)
         f_pole.valueChanged.connect(self._on_any_slot_changed)
         r_pole.addWidget(lbl_pole)
@@ -904,7 +915,7 @@ class MappingTabWidget(QtWidgets.QScrollArea):
         rig = self.target_rig_name()
         if not rig:
             self.lbl_health.setText("Pick any character rig root, then click Auto-Map.")
-            self.lbl_health.setStyleSheet("color: #9aa0a6; font-size: 11px;")
+            self.lbl_health.setStyleSheet("color: #9aa0a6; font-size: 16px;")
             return
 
         mval = self.validate()
@@ -964,10 +975,10 @@ class MappingTabWidget(QtWidgets.QScrollArea):
             shown = ", ".join(mval["errors"][:3])
             extra = f" (+{len(mval['errors']) - 3})" if len(mval["errors"]) > 3 else ""
             self.lbl_health.setText(f"Missing required: {shown}{extra}")
-            self.lbl_health.setStyleSheet("color: #ff6b6b; font-weight: bold; font-size: 11px;")
+            self.lbl_health.setStyleSheet("color: #ff6b6b; font-weight: bold; font-size: 16px;")
         elif self._mapping_status:
             self.lbl_health.setText(self._mapping_status)
-            self.lbl_health.setStyleSheet("color: #66d17a; font-weight: bold; font-size: 11px;")
+            self.lbl_health.setStyleSheet("color: #66d17a; font-weight: bold; font-size: 16px;")
         else:
             self.lbl_health.setText("Mapping valid — ready to calibrate.")
-            self.lbl_health.setStyleSheet("color: #66d17a; font-size: 11px;")
+            self.lbl_health.setStyleSheet("color: #66d17a; font-size: 16px;")
