@@ -253,14 +253,16 @@ def _handle_command(msg: dict, cache: InferenceCache, calib_store: Dict[str, dic
                 "pos_m": np.round(ret["hips_ctrl"]["pos_m"], 5).tolist(),
                 "rot": np.round(ret["hips_ctrl"]["rot"], 5).tolist(),
             }
-        fk_out = [
-            {
+        fk_out = []
+        for item in ret["fk_rotations"]:
+            entry = {
                 "canonical": item["canonical"],
                 "bone": item["bone"],
                 "rot": np.round(item["rot"], 5).tolist(),
             }
-            for item in ret["fk_rotations"]
-        ]
+            if "pos_m" in item:
+                entry["pos_m"] = np.round(item["pos_m"], 5).tolist()
+            fk_out.append(entry)
         ik_t_out = {
             limb: {
                 "bone": item["bone"],
@@ -279,6 +281,7 @@ def _handle_command(msg: dict, cache: InferenceCache, calib_store: Dict[str, dic
         return {
             "status": "ok",
             "retarget_data": {
+                "split_deform_control": bool(ret.get("split_deform_control", False)),
                 "hips_ctrl": hips_out,
                 "fk_rotations": fk_out,
                 "ik_targets": ik_t_out,

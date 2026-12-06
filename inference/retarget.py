@@ -1477,12 +1477,21 @@ def calibrate_rig(
         floor_ref_y_m = 0.0
 
     # 7. Rigid control offsets:
-    #    - Hips COG control offset relative to deform Hips
+    #    - Per-slot control rigid offset relative to its paired deform joint (drives Hips + translating IK-spine/head controls)
     hips_ctrl_offset = np.eye(4, dtype=np.float32)
-    if "Hips" in read_map and "Hips" in write_map and read_map["Hips"] != write_map["Hips"]:
-        m_def = _compose_rt4(_rot(read_map["Hips"]), _pos(read_map["Hips"]))
-        m_ctl = _compose_rt4(_rot(write_map["Hips"]), _pos(write_map["Hips"]))
-        hips_ctrl_offset = _invert_rt4(m_def) @ m_ctl
+    write_ctrl_offsets: Dict[str, np.ndarray] = {}
+    for jname in canon_names:
+        rb = read_map.get(jname, "")
+        wb = write_map.get(jname, "")
+        if rb and wb and rb in rest_world_pos_m and rb in rest_world_rot and wb in rest_world_pos_m and wb in rest_world_rot:
+            if rb != wb:
+                m_def = _compose_rt4(_rot(rb), _pos(rb))
+                m_ctl = _compose_rt4(_rot(wb), _pos(wb))
+                write_ctrl_offsets[jname] = (_invert_rt4(m_def) @ m_ctl).astype(np.float32)
+            else:
+                write_ctrl_offsets[jname] = np.eye(4, dtype=np.float32)
+    if "Hips" in write_ctrl_offsets:
+        hips_ctrl_offset = write_ctrl_offsets["Hips"]
 
     #    - IK hand/foot controller offsets + rest pole vector calibration
     ik_offsets: Dict[str, np.ndarray] = {}
@@ -1539,6 +1548,7 @@ def calibrate_rig(
         "floor_ref_kind": floor_ref_kind,
         "floor_ref_y_m": floor_ref_y_m,
         "hips_ctrl_offset": hips_ctrl_offset,
+        "write_ctrl_offsets": write_ctrl_offsets,
         "ik_offsets": ik_offsets,
         "pole_calib": pole_calib,
         "mapped_count": len(read_map),
@@ -1755,8 +1765,9 @@ def retarget_motion_to_target(
             "rot": hips_rot,
         }
 
-    # FK controls in topological order (parents always before children).
+    # FK / translating core controls in topological order (parents always before children).
     fk_rotations = []
+    write_ctrl_offsets = calib.get("write_ctrl_offsets", {})
     seen_write_bones = set()
     if hips_ctrl_out is not None:
         seen_write_bones.add(hips_ctrl_out["bone"])
@@ -1768,11 +1779,20 @@ def retarget_motion_to_target(
             continue
         seen_write_bones.add(wbone)
         ctrl_rots = np.einsum("fij,jk->fik", tgt_wr[:, j_idx], q_write[j_idx]).astype(np.float32)
-        fk_rotations.append({
+        entry = {
             "canonical": jname,
             "bone": wbone,
             "rot": ctrl_rots,
-        })
+        }
+        if jname in write_ctrl_offsets:
+            off4 = write_ctrl_offsets[jname]
+            c_pos = np.zeros((num_frames, 3), dtype=np.float32)
+            for f in range(num_frames):
+                r_def = tgt_wr[f, j_idx] @ q_read[j_idx]
+                m_def = _compose_rt4(r_def, tgt_wp[f, j_idx])
+                c_pos[f] = (m_def @ off4)[:3, 3]
+            entry["pos_m"] = c_pos
+        fk_rotations.append(entry)
 
     # IK targets & poles for IK-mode limbs.
     ik_targets_out: Dict[str, dict] = {}
@@ -1812,6 +1832,7 @@ def retarget_motion_to_target(
             }
 
     return {
+        "split_deform_control": bool(calib.get("split_deform_control", False)),
         "hips_ctrl": hips_ctrl_out,
         "fk_rotations": fk_rotations,
         "ik_targets": ik_targets_out,
