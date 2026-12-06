@@ -1,7 +1,7 @@
 bl_info = {
     "name": "ML Motion Inbetweener",
     "author": "ml-Inbetweener",
-    "version": (0, 2, 0),
+    "version": (1, 0, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > Inbetweener",
     "description": "Generate neural in-between character motion from Start, End, and weighted In-Between poses.",
@@ -6419,7 +6419,7 @@ def _resolve_blender_release_version() -> str:
                     return s.split("=", 1)[1].strip().strip('"').strip("'")
         except Exception:
             pass
-    return ".".join(str(v) for v in bl_info.get("version", (0, 3, 0)))
+    return ".".join(str(v) for v in bl_info.get("version", (1, 0, 0)))
 
 
 def _draw_tab_about(layout):

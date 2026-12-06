@@ -14,12 +14,12 @@ Examples:
     py -m packaging.build_release ^
         --ckpt checkpoints/full_100style_lafan_v2/best.pt ^
         --data_pt data/full_100style_lafan_v2.pt ^
-        --version 0.3.0
+        --version 1.0.0
 
     # Fast rebuild from an already-exported ONNX folder (uses cached embedded Python runtime):
     py -m packaging.build_release ^
         --model_dir dist/model ^
-        --version 0.3.0
+        --version 1.0.0
 """
 
 import os
@@ -29,6 +29,7 @@ os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,44 @@ Quick Start inside Maya:
   3. Pick a Motion Feel preset or tweak sliders in the Feel tab.
   4. Click "Generate Motion".
 """
+
+
+def _parse_version_tuple(version: str) -> tuple:
+    """Converts a semver string like '1.2.3' or '1.2.3-beta' into a 3-int tuple for Blender bl_info."""
+    nums = [int(n) for n in re.findall(r"\d+", version)[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _stamp_blender_ui_version(init_py: Path, version: str) -> None:
+    """Stamps ``--version`` into ``bl_info['version']`` of the staged Blender entrypoint."""
+    ver_tuple = _parse_version_tuple(version)
+    text = init_py.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'("version"\s*:\s*)\([^)]*\)',
+        rf"\g<1>{ver_tuple}",
+        text,
+        count=1,
+    )
+    if count != 1:
+        raise RuntimeError(f"Could not find bl_info['version'] in {init_py}")
+    init_py.write_text(updated, encoding="utf-8")
+
+
+def _stamp_maya_pkg_version(init_py: Path, version: str) -> None:
+    """Stamps ``--version`` into ``__version__`` of the staged Maya package."""
+    text = init_py.read_text(encoding="utf-8")
+    updated, count = re.subn(
+        r'^(__version__\s*=\s*)"[^"]*"',
+        rf'\g<1>"{version}"',
+        text,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise RuntimeError(f"Could not find __version__ in {init_py}")
+    init_py.write_text(updated, encoding="utf-8")
 
 
 def _make_blender_manifest(version: str) -> str:
@@ -281,6 +320,7 @@ def build_blender_zip(
         # 1. Blender Extension manifest + addon entrypoint (dual-compatible with 3.6-4.1 via bl_info).
         (stage / "blender_manifest.toml").write_text(_make_blender_manifest(version), encoding="utf-8")
         shutil.copy2(ROOT_DIR / "blender" / "blender_inbetweener_ui.py", stage / "__init__.py")
+        _stamp_blender_ui_version(stage / "__init__.py", version)
 
         # 2. License notices (GPL-3.0 code + CC BY-NC 4.0 weights note).
         if (ROOT_DIR / "LICENSE").exists():
@@ -436,6 +476,7 @@ def build_maya_zip(
             stage / "scripts",
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
+        _stamp_maya_pkg_version(stage / "scripts" / "ml_inbetweener" / "__init__.py", version)
 
         # 4. Shared unified pure-NumPy inference engine.
         inf_dst = stage / "inference"
@@ -566,7 +607,7 @@ def parse_args() -> argparse.Namespace:
         default="all",
         help="Which DCC plug-and-play ZIP(s) to build (default: all)",
     )
-    parser.add_argument("--version", type=str, default="0.3.0", help="Release version string (default: 0.3.0)")
+    parser.add_argument("--version", type=str, default="1.0.0", help="Release version string (default: 1.0.0)")
     parser.add_argument("--out_dir", type=Path, default=Path("dist/releases"), help="Output folder for release ZIPs")
     parser.add_argument(
         "--cache_dir",

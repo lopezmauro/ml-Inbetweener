@@ -23,7 +23,7 @@ def _resolve_module_version(module_dir: Path) -> str:
                     return parts[2]
         except Exception:
             pass
-    return "0.3.0"
+    return "1.0.0"
 
 
 def _ensure_fresh_module_path(scripts_dir: Path) -> None:

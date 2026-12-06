@@ -1240,7 +1240,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                         return parts[2]
             except Exception:
                 pass
-        return str(getattr(ml_inbetweener, "__version__", "0.3.0"))
+        return str(getattr(ml_inbetweener, "__version__", "1.0.0"))
 
     def _build_tab_about(self) -> QtWidgets.QWidget:
         scroll = QtWidgets.QScrollArea()
