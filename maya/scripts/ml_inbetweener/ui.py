@@ -27,10 +27,13 @@ from ml_inbetweener import maya_bridge
 from ml_inbetweener.mapping_tab import MappingTabWidget, _CollapsibleSection
 from ml_inbetweener.qt_compat import QtCore, QtGui, QtWidgets, get_icon, get_maya_main_window
 from ml_inbetweener.style import apply_theme
+from ml_inbetweener.viewport_guides import ViewportGuidesManager
 from ml_inbetweener.worker_client import (
     IS_BUNDLED_RELEASE,
+    MODULE_ROOT,
     REPO_ROOT,
     WORKER,
+    default_ui_paths,
     load_local_skeleton_meta,
     resolve_runtime_config,
 )
@@ -171,6 +174,7 @@ class _BodyWeightsWidget(QtWidgets.QWidget):
             sp.setDecimals(2)
             sp.setValue(1.0)
             sp.setFixedWidth(76)
+            sp.setToolTip(f"{label} constraint weight: 0.0 = free, 0.5 = soft guide, 1.0 = exact pose lock")
             sp.valueChanged.connect(self.weightsChanged.emit)
             grid.addWidget(lbl, row, col)
             grid.addWidget(sp, row, col + 1)
@@ -187,20 +191,25 @@ class _BodyWeightsWidget(QtWidgets.QWidget):
 
 
 class _FloatSliderRow(QtWidgets.QWidget):
-    """Compact labeled checkbox + slider + spinbox for one Motion Feel axis (auto-pins when adjusted)."""
+    """Compact labeled checkbox + slider + spinbox + Key button for one Motion Feel axis."""
+
+    valueEdited = QtCore.Signal(str)
+    keyRequested = QtCore.Signal(str)
 
     def __init__(self, key: str, label: str, tooltip: str = "", min_val: float = -2.5, max_val: float = 2.5, parent=None):
         super().__init__(parent)
         self.key = key
         self._scale = 100.0
         self._suppress_auto_pin = False
+        self._key_state = "none"
 
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(4)
 
         self.chk = QtWidgets.QCheckBox(label)
-        self.chk.setFixedWidth(165)
-        self.chk.setToolTip(tooltip or label)
+        self.chk.setFixedWidth(160)
+        self.chk.setToolTip(f"Pin/unpin {label}: {tooltip or label}")
         self.slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.slider.setRange(int(min_val * self._scale), int(max_val * self._scale))
         self.slider.setValue(0)
@@ -211,10 +220,17 @@ class _FloatSliderRow(QtWidgets.QWidget):
         self.spin.setDecimals(2)
         self.spin.setFixedWidth(76)
         self.spin.setToolTip(tooltip or label)
+        self.btn_key = QtWidgets.QPushButton("K")
+        self.btn_key.setFixedWidth(30)
+        self.btn_key.setToolTip(
+            f"Set keyframe for '{label}' at the current Maya frame (creates ML_Inbetweener_Feel_CTRL for Graph Editor animation)"
+        )
+        self.btn_key.clicked.connect(lambda: self.keyRequested.emit(self.key))
 
         lay.addWidget(self.chk)
         lay.addWidget(self.slider, 1)
         lay.addWidget(self.spin)
+        lay.addWidget(self.btn_key)
 
         self.slider.valueChanged.connect(self._on_slider)
         self.spin.valueChanged.connect(self._on_spin)
@@ -233,18 +249,40 @@ class _FloatSliderRow(QtWidgets.QWidget):
         self.spin.blockSignals(True)
         self.spin.setValue(val / self._scale)
         self.spin.blockSignals(False)
+        if not self._suppress_auto_pin:
+            self.valueEdited.emit(self.key)
 
     def _on_spin(self, val: float) -> None:
         self._auto_pin()
         self.slider.blockSignals(True)
         self.slider.setValue(int(round(val * self._scale)))
         self.slider.blockSignals(False)
+        if not self._suppress_auto_pin:
+            self.valueEdited.emit(self.key)
 
     def _on_toggle(self, checked: bool) -> None:
         # Keep slider/spin interactive so dragging automatically pins the axis (matching Blender UX).
         style = "" if checked else "color: #888e96;"
         self.chk.setStyleSheet("font-weight: bold;" if checked else style)
-        self.spin.setStyleSheet(style)
+        self._apply_key_visuals()
+        if not self._suppress_auto_pin:
+            self.valueEdited.emit(self.key)
+
+    def _apply_key_visuals(self) -> None:
+        checked = self.chk.isChecked()
+        if self._key_state == "on_key":
+            self.spin.setStyleSheet("border: 1.5px solid #e03131; background-color: #3d2426; color: #ffffff;")
+            self.btn_key.setStyleSheet("background-color: #a61e22; border-color: #ff6b6b; color: #ffffff; font-weight: bold;")
+        elif self._key_state == "animated":
+            self.spin.setStyleSheet("border: 1px solid #c97a7e; background-color: #35282a;" + ("" if checked else " color: #b8bec5;"))
+            self.btn_key.setStyleSheet("background-color: #5c3236; border-color: #c97a7e; color: #f8d7da;")
+        else:
+            self.spin.setStyleSheet("" if checked else "color: #888e96;")
+            self.btn_key.setStyleSheet("")
+
+    def set_key_state(self, state: str) -> None:
+        self._key_state = state if state in ("on_key", "animated", "none") else "none"
+        self._apply_key_visuals()
 
     def set_state(self, enabled: bool, value: float) -> None:
         self._suppress_auto_pin = True
@@ -574,10 +612,20 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self._target_end_snap: Optional[dict] = None
         self._last_timing_ref_frames: int = 0
 
+        # Native-Maya 3D viewport guides (zero custom Maya plugins)
+        self._guides = ViewportGuidesManager()
+        self._guide_refresh_timer = QtCore.QTimer(self)
+        self._guide_refresh_timer.setSingleShot(True)
+        self._guide_refresh_timer.setInterval(30)
+        self._guide_refresh_timer.timeout.connect(self._rebuild_viewport_guides)
+        self._script_jobs: List[int] = []
+        self._was_editing_path: bool = False
+
         self._build_ui()
         apply_theme(self)
         self._load_settings()
         self._refresh_all_dynamic_ui()
+        self._install_maya_script_jobs()
 
         # Ensure initial size fits all 6 tabs horizontally and the full Poses tab vertically without scrollbars.
         self.tabs.tabBar().adjustSize()
@@ -639,7 +687,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         ps_lay = QtWidgets.QHBoxLayout(self.pose_source_bar)
         ps_lay.setContentsMargins(0, 0, 0, 0)
         self.rb_src_target = QtWidgets.QRadioButton("Target Rig Poses")
+        self.rb_src_target.setToolTip("Pose and capture Start, End, and In-Betweens directly on your mapped custom Target Rig")
         self.rb_src_canon = QtWidgets.QRadioButton("Canonical Rigs")
+        self.rb_src_canon.setToolTip("Pose standalone canonical skeletons (Start_Pose, End_Pose, InBetween) and retarget the result")
         self.rb_src_target.setChecked(True)
         self.rb_src_target.toggled.connect(self._refresh_poses_mode_ui)
         ps_lay.addWidget(self.rb_src_target)
@@ -723,8 +773,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         se_form = QtWidgets.QFormLayout()
         self.ed_start_rig = QtWidgets.QLineEdit()
         self.ed_start_rig.setPlaceholderText("Select Start Hips joint -> Use Sel")
+        self.ed_start_rig.setToolTip("Root Hips joint of the Start Pose skeleton")
         btn_pick_start = QtWidgets.QPushButton("Use Sel")
         btn_pick_start.setIcon(get_icon("search-24.png"))
+        btn_pick_start.setToolTip("Assign currently selected joint/rig as Start Pose")
         btn_pick_start.clicked.connect(lambda: self._pick_selected_into(self.ed_start_rig, True))
         r_start = QtWidgets.QHBoxLayout()
         r_start.addWidget(self.ed_start_rig, 1)
@@ -733,8 +785,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         self.ed_end_rig = QtWidgets.QLineEdit()
         self.ed_end_rig.setPlaceholderText("Select End Hips joint -> Use Sel")
+        self.ed_end_rig.setToolTip("Root Hips joint of the End Pose skeleton")
         btn_pick_end = QtWidgets.QPushButton("Use Sel")
         btn_pick_end.setIcon(get_icon("search-24.png"))
+        btn_pick_end.setToolTip("Assign currently selected joint/rig as End Pose")
         btn_pick_end.clicked.connect(lambda: self._pick_selected_into(self.ed_end_rig, True))
         r_end = QtWidgets.QHBoxLayout()
         r_end.addWidget(self.ed_end_rig, 1)
@@ -748,6 +802,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         ew_lay = QtWidgets.QVBoxLayout(ew_box)
         ew_lay.setSpacing(4)
         self.chk_end_weights = QtWidgets.QCheckBox("Soft End Pose Weights (0 = free, 0.5 = soft, 1 = lock)")
+        self.chk_end_weights.setToolTip("Enable per-body-group weights on the End Pose so specific limbs can stay soft or free instead of hard-locked")
         self.end_weights_widget = _BodyWeightsWidget()
         self.end_weights_widget.setVisible(False)
         self.chk_end_weights.toggled.connect(self.end_weights_widget.setVisible)
@@ -816,10 +871,12 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         inb_f_row = QtWidgets.QHBoxLayout()
         self.chk_inb_auto_frame = QtWidgets.QCheckBox("Auto Frame")
         self.chk_inb_auto_frame.setChecked(True)
+        self.chk_inb_auto_frame.setToolTip("Place the In-Between automatically along the timeline based on spatial distance between Start and End")
         self.spin_inb_frame = QtWidgets.QSpinBox()
         self.spin_inb_frame.setRange(2, 1200)
         self.spin_inb_frame.setValue(30)
         self.spin_inb_frame.setEnabled(False)
+        self.spin_inb_frame.setToolTip("Exact target Maya frame where this In-Between pose must be reached")
         inb_f_row.addWidget(self.chk_inb_auto_frame)
         inb_f_row.addWidget(QtWidgets.QLabel("Frame:"))
         inb_f_row.addWidget(self.spin_inb_frame)
@@ -881,28 +938,36 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.cmb_hdl_eff = QtWidgets.QComboBox()
         for key, lbl in EFFECTOR_OPTIONS:
             self.cmb_hdl_eff.addItem(lbl, key)
+        self.cmb_hdl_eff.setToolTip("Character effector (hand, foot, or head) guided toward this 3D locator")
         self.cmb_hdl_mode = QtWidgets.QComboBox()
         self.cmb_hdl_mode.addItem("Static", "HOLD")
         self.cmb_hdl_mode.addItem("Trajectory", "TRAJECTORY")
+        self.cmb_hdl_mode.setToolTip("Static: hold at the locator's current world position. Trajectory: sample animated locator position per frame.")
         self.spin_hdl_f0 = QtWidgets.QSpinBox()
         self.spin_hdl_f0.setRange(1, 1200)
         self.spin_hdl_f0.setValue(15)
+        self.spin_hdl_f0.setToolTip("First frame where this 3D handle begins pulling the effector")
         self.spin_hdl_f1 = QtWidgets.QSpinBox()
         self.spin_hdl_f1.setRange(1, 1200)
         self.spin_hdl_f1.setValue(35)
+        self.spin_hdl_f1.setToolTip("Last frame where this 3D handle influences the effector")
         self.spin_hdl_ein = QtWidgets.QSpinBox()
         self.spin_hdl_ein.setRange(0, 60)
         self.spin_hdl_ein.setValue(8)
+        self.spin_hdl_ein.setToolTip("Number of frames to smoothly ramp handle weight from 0 up to full strength")
         self.spin_hdl_eout = QtWidgets.QSpinBox()
         self.spin_hdl_eout.setRange(0, 60)
         self.spin_hdl_eout.setValue(8)
+        self.spin_hdl_eout.setToolTip("Number of frames to smoothly ramp handle weight from full strength back down to 0")
         self.spin_hdl_w = QtWidgets.QDoubleSpinBox()
         self.spin_hdl_w.setRange(0.0, 1.0)
         self.spin_hdl_w.setSingleStep(0.1)
         self.spin_hdl_w.setValue(0.9)
+        self.spin_hdl_w.setToolTip("Peak guidance strength (0 = off, 1 = strict contact/lock)")
         self.cmb_hdl_ease = QtWidgets.QComboBox()
         for key, lbl in EASE_OPTIONS:
             self.cmb_hdl_ease.addItem(lbl, key)
+        self.cmb_hdl_ease.setToolTip("Easing curve shape used for the Ease In and Ease Out ramps")
 
         h_grid.addWidget(QtWidgets.QLabel("Effector:"), 0, 0)
         h_grid.addWidget(self.cmb_hdl_eff, 0, 1)
@@ -941,12 +1006,15 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         btn_spawn_curve.clicked.connect(self._on_spawn_path_curve)
         self.ed_path_curve = QtWidgets.QLineEdit()
         self.ed_path_curve.setPlaceholderText("Optional NURBS curve")
+        self.ed_path_curve.setToolTip("Maya NURBS floor curve guiding the character's travel trajectory (right-click curve -> Control Vertex to reshape)")
         self.ed_path_curve.textChanged.connect(lambda _t: self._refresh_path_speed_label())
         btn_pick_curve = QtWidgets.QPushButton("Use Sel")
         btn_pick_curve.setIcon(get_icon("search-24.png"))
+        btn_pick_curve.setToolTip("Use currently selected Maya NURBS curve as the Floor Path")
         btn_pick_curve.clicked.connect(lambda: self._pick_selected_into(self.ed_path_curve, False))
         btn_clr_curve = QtWidgets.QPushButton("Clear")
         btn_clr_curve.setIcon(get_icon("close-24.png"))
+        btn_clr_curve.setToolTip("Clear the Floor Path Curve assignment")
         btn_clr_curve.clicked.connect(self.ed_path_curve.clear)
         r_curve.addWidget(btn_spawn_curve)
         r_curve.addWidget(self.ed_path_curve, 1)
@@ -959,7 +1027,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_path_strength.setRange(0.0, 1.0)
         self.spin_path_strength.setSingleStep(0.1)
         self.spin_path_strength.setValue(0.75)
+        self.spin_path_strength.setToolTip("How tightly the root follows the NURBS floor curve (0 = ignore path, 1 = strict tracking)")
         self.chk_auto_turn = QtWidgets.QCheckBox("Auto-Turn Pelvis Along Path")
+        self.chk_auto_turn.setToolTip("Automatically orient pelvis heading along the path tangent direction")
         self.chk_auto_turn.setChecked(True)
         r_pctrl.addWidget(QtWidgets.QLabel("Strength:"))
         r_pctrl.addWidget(self.spin_path_strength)
@@ -994,14 +1064,17 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_pm_frame = QtWidgets.QSpinBox()
         self.spin_pm_frame.setRange(2, 1199)
         self.spin_pm_frame.setValue(30)
+        self.spin_pm_frame.setToolTip("Frame at which the character arrives at this curve position")
         self.spin_pm_hold = QtWidgets.QSpinBox()
         self.spin_pm_hold.setRange(0, 300)
         self.spin_pm_hold.setValue(0)
+        self.spin_pm_hold.setToolTip("Number of frames to pause/hold at this spot on the path (Auto Duration automatically expands to fit holds)")
         self.spin_pm_pos = QtWidgets.QDoubleSpinBox()
         self.spin_pm_pos.setRange(0.0, 100.0)
         self.spin_pm_pos.setSingleStep(5.0)
         self.spin_pm_pos.setSuffix("%")
         self.spin_pm_pos.setValue(50.0)
+        self.spin_pm_pos.setToolTip("Arc-length progress along the Floor Path Curve (0% = start, 100% = end)")
         btn_snap_pm = QtWidgets.QPushButton("Snap")
         btn_snap_pm.setIcon(get_icon("snap-24.png"))
         btn_snap_pm.setToolTip("Set marker Pos% to closest point on curve to currently selected Maya object")
@@ -1009,6 +1082,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.cmb_pm_ease = QtWidgets.QComboBox()
         self.cmb_pm_ease.addItem("Smooth", "SMOOTH")
         self.cmb_pm_ease.addItem("Linear", "LINEAR")
+        self.cmb_pm_ease.setToolTip("Timing interpolation into this marker (Smooth S-curve or Linear constant speed)")
 
         pm_grid.addWidget(QtWidgets.QLabel("Frame:"), 0, 0)
         pm_grid.addWidget(self.spin_pm_frame, 0, 1)
@@ -1054,6 +1128,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.cmb_preset = QtWidgets.QComboBox()
         for key, label, _ in CURATED_FEEL_PRESETS:
             self.cmb_preset.addItem(label, key)
+        self.cmb_preset.setToolTip("Apply a curated Motion Feel preset to the axes below")
         self.cmb_preset.currentIndexChanged.connect(self._on_preset_changed)
         btn_auto_all = QtWidgets.QPushButton("Auto All")
         btn_auto_all.setIcon(get_icon("restart-24.png"))
@@ -1069,26 +1144,60 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_cfg.setRange(1.0, 4.0)
         self.spin_cfg.setSingleStep(0.1)
         self.spin_cfg.setValue(1.75)
+        self.spin_cfg.setToolTip("Classifier-Free Guidance strength: higher values push the motion stronger toward the pinned Feel axes")
         top_form.addRow("Feel Strength (CFG):", self.spin_cfg)
 
         self.cmb_step_mode = QtWidgets.QComboBox()
         self.cmb_step_mode.addItem("Auto", "auto")
         self.cmb_step_mode.addItem("Relative Step Size", "size")
         self.cmb_step_mode.addItem("Target Step Count", "count")
+        self.cmb_step_mode.setToolTip("Control stride cadence: Auto, Relative Step Size (-2.5 short to +2.5 long), or exact Target Step Count")
         self.spin_step_size = QtWidgets.QDoubleSpinBox()
         self.spin_step_size.setRange(-2.5, 2.5)
         self.spin_step_size.setSingleStep(0.1)
+        self.spin_step_size.setToolTip("Relative stride length (-2.5 = tiny shuffling steps, 0 = neutral, +2.5 = long bounding strides)")
+        self.spin_step_size.valueChanged.connect(lambda _v: self._on_feel_axis_edited("step_size"))
+        self.btn_key_step = QtWidgets.QPushButton("K")
+        self.btn_key_step.setFixedWidth(30)
+        self.btn_key_step.setToolTip("Set keyframe for Relative Step Size at current Maya frame")
+        self.btn_key_step.clicked.connect(lambda: self._on_key_feel_axis("step_size"))
         self.spin_target_steps = QtWidgets.QSpinBox()
         self.spin_target_steps.setRange(1, 40)
         self.spin_target_steps.setValue(4)
+        self.spin_target_steps.setToolTip("Desired number of footsteps across the clip")
         step_row = QtWidgets.QHBoxLayout()
         step_row.addWidget(self.cmb_step_mode, 1)
         step_row.addWidget(self.spin_step_size)
+        step_row.addWidget(self.btn_key_step)
         step_row.addWidget(self.spin_target_steps)
         self.cmb_step_mode.currentIndexChanged.connect(self._on_step_mode_changed)
         self._on_step_mode_changed()
         top_form.addRow("Step Timing:", step_row)
         top_lay.addLayout(top_form)
+
+        # Keyframe toolbar (mirrors Blender's keyable Motion Feel curves using ML_Inbetweener_Feel_CTRL)
+        kf_row = QtWidgets.QHBoxLayout()
+        btn_key_all = QtWidgets.QPushButton("Key Feel")
+        btn_key_all.setIcon(get_icon("bookmark-24.png"))
+        btn_key_all.setToolTip("Set Maya keyframes on all pinned (or animated) Feel axes at the current frame")
+        btn_key_all.clicked.connect(self._on_key_all_feel)
+        btn_sel_feel = QtWidgets.QPushButton("Graph Ctrl")
+        btn_sel_feel.setIcon(get_icon("edit-pencil-24.png"))
+        btn_sel_feel.setToolTip("Select ML_Inbetweener_Feel_CTRL so you can edit Feel animation curves in Maya's Graph Editor & Channel Box")
+        btn_sel_feel.clicked.connect(self._on_select_feel_ctrl)
+        btn_clr_keys = QtWidgets.QPushButton("Clear Keys")
+        btn_clr_keys.setIcon(get_icon("trash-24.png"))
+        btn_clr_keys.setToolTip("Delete all animation keyframes from ML_Inbetweener_Feel_CTRL")
+        btn_clr_keys.clicked.connect(self._on_clear_feel_keys)
+        self.lbl_feel_anim = QtWidgets.QLabel("")
+        self.lbl_feel_anim.setStyleSheet("color: #ff8787; font-size: 15px;")
+        self.lbl_feel_anim.setVisible(False)
+        kf_row.addWidget(btn_key_all)
+        kf_row.addWidget(btn_sel_feel)
+        kf_row.addWidget(btn_clr_keys)
+        kf_row.addStretch(1)
+        top_lay.addLayout(kf_row)
+        top_lay.addWidget(self.lbl_feel_anim)
         lay.addWidget(top_box)
 
         # Primary axes
@@ -1097,6 +1206,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         prim_lay.setSpacing(2)
         for key, lbl, tip in PRIMARY_MOTION_AXES:
             row = _FloatSliderRow(key, lbl, tooltip=tip)
+            row.valueEdited.connect(self._on_feel_axis_edited)
+            row.keyRequested.connect(self._on_key_feel_axis)
             self._axis_rows[key] = row
             prim_lay.addWidget(row)
         lay.addWidget(prim_box)
@@ -1105,6 +1216,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.sec_adv_feel = _CollapsibleSection("Advanced Feel Axes", expanded=False)
         for key, lbl, tip in ADVANCED_MOTION_AXES:
             row = _FloatSliderRow(key, lbl, tooltip=tip)
+            row.valueEdited.connect(self._on_feel_axis_edited)
+            row.keyRequested.connect(self._on_key_feel_axis)
             self._axis_rows[key] = row
             self.sec_adv_feel.content_layout.addWidget(row)
         lay.addWidget(self.sec_adv_feel)
@@ -1127,19 +1240,25 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_steps = QtWidgets.QSpinBox()
         self.spin_steps.setRange(4, 64)
         self.spin_steps.setValue(20)
+        self.spin_steps.setToolTip("Number of flow-matching ODE denoising steps (16-24 is fast and crisp; higher adds refinement)")
         self.chk_foot_ik = QtWidgets.QCheckBox("3-Pass Foot-Lock IK")
         self.chk_foot_ik.setChecked(True)
+        self.chk_foot_ik.setToolTip("Post-process contact feet with 3-pass analytical IK to eliminate foot sliding and floor penetration")
         self.chk_boundary_ease = QtWidgets.QCheckBox("Smooth Boundary Easing")
         self.chk_boundary_ease.setChecked(True)
+        self.chk_boundary_ease.setToolTip("Blend any residual seam delta gently across adjacent frames while keeping boundary poses exact")
         self.spin_ease_frames = QtWidgets.QSpinBox()
         self.spin_ease_frames.setRange(0, 16)
         self.spin_ease_frames.setValue(6)
+        self.spin_ease_frames.setToolTip("Number of frames used to ease seam transitions around locked poses")
         self.chk_boundary_ease.toggled.connect(self.spin_ease_frames.setEnabled)
         self.chk_chaining = QtWidgets.QCheckBox("Multi-Window Chaining (>120f)")
         self.chk_chaining.setChecked(True)
+        self.chk_chaining.setToolTip("Automatically chain overlapping windows so clips longer than 120 frames generate seamlessly")
         self.spin_overlap = QtWidgets.QSpinBox()
         self.spin_overlap.setRange(2, 8)
         self.spin_overlap.setValue(4)
+        self.spin_overlap.setToolTip("Overlap frame count shared between chained windows and local Range splices")
         self.chk_chaining.toggled.connect(self.spin_overlap.setEnabled)
 
         s_form.addRow("ODE Steps:", self.spin_steps)
@@ -1162,6 +1281,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.cmb_device = QtWidgets.QComboBox()
         self.cmb_device.addItem("Auto (GPU)", "auto")
         self.cmb_device.addItem("CPU Only", "cpu")
+        self.cmb_device.setToolTip("Choose GPU acceleration (DirectML/CUDA) or CPU-only inference")
         e_form.addRow("Worker Device:", self.cmb_device)
 
         if IS_BUNDLED_RELEASE:
@@ -1171,28 +1291,42 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         self.chk_custom_paths = QtWidgets.QCheckBox("Custom / Developer Paths")
         self.chk_custom_paths.setChecked(not IS_BUNDLED_RELEASE)
+        self.chk_custom_paths.setToolTip("Override the bundled ONNX runtime/model with custom Python, ONNX, or PyTorch .pt checkpoint paths")
         e_form.addRow(self.chk_custom_paths)
 
         self.dev_container = QtWidgets.QWidget()
         dev_form = QtWidgets.QFormLayout(self.dev_container)
         dev_form.setContentsMargins(0, 0, 0, 0)
 
-        def _browse_row(default_text: str, is_dir: bool = False, filt: str = "All Files (*.*)") -> Tuple[QtWidgets.QLineEdit, QtWidgets.QHBoxLayout]:
+        def _browse_row(
+            default_text: str,
+            is_dir: bool = False,
+            filt: str = "All Files (*.*)",
+            tooltip: str = "",
+            on_picked: Optional[Callable[[str], None]] = None,
+        ) -> Tuple[QtWidgets.QLineEdit, QtWidgets.QHBoxLayout]:
             ed = QtWidgets.QLineEdit(default_text)
+            if tooltip:
+                ed.setToolTip(tooltip)
             btn = QtWidgets.QPushButton()
             btn.setIcon(get_icon("folder-24.png" if is_dir else "opened-folder-24.png"))
             btn.setIconSize(QtCore.QSize(16, 16))
             btn.setFixedWidth(34)
-            btn.setToolTip("Browse..." if is_dir else "Browse file...")
+            btn.setToolTip("Browse folder..." if is_dir else "Browse file...")
 
             def _browse():
-                start = ed.text().strip() or str(REPO_ROOT)
+                raw = ed.text().strip()
+                base = Path(self.ed_proj_dir.text().strip() or str(REPO_ROOT)) if hasattr(self, "ed_proj_dir") else REPO_ROOT
+                start_p = (Path(raw) if Path(raw).is_absolute() else (base / raw)) if raw else base
+                start = str(start_p if start_p.exists() else base)
                 if is_dir:
                     p = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Folder", start)
                 else:
                     p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select File", start, filt)
                 if p:
                     ed.setText(p)
+                    if on_picked is not None:
+                        on_picked(p)
                     self._save_settings()
 
             btn.clicked.connect(_browse)
@@ -1202,20 +1336,49 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             r.addWidget(btn)
             return ed, r
 
-        self.ed_python, r_py = _browse_row("python", is_dir=False, filt="Executables (*.exe);;All Files (*.*)")
-        self.ed_proj_dir, r_pr = _browse_row(str(REPO_ROOT), is_dir=True)
-        self.ed_model, r_md = _browse_row(r"dist\model", is_dir=False, filt="Models (*.onnx *.pt);;All Files (*.*)")
-        self.ed_meta, r_mt = _browse_row(r"data\full_100style_lafan_v2.pt", is_dir=False, filt="Metadata (*.json *.pt);;All Files (*.*)")
+        def _on_model_picked(picked_path: str) -> None:
+            p = Path(picked_path)
+            if p.suffix.lower() == ".onnx":
+                sib = p.parent / "model_meta.json"
+                if sib.is_file():
+                    self.ed_meta.setText(str(sib))
+
+        def_py, def_proj, def_model, def_meta = default_ui_paths()
+        self.ed_python, r_py = _browse_row(
+            def_py,
+            is_dir=False,
+            filt="Executables (*.exe);;All Files (*.*)",
+            tooltip="Python executable with ONNX Runtime or PyTorch (bundled release uses runtime/python.exe)",
+        )
+        self.ed_proj_dir, r_pr = _browse_row(
+            def_proj,
+            is_dir=True,
+            tooltip="Root folder containing inference/worker.py (the release module folder or source repo root)",
+        )
+        self.ed_model, r_md = _browse_row(
+            def_model,
+            is_dir=False,
+            filt="Models (*.onnx *.pt);;All Files (*.*)",
+            tooltip="Path to model.onnx (bundled release: model/model.onnx) or a PyTorch .pt checkpoint",
+            on_picked=_on_model_picked,
+        )
+        self.ed_meta, r_mt = _browse_row(
+            def_meta,
+            is_dir=False,
+            filt="Metadata (*.json *.pt);;All Files (*.*)",
+            tooltip="Skeleton & style metadata: releases bundle model/model_meta.json (no .pt dataset needed); raw PyTorch .pt checkpoints use a dataset .pt",
+        )
         dev_form.addRow("Python:", r_py)
         dev_form.addRow("Project Dir:", r_pr)
         dev_form.addRow("Model (.onnx/.pt):", r_md)
-        dev_form.addRow("Dataset / Meta:", r_mt)
+        dev_form.addRow("Model Meta (.json/.pt):", r_mt)
         e_form.addRow(self.dev_container)
 
         self.chk_custom_paths.toggled.connect(self.dev_container.setVisible)
         self.dev_container.setVisible(self.chk_custom_paths.isChecked())
 
         self.chk_save_bvh = QtWidgets.QCheckBox("Also Export BVH to Temp Folder")
+        self.chk_save_bvh.setToolTip("Also write the generated motion to a temporary BVH file in addition to baking directly in Maya")
         e_form.addRow(self.chk_save_bvh)
 
         self.btn_stop_worker = QtWidgets.QPushButton("Stop Background Worker")
@@ -1358,8 +1521,9 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.chk_regen_range.setToolTip("Locally regenerate only the selected Start-End frame range of Generated_Motion")
         self.chk_regen_range.toggled.connect(self._refresh_footer_ui)
 
-        self.chk_auto_dur = QtWidgets.QCheckBox("Auto Dur")
+        self.chk_auto_dur = QtWidgets.QCheckBox("Auto Duration")
         self.chk_auto_dur.setChecked(True)
+        self.chk_auto_dur.setToolTip("Automatically estimate clip frame count from travel distance and path hold frames")
         self.chk_auto_dur.toggled.connect(self._refresh_footer_ui)
         self.lbl_dur_scale = QtWidgets.QLabel("Scale:")
         self.spin_dur_scale = QtWidgets.QDoubleSpinBox()
@@ -1367,11 +1531,14 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_dur_scale.setSingleStep(0.05)
         self.spin_dur_scale.setValue(1.0)
         self.spin_dur_scale.setFixedWidth(76)
+        self.spin_dur_scale.setToolTip("Multiplier on Auto Duration travel length (<1.0 faster/shorter, >1.0 slower/longer)")
+        self.spin_dur_scale.valueChanged.connect(self._refresh_footer_ui)
 
         self.spin_seed = QtWidgets.QSpinBox()
         self.spin_seed.setRange(0, 999999)
         self.spin_seed.setValue(42)
         self.spin_seed.setFixedWidth(92)
+        self.spin_seed.setToolTip("Random seed controlling motion variation (change or click Next Seed for a new take)")
 
         row1.addWidget(self.chk_regen_range)
         row1.addWidget(self.chk_auto_dur)
@@ -1387,23 +1554,27 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.spin_clip_start = QtWidgets.QSpinBox()
         self.spin_clip_start.setRange(1, 100000)
         self.spin_clip_start.setValue(1)
+        self.spin_clip_start.setToolTip("Start frame of the generated clip in Maya's timeline")
         self.spin_clip_start.valueChanged.connect(self._refresh_footer_ui)
 
         self.spin_clip_end = QtWidgets.QSpinBox()
         self.spin_clip_end.setRange(16, 100000)
         self.spin_clip_end.setValue(90)
+        self.spin_clip_end.setToolTip("End frame of the generated clip (active when Auto Duration is unchecked)")
         self.spin_clip_end.valueChanged.connect(self._refresh_footer_ui)
 
         self.spin_regen_start = QtWidgets.QSpinBox()
         self.spin_regen_start.setRange(1, 100000)
         self.spin_regen_start.setValue(10)
         self.spin_regen_start.setVisible(False)
+        self.spin_regen_start.setToolTip("Start frame of the local regeneration splice range")
         self.spin_regen_start.valueChanged.connect(self._refresh_footer_ui)
 
         self.spin_regen_end = QtWidgets.QSpinBox()
         self.spin_regen_end.setRange(2, 100000)
         self.spin_regen_end.setValue(60)
         self.spin_regen_end.setVisible(False)
+        self.spin_regen_end.setToolTip("End frame of the local regeneration splice range")
         self.spin_regen_end.valueChanged.connect(self._refresh_footer_ui)
 
         btn_sync_range = QtWidgets.QPushButton("Sync")
@@ -1441,14 +1612,24 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         row3.addWidget(self.btn_next_seed, 1)
         lay.addLayout(row3)
 
-        # Row 4: Status + Worker status indicator
+        # Row 4: Status + Viewport Guides toggle + Worker status indicator
         row4 = QtWidgets.QHBoxLayout()
         self.lbl_status = QtWidgets.QLabel("Ready")
         self.lbl_status.setStyleSheet("font-size: 16px;")
+        self.btn_toggle_guides = QtWidgets.QPushButton("Guides")
+        self.btn_toggle_guides.setCheckable(True)
+        self.btn_toggle_guides.setChecked(True)
+        self.btn_toggle_guides.setMinimumHeight(26)
+        self.btn_toggle_guides.setToolTip(
+            "Toggle native-Maya 3D viewport guides (ML_Inbetweener_Guides_GRP).\n"
+            "Turning off removes the guide group cleanly."
+        )
+        self.btn_toggle_guides.toggled.connect(self._on_toggle_viewport_guides)
         self.lbl_worker = QtWidgets.QLabel("Worker: Idle")
         self.lbl_worker.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lbl_worker.setStyleSheet("font-size: 16px; color: #9aa0a6;")
         row4.addWidget(self.lbl_status, 1)
+        row4.addWidget(self.btn_toggle_guides)
         row4.addWidget(self.lbl_worker)
         lay.addLayout(row4)
 
@@ -1460,31 +1641,148 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
     def _load_settings(self) -> None:
         st = QtCore.QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
-        if st.contains("python_exe"):
-            self.ed_python.setText(str(st.value("python_exe", "python")))
-        if st.contains("proj_dir"):
-            self.ed_proj_dir.setText(str(st.value("proj_dir", str(REPO_ROOT))))
-        if st.contains("model_path"):
-            self.ed_model.setText(str(st.value("model_path", r"dist\model")))
-        if st.contains("meta_path"):
-            self.ed_meta.setText(str(st.value("meta_path", r"data\full_100style_lafan_v2.pt")))
+        def_py, def_proj, def_model, def_meta = default_ui_paths()
+        saved_root = str(st.value("installed_module_root", "") or "")
+        same_install = bool(saved_root) and Path(saved_root).resolve() == MODULE_ROOT.resolve()
+
+        if same_install:
+            if st.contains("python_exe"):
+                val = str(st.value("python_exe", def_py) or "").strip()
+                if val and (val == "python" or Path(val).exists()):
+                    self.ed_python.setText(val)
+            if st.contains("proj_dir"):
+                val = str(st.value("proj_dir", def_proj) or "").strip()
+                if val and Path(val).is_dir():
+                    self.ed_proj_dir.setText(val)
+            if st.contains("model_path"):
+                val = str(st.value("model_path", def_model) or "").strip()
+                cand = Path(val) if Path(val).is_absolute() else (Path(self.ed_proj_dir.text().strip() or def_proj) / val)
+                if val and cand.exists():
+                    self.ed_model.setText(val)
+            if st.contains("meta_path"):
+                val = str(st.value("meta_path", def_meta) or "").strip()
+                cand = Path(val) if Path(val).is_absolute() else (Path(self.ed_proj_dir.text().strip() or def_proj) / val)
+                if val and cand.exists():
+                    self.ed_meta.setText(val)
+            if st.contains("use_custom_paths") and IS_BUNDLED_RELEASE:
+                self.chk_custom_paths.setChecked(str(st.value("use_custom_paths", "false")).lower() == "true")
+        else:
+            # New or moved installation folder: reset path fields to match this module cleanly.
+            self.ed_python.setText(def_py)
+            self.ed_proj_dir.setText(def_proj)
+            self.ed_model.setText(def_model)
+            self.ed_meta.setText(def_meta)
+            self.chk_custom_paths.setChecked(not IS_BUNDLED_RELEASE)
+
         if st.contains("device"):
             idx = self.cmb_device.findData(str(st.value("device", "auto")))
             if idx >= 0:
                 self.cmb_device.setCurrentIndex(idx)
-        if st.contains("use_custom_paths") and IS_BUNDLED_RELEASE:
-            self.chk_custom_paths.setChecked(str(st.value("use_custom_paths", "false")).lower() == "true")
+        if st.contains("show_viewport_guides"):
+            self.btn_toggle_guides.setChecked(str(st.value("show_viewport_guides", "true")).lower() != "false")
 
     def _save_settings(self) -> None:
         st = QtCore.QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
+        st.setValue("installed_module_root", str(MODULE_ROOT.resolve()))
         st.setValue("python_exe", self.ed_python.text().strip())
         st.setValue("proj_dir", self.ed_proj_dir.text().strip())
         st.setValue("model_path", self.ed_model.text().strip())
         st.setValue("meta_path", self.ed_meta.text().strip())
         st.setValue("device", str(self.cmb_device.currentData() or "auto"))
         st.setValue("use_custom_paths", bool(self.chk_custom_paths.isChecked()))
+        st.setValue("show_viewport_guides", bool(self.btn_toggle_guides.isChecked()))
+
+    def _install_maya_script_jobs(self) -> None:
+        self._remove_maya_script_jobs()
+        try:
+            self._script_jobs.append(cmds.scriptJob(event=["timeChanged", self._on_maya_time_changed]))
+            self._script_jobs.append(cmds.scriptJob(event=["SelectionChanged", self._on_maya_selection_changed]))
+            cur_f = int(round(float(cmds.currentTime(q=True))))
+            self._sync_feel_from_node(cur_f, read_values=True)
+        except Exception:
+            pass
+
+    def _remove_maya_script_jobs(self) -> None:
+        for jid in self._script_jobs:
+            try:
+                if cmds.scriptJob(exists=jid):
+                    cmds.scriptJob(kill=jid, force=True)
+            except Exception:
+                pass
+        self._script_jobs.clear()
+
+    def _on_toggle_viewport_guides(self, checked: bool) -> None:
+        if checked:
+            self._schedule_guides_refresh()
+        else:
+            self._guide_refresh_timer.stop()
+            self._guides.clear()
+
+    def _schedule_guides_refresh(self) -> None:
+        if hasattr(self, "btn_toggle_guides") and not self.btn_toggle_guides.isChecked():
+            return
+        self._guide_refresh_timer.start()
+
+    def _rebuild_viewport_guides(self) -> None:
+        if not self.btn_toggle_guides.isChecked():
+            self._guides.clear()
+            return
+        curve_node = self.ed_path_curve.text().strip()
+        total_s = maya_bridge.get_curve_arc_length_m(curve_node) if (curve_node and cmds.objExists(curve_node)) else 0.0
+        clip_range = self._estimate_path_clip_range(curve_len_m=total_s if total_s > 0.05 else None)
+        try:
+            self._guides.rebuild({
+                "enabled": True,
+                "path_curve": curve_node,
+                "path_markers": self._path_markers,
+                "active_path_marker_idx": self.lst_path_markers.currentRow(),
+                "path_clip_range": clip_range,
+                "handles": self._handles,
+                "active_handle_idx": self.lst_handles.currentRow(),
+                "effector_labels": EFFECTOR_LABELS,
+                "inbetweens": self._inbetweens,
+                "active_inbetween_idx": self.lst_inbetweens.currentRow(),
+                "is_target_mode": self._is_target_pose_mode(),
+            })
+        except Exception:
+            pass
+
+    def _on_maya_time_changed(self) -> None:
+        try:
+            cur_f = int(round(float(cmds.currentTime(q=True))))
+            if self.btn_toggle_guides.isChecked():
+                self._guides.update_playhead(cur_f)
+            self._sync_feel_from_node(cur_f)
+        except Exception:
+            pass
+
+    def _on_maya_selection_changed(self) -> None:
+        if not self.btn_toggle_guides.isChecked():
+            return
+        try:
+            curve_node = self.ed_path_curve.text().strip()
+            if curve_node:
+                short_curve = curve_node.rsplit("|", 1)[-1]
+                sel = cmds.ls(selection=True, long=True) or []
+                hl = cmds.ls(hilite=True, long=True) or []
+                editing = any(
+                    s == curve_node
+                    or s.startswith(f"{curve_node}.")
+                    or f"|{short_curve}." in s
+                    or s.endswith(f"|{short_curve}")
+                    for s in (sel + hl)
+                )
+                if editing:
+                    self._was_editing_path = True
+                elif self._was_editing_path:
+                    self._was_editing_path = False
+                    self._schedule_guides_refresh()
+        except Exception:
+            pass
 
     def closeEvent(self, event) -> None:
+        self._guide_refresh_timer.stop()
+        self._remove_maya_script_jobs()
         self._save_settings()
         super().closeEvent(event)
 
@@ -1861,6 +2159,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         if 0 <= cur < len(self._inbetweens):
             self.lst_inbetweens.setCurrentRow(cur)
         self.lst_inbetweens.blockSignals(False)
+        self._schedule_guides_refresh()
 
     def _on_add_inbetween_selected(self) -> None:
         node = _selected_joint_or_transform(prefer_joint=True)
@@ -1946,6 +2245,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 cmds.select(rig, replace=True)
             except Exception:
                 pass
+        self._schedule_guides_refresh()
 
     def _on_edit_inbetween(self) -> None:
         row = self.lst_inbetweens.currentRow()
@@ -1991,6 +2291,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         if 0 <= cur < len(self._handles):
             self.lst_handles.setCurrentRow(cur)
         self.lst_handles.blockSignals(False)
+        self._schedule_guides_refresh()
 
     def _on_spawn_handle(self) -> None:
         used = {h["effector"] for h in self._handles}
@@ -2085,6 +2386,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 cmds.select(h["target"], replace=True)
             except Exception:
                 pass
+        self._schedule_guides_refresh()
 
     def _on_edit_handle(self) -> None:
         row = self.lst_handles.currentRow()
@@ -2156,7 +2458,15 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         if not self.chk_auto_dur.isChecked():
             return c0, max(c0 + 15, int(self.spin_clip_end.value()))
         arc_m = curve_len_m if (curve_len_m is not None and curve_len_m > 0.05) else 2.5
-        est_f = max(24, min(600, int(round((arc_m / 1.15) * 30.0 * float(self.spin_dur_scale.value())))))
+        travel_f = max(24, int(round((arc_m / 1.15) * 30.0 * float(self.spin_dur_scale.value()))))
+        active_m = [m for m in self._path_markers if m.get("enabled", True)]
+        extra_hold = sum(max(0, int(m.get("hold_frames", 0))) for m in active_m)
+        min_end_rel = (
+            max(int(m["frame"]) + max(0, int(m.get("hold_frames", 0))) for m in active_m) - c0 + 12
+            if active_m
+            else 0
+        )
+        est_f = max(24, min(1200, max(travel_f + extra_hold, min_end_rel)))
         return c0, c0 + est_f - 1
 
     def _refresh_path_marker_list(self) -> None:
@@ -2181,6 +2491,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self._refresh_path_speed_label()
 
     def _refresh_path_speed_label(self) -> None:
+        self._schedule_guides_refresh()
         row = self.lst_path_markers.currentRow()
         curve_node = self.ed_path_curve.text().strip()
         if not (0 <= row < len(self._path_markers)) or not curve_node or not cmds.objExists(curve_node):
@@ -2308,8 +2619,202 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self._refresh_path_marker_list()
 
     # ------------------------------------------------------------------
-    # Tab 3: Feel Handlers
+    # Tab 3: Feel Handlers + Native Maya Keyable Feel Controller
     # ------------------------------------------------------------------
+
+    FEEL_CTRL_NODE = "ML_Inbetweener_Feel_CTRL"
+
+    def _ensure_feel_ctrl_node(self, create: bool = True) -> Optional[str]:
+        """Returns (optionally creating) the Maya ``network`` node storing keyable Feel channels."""
+        node = self.FEEL_CTRL_NODE
+        if not cmds.objExists(node):
+            if not create:
+                return None
+            node = cmds.createNode("network", name=node)
+        for key in list(self._axis_rows.keys()) + ["step_size"]:
+            if not cmds.attributeQuery(key, node=node, exists=True):
+                cmds.addAttr(node, longName=key, attributeType="double", min=-2.5, max=2.5, defaultValue=0.0, keyable=True)
+            if key != "step_size":
+                use_attr = f"use_{key}"
+                if not cmds.attributeQuery(use_attr, node=node, exists=True):
+                    cmds.addAttr(node, longName=use_attr, attributeType="bool", defaultValue=False, keyable=True)
+        return node
+
+    def _on_feel_axis_edited(self, key: str) -> None:
+        if self._updating_preset:
+            return
+        node = self._ensure_feel_ctrl_node(create=False)
+        if node is None:
+            return
+        try:
+            cur_f = float(cmds.currentTime(q=True))
+            auto_k = bool(cmds.autoKeyframe(q=True, state=True))
+            if key == "step_size":
+                val = float(self.spin_step_size.value())
+                cmds.setAttr(f"{node}.step_size", val)
+                if auto_k and (cmds.keyframe(f"{node}.step_size", q=True, keyframeCount=True) or 0) > 0:
+                    cmds.setKeyframe(node, attribute="step_size", time=cur_f, value=val)
+            elif key in self._axis_rows:
+                st = self._axis_rows[key].get_state()
+                cmds.setAttr(f"{node}.{key}", float(st["value"]))
+                cmds.setAttr(f"{node}.use_{key}", bool(st["enabled"]))
+                if auto_k and (cmds.keyframe(f"{node}.{key}", q=True, keyframeCount=True) or 0) > 0:
+                    cmds.setKeyframe(node, attribute=key, time=cur_f, value=float(st["value"]))
+                    cmds.setKeyframe(node, attribute=f"use_{key}", time=cur_f, value=1.0 if st["enabled"] else 0.0)
+            self._sync_feel_from_node(int(round(cur_f)), read_values=False)
+        except Exception:
+            pass
+
+    def _on_key_feel_axis(self, key: str) -> None:
+        node = self._ensure_feel_ctrl_node(create=True)
+        if node is None:
+            return
+        cur_f = float(cmds.currentTime(q=True))
+        if key == "step_size":
+            val = float(self.spin_step_size.value())
+            cmds.setKeyframe(node, attribute="step_size", time=cur_f, value=val)
+            self.lbl_status.setText(f"Keyed Step Size = {val:.2f} at F{int(round(cur_f))}")
+        elif key in self._axis_rows:
+            row = self._axis_rows[key]
+            st = row.get_state()
+            if not st["enabled"]:
+                row.set_state(True, st["value"])
+                st = row.get_state()
+            cmds.setKeyframe(node, attribute=key, time=cur_f, value=float(st["value"]))
+            cmds.setKeyframe(node, attribute=f"use_{key}", time=cur_f, value=1.0 if st["enabled"] else 0.0)
+            self.lbl_status.setText(f"Keyed {key} = {st['value']:.2f} at F{int(round(cur_f))}")
+        self._sync_feel_from_node(int(round(cur_f)), read_values=False)
+
+    def _on_key_all_feel(self) -> None:
+        node = self._ensure_feel_ctrl_node(create=True)
+        if node is None:
+            return
+        cur_f = float(cmds.currentTime(q=True))
+        count = 0
+        for key, row in self._axis_rows.items():
+            st = row.get_state()
+            has_k = (cmds.keyframe(f"{node}.{key}", q=True, keyframeCount=True) or 0) > 0
+            if st["enabled"] or has_k:
+                cmds.setKeyframe(node, attribute=key, time=cur_f, value=float(st["value"]))
+                cmds.setKeyframe(node, attribute=f"use_{key}", time=cur_f, value=1.0 if st["enabled"] else 0.0)
+                count += 1
+        if self.cmb_step_mode.currentData() == "size" or (cmds.keyframe(f"{node}.step_size", q=True, keyframeCount=True) or 0) > 0:
+            cmds.setKeyframe(node, attribute="step_size", time=cur_f, value=float(self.spin_step_size.value()))
+            count += 1
+        self._sync_feel_from_node(int(round(cur_f)), read_values=False)
+        if count:
+            self.lbl_status.setText(f"Keyed {count} Feel channel(s) at F{int(round(cur_f))}")
+        else:
+            self.lbl_status.setText("Pin a Feel slider (or click its 'K' button) before keying")
+
+    def _on_select_feel_ctrl(self) -> None:
+        node = self._ensure_feel_ctrl_node(create=True)
+        if node and cmds.objExists(node):
+            cmds.select(node, replace=True)
+            self.lbl_status.setText(f"Selected {node} (open Graph Editor / Channel Box)")
+
+    def _on_clear_feel_keys(self) -> None:
+        node = self._ensure_feel_ctrl_node(create=False)
+        if node and cmds.objExists(node):
+            cmds.cutKey(node, clear=True)
+            self.lbl_status.setText("Cleared all Feel keyframes")
+        self._sync_feel_from_node(int(round(float(cmds.currentTime(q=True)))), read_values=False)
+
+    def _sync_feel_from_node(self, cur_frame: int, read_values: bool = True) -> None:
+        """Evaluates Maya Feel animation curves at ``cur_frame`` and updates slider visuals."""
+        node = self._ensure_feel_ctrl_node(create=False)
+        if node is None:
+            for row in self._axis_rows.values():
+                row.set_key_state("none")
+            if hasattr(self, "btn_key_step"):
+                self.btn_key_step.setStyleSheet("")
+            if hasattr(self, "lbl_feel_anim"):
+                self.lbl_feel_anim.setVisible(False)
+            return
+
+        anim_curves = 0
+        self._updating_preset = True
+        try:
+            for key, row in self._axis_rows.items():
+                attr = f"{node}.{key}"
+                k_times = cmds.keyframe(attr, q=True, timeChange=True) or []
+                if len(k_times) >= 2:
+                    anim_curves += 1
+                if k_times:
+                    on_k = any(abs(float(t) - float(cur_frame)) < 1e-3 for t in k_times)
+                    row.set_key_state("on_key" if on_k else "animated")
+                    if read_values:
+                        v = float(cmds.getAttr(attr, time=cur_frame))
+                        use_attr = f"{node}.use_{key}"
+                        en = bool(cmds.getAttr(use_attr, time=cur_frame)) if cmds.attributeQuery(f"use_{key}", node=node, exists=True) else True
+                        row.set_state(en, max(-2.5, min(2.5, v)))
+                else:
+                    row.set_key_state("none")
+
+            s_attr = f"{node}.step_size"
+            s_times = cmds.keyframe(s_attr, q=True, timeChange=True) or []
+            if len(s_times) >= 2:
+                anim_curves += 1
+            if s_times:
+                on_k = any(abs(float(t) - float(cur_frame)) < 1e-3 for t in s_times)
+                self.btn_key_step.setStyleSheet(
+                    "background-color: #a61e22; border-color: #ff6b6b; color: #ffffff; font-weight: bold;"
+                    if on_k
+                    else "background-color: #5c3236; border-color: #c97a7e; color: #f8d7da;"
+                )
+                if read_values:
+                    self.spin_step_size.blockSignals(True)
+                    self.spin_step_size.setValue(max(-2.5, min(2.5, float(cmds.getAttr(s_attr, time=cur_frame)))))
+                    self.spin_step_size.blockSignals(False)
+            else:
+                self.btn_key_step.setStyleSheet("")
+        finally:
+            self._updating_preset = False
+
+        if anim_curves > 0:
+            self.lbl_feel_anim.setText(f"Animated: {anim_curves} Feel curve{'s' if anim_curves != 1 else ''} on {node}")
+            self.lbl_feel_anim.setVisible(True)
+        else:
+            self.lbl_feel_anim.setVisible(False)
+
+    def _build_style_controls_payload(self, clip_start: int, frames_val: int) -> dict:
+        """Packs current Motion Feel sliders plus any keyframed Maya animCurves (mirrors Blender)."""
+        node = self._ensure_feel_ctrl_node(create=False)
+        f0 = int(clip_start)
+        if frames_val > 0:
+            f1 = f0 + int(frames_val) - 1
+        else:
+            max_k = 0
+            if node is not None:
+                for k in list(self._axis_rows.keys()) + ["step_size"]:
+                    kts = cmds.keyframe(f"{node}.{k}", q=True, timeChange=True) or []
+                    if len(kts) >= 2:
+                        max_k = max(max_k, int(round(max(kts))) + 1)
+            f1 = min(f0 + 1199, max(int(self.spin_clip_end.value()), max_k, f0 + 300))
+
+        controls: Dict[str, dict] = {}
+        for key, row in self._axis_rows.items():
+            entry = row.get_state()
+            if node is not None:
+                attr = f"{node}.{key}"
+                if (cmds.keyframe(attr, q=True, keyframeCount=True) or 0) >= 2:
+                    entry["values"] = [round(float(cmds.getAttr(attr, time=f)), 4) for f in range(f0, f1 + 1)]
+                    use_attr = f"{node}.use_{key}"
+                    if (cmds.keyframe(use_attr, q=True, keyframeCount=True) or 0) >= 2:
+                        entry["enabled_values"] = [1 if float(cmds.getAttr(use_attr, time=f)) >= 0.5 else 0 for f in range(f0, f1 + 1)]
+                    else:
+                        entry["enabled"] = True
+            controls[key] = entry
+
+        if self.cmb_step_mode.currentData() == "size" and node is not None:
+            s_attr = f"{node}.step_size"
+            if (cmds.keyframe(s_attr, q=True, keyframeCount=True) or 0) >= 2:
+                controls["step_size"] = {
+                    "enabled": True,
+                    "value": float(self.spin_step_size.value()),
+                    "values": [round(float(cmds.getAttr(s_attr, time=f)), 4) for f in range(f0, f1 + 1)],
+                }
+        return controls
 
     def _on_preset_changed(self, idx: int) -> None:
         if self._updating_preset or not (0 <= idx < len(CURATED_FEEL_PRESETS)):
@@ -2345,6 +2850,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
     def _on_step_mode_changed(self) -> None:
         mode = self.cmb_step_mode.currentData()
         self.spin_step_size.setVisible(mode == "size")
+        if hasattr(self, "btn_key_step"):
+            self.btn_key_step.setVisible(mode == "size")
         self.spin_target_steps.setVisible(mode == "count")
 
     # ------------------------------------------------------------------
@@ -2419,7 +2926,6 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
     # ------------------------------------------------------------------
 
     def _build_base_request(self, model_payload: dict, device: str, frames_override: Optional[int] = None) -> dict:
-        style_controls = {k: row.get_state() for k, row in self._axis_rows.items()}
         out_bvh = Path(tempfile.gettempdir()) / "ml_inbetweener" / "pred_maya.bvh"
         out_bvh.parent.mkdir(parents=True, exist_ok=True)
         clip_start = max(1, int(self.spin_clip_start.value()))
@@ -2427,6 +2933,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             frames_val = int(frames_override)
         else:
             frames_val = 0 if self.chk_auto_dur.isChecked() else max(16, int(self.spin_clip_end.value()) - clip_start + 1)
+        style_controls = self._build_style_controls_payload(clip_start=clip_start, frames_val=frames_val)
 
         return {
             **model_payload,
@@ -2480,6 +2987,12 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             prog = maya_bridge.evaluate_path_markers_progress(self._path_markers, clip_start, c_end)
             if prog is not None:
                 curve_payload["progress"] = prog
+            active_m = [m for m in self._path_markers if m.get("enabled", True)]
+            if active_m:
+                curve_payload["extra_hold_frames"] = sum(max(0, int(m.get("hold_frames", 0))) for m in active_m)
+                curve_payload["min_frames_for_markers"] = (
+                    max(int(m["frame"]) + max(0, int(m.get("hold_frames", 0))) for m in active_m) - clip_start + 12
+                )
         return curve_payload
 
     # ------------------------------------------------------------------

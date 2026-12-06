@@ -486,7 +486,14 @@ def spawn_handle_locator(
     else:
         cmds.xform(loc, ws=True, translation=(0.0, 1.2 * m_to_ui, 0.5 * m_to_ui))
     cmds.select(loc, replace=True)
-    return cmds.ls(loc, long=True)[0]
+    long_loc = cmds.ls(loc, long=True)[0]
+    try:
+        from ml_inbetweener import viewport_guides
+
+        viewport_guides.decorate_handle_locator(long_loc)
+    except Exception:
+        pass
+    return long_loc
 
 
 def spawn_path_curve(
@@ -517,7 +524,14 @@ def spawn_path_curve(
     deg = min(3, max(1, len(ui_pts) - 1))
     curve = cmds.curve(name=name, degree=deg, point=ui_pts)
     cmds.select(curve, replace=True)
-    return cmds.ls(curve, long=True)[0]
+    long_curve = cmds.ls(curve, long=True)[0]
+    try:
+        from ml_inbetweener import viewport_guides
+
+        viewport_guides.style_path_curve(long_curve)
+    except Exception:
+        pass
+    return long_curve
 
 
 def get_curve_arc_length_m(curve_node: str) -> float:
@@ -864,20 +878,31 @@ def resolve_rig_root_node(node: str) -> str:
         return node
     long_path = (cmds.ls(node, long=True) or [node])[0]
 
-    # 1. HumanIK character detection (direct or 1-hop via HIK state/controlSet/solver nodes).
-    ntype = cmds.nodeType(long_path)
-    if ntype == "HIKCharacterNode":
-        return long_path
-    hik_direct = cmds.listConnections(long_path, type="HIKCharacterNode") or []
-    if hik_direct:
-        return hik_direct[0]
-    if ntype in ("hikIKEffector", "hikFKJoint", "joint"):
-        for conn in set(cmds.listConnections(long_path, source=True, destination=True) or []):
+    # 1. HumanIK character detection (direct, 1-hop via HIKControlSetNode/solver, or via child HIK nodes).
+    def _find_hik_character(probe_node: str) -> Optional[str]:
+        if cmds.nodeType(probe_node) == "HIKCharacterNode":
+            return probe_node
+        direct = cmds.listConnections(probe_node, type="HIKCharacterNode") or []
+        if direct:
+            return direct[0]
+        for conn in set(cmds.listConnections(probe_node, source=True, destination=True) or []):
             if cmds.nodeType(conn) == "HIKCharacterNode":
                 return conn
             sub = cmds.listConnections(conn, type="HIKCharacterNode") or []
             if sub:
                 return sub[0]
+        return None
+
+    hik_char = _find_hik_character(long_path)
+    if hik_char:
+        return hik_char
+    if cmds.nodeType(long_path) == "transform":
+        for child_typ in ("hikFKJoint", "hikIKEffector", "joint"):
+            kids = cmds.listRelatives(long_path, allDescendents=True, fullPath=True, type=child_typ) or []
+            for k in kids[:4]:
+                hik_char = _find_hik_character(k)
+                if hik_char:
+                    return hik_char
 
     # 2. For DAG nodes, start at the top-level DAG root and step down only past multi-character folders.
     if not long_path.startswith("|"):
@@ -922,13 +947,19 @@ def _scope_scene_nodes(root_node: Optional[str]) -> Tuple[List[str], Set[str], S
     if root_node and cmds.objExists(root_node):
         root_long = (cmds.ls(root_node, long=True) or [root_node])[0]
         if cmds.nodeType(root_long) == "HIKCharacterNode":
-            # Pull joints & effectors connected to this HumanIK character.
-            conns = cmds.listConnections(root_long, source=True, destination=True) or []
+            # Pull deform joints AND the 2-hop HIK Control Rig (HIKControlSetNode -> hikFKJoint + hikIKEffector).
+            hop1 = list(set(cmds.listConnections(root_long, source=True, destination=True) or []))
+            hik_nodes = list(hop1)
+            for n in hop1:
+                nt = cmds.nodeType(n)
+                if nt in ("HIKControlSetNode", "HIKFK2State", "HIKState2FK", "HIKState2SK", "HIKProperty2State"):
+                    hik_nodes.extend(cmds.listConnections(n, source=True, destination=True) or [])
             desc = set()
-            for n in conns:
+            for n in set(hik_nodes):
                 for lp in (cmds.ls(n, long=True) or []):
-                    desc.add(lp)
-                    desc.update(cmds.listRelatives(lp, allDescendents=True, fullPath=True) or [])
+                    if lp.startswith("|"):
+                        desc.add(lp)
+                        desc.update(cmds.listRelatives(lp, allDescendents=True, fullPath=True) or [])
             joints_long = [n for n in desc if cmds.nodeType(n) == "joint"]
             hik_effs_long = [n for n in desc if cmds.nodeType(n) == "hikIKEffector"]
             hik_fk_long = {n for n in desc if cmds.nodeType(n) == "hikFKJoint"}
@@ -981,7 +1012,7 @@ def build_maya_rig_descriptor(root_node: Optional[str] = None) -> dict:
 
     all_long: List[str] = []
     seen_long: Set[str] = set()
-    for seq in (joints_long, sorted(nurbs_ctrl_long), hik_effs_long):
+    for seq in (joints_long, sorted(hik_fk_long), sorted(nurbs_ctrl_long), hik_effs_long):
         for lp in seq:
             if lp not in seen_long:
                 seen_long.add(lp)
@@ -1130,13 +1161,75 @@ def build_maya_rig_descriptor(root_node: Optional[str] = None) -> dict:
         except Exception:
             continue
 
+    # Collect Maya HumanIK control-rig links (HIKCharacterNode <-> HIKControlSetNode) as generic constraints.
+    hik_eff_set = set(hik_effs_long)
+    if hik_fk_long or hik_effs_long:
+        hik_chars: Set[str] = set()
+        if root_node and cmds.objExists(root_node) and cmds.nodeType(root_node) == "HIKCharacterNode":
+            hik_chars.add(root_node)
+        else:
+            for hc in (cmds.ls(type="HIKCharacterNode") or []):
+                hik_chars.add(hc)
+        hik_eff_slot_aliases = {
+            "HipsEffector": "Hips",
+            "LeftWristEffector": "LeftHand",
+            "LeftHandEffector": "LeftHand",
+            "RightWristEffector": "RightHand",
+            "RightHandEffector": "RightHand",
+            "LeftAnkleEffector": "LeftFoot",
+            "LeftFootEffector": "LeftFoot",
+            "RightAnkleEffector": "RightFoot",
+            "RightFootEffector": "RightFoot",
+            "HeadEffector": "Head",
+        }
+        for hc in hik_chars:
+            try:
+                # Map HIK slot attribute -> deform joint name
+                char_slots: Dict[str, str] = {}
+                c_pairs = cmds.listConnections(hc, plugs=True, connections=True, source=True, destination=True) or []
+                for i in range(0, len(c_pairs) - 1, 2):
+                    attr_name = c_pairs[i].split(".", 1)[-1]
+                    other_node = c_pairs[i + 1].split(".", 1)[0]
+                    olp = (cmds.ls(other_node, long=True) or [""])[0]
+                    if olp in long_to_name and cmds.nodeType(olp) == "joint":
+                        char_slots[attr_name] = long_to_name[olp]
+                # Pair with HIKControlSetNode slot attributes -> hikFKJoint / hikIKEffector
+                for cs in set(cmds.listConnections(hc, type="HIKControlSetNode") or []):
+                    cs_pairs = cmds.listConnections(cs, plugs=True, connections=True, source=True, destination=True) or []
+                    for i in range(0, len(cs_pairs) - 1, 2):
+                        attr_name = cs_pairs[i].split(".", 1)[-1]
+                        other_node = cs_pairs[i + 1].split(".", 1)[0]
+                        olp = (cmds.ls(other_node, long=True) or [""])[0]
+                        if olp not in long_to_name:
+                            continue
+                        ctrl_name = long_to_name[olp]
+                        if olp in hik_fk_long and attr_name in char_slots:
+                            constraints.setdefault(char_slots[attr_name], []).append({
+                                "type": "COPY_TRANSFORMS",
+                                "subtarget": ctrl_name,
+                                "pole_subtarget": "",
+                                "influence": 1.0,
+                                "mute": False,
+                            })
+                        elif olp in hik_eff_set:
+                            mapped_slot = hik_eff_slot_aliases.get(attr_name, "")
+                            if mapped_slot and mapped_slot in char_slots:
+                                constraints.setdefault(char_slots[mapped_slot], []).append({
+                                    "type": "IK",
+                                    "subtarget": ctrl_name,
+                                    "pole_subtarget": "",
+                                    "influence": 1.0,
+                                    "mute": False,
+                                })
+            except Exception:
+                continue
+
     control_info: Dict[str, dict] = {}
     visible_free_controls: List[str] = []
-    hik_eff_set = set(hik_effs_long)
     for lp in all_long:
         uname = long_to_name[lp]
-        # Keep HIK FK joints and wired ikHandle/pole controls discoverable even when hidden by an IK/FK switch.
-        vis = _is_dag_visible(lp) or (lp in hik_fk_long) or (lp in wired_ik_long)
+        # Keep HIK FK/IK controls and wired ikHandle/pole controls discoverable even when hidden by an IK/FK switch.
+        vis = _is_dag_visible(lp) or (lp in hik_fk_long) or (lp in hik_eff_set) or (lp in wired_ik_long)
         free_loc = any(_free_channel_axes(lp, ("tx", "ty", "tz")))
         free_rot = any(_free_channel_axes(lp, ("rx", "ry", "rz")))
         has_shape = (lp in nurbs_ctrl_long) or (lp in hik_eff_set) or (lp in hik_fk_long)
@@ -1246,23 +1339,25 @@ def probe_maya_control_rig_sensitivity(profile: dict, rig_desc: dict) -> dict:
             return {}
         orig = cmds.getAttr(f"{dag}.translate")[0]
         deltas: Dict[str, float] = {}
-        try:
-            for axis_i, attr in enumerate(("tx", "ty", "tz")):
-                if free_t[axis_i]:
-                    cmds.setAttr(f"{dag}.{attr}", orig[axis_i] + nudge_ui)
-                    break
-            for s, bp in base_pos.items():
-                np_ = _world_rp_bvh_m(node_paths[read_map[s]], scale_m, z_up)
-                deltas[s] = _dist3(np_, bp)
-        except Exception:
-            pass
-        finally:
-            for axis_i, attr in enumerate(("tx", "ty", "tz")):
-                if free_t[axis_i]:
-                    try:
-                        cmds.setAttr(f"{dag}.{attr}", orig[axis_i])
-                    except Exception:
-                        pass
+        # Test each free translation axis (e.g. a T-pose left arm pointing along +X cannot stretch further along +X,
+        # whereas +Y bends it cleanly) and keep max displacement per watched deform joint.
+        for axis_i, attr in enumerate(("tx", "ty", "tz")):
+            if not free_t[axis_i]:
+                continue
+            try:
+                cmds.setAttr(f"{dag}.{attr}", orig[axis_i] + nudge_ui)
+                for s, bp in base_pos.items():
+                    np_ = _world_rp_bvh_m(node_paths[read_map[s]], scale_m, z_up)
+                    d = _dist3(np_, bp)
+                    if d > deltas.get(s, 0.0):
+                        deltas[s] = d
+            except Exception:
+                pass
+            finally:
+                try:
+                    cmds.setAttr(f"{dag}.{attr}", orig[axis_i])
+                except Exception:
+                    pass
         return deltas
 
     def _test_rotate(cname: str) -> Dict[str, float]:
@@ -1337,6 +1432,69 @@ def probe_maya_control_rig_sensitivity(profile: dict, rig_desc: dict) -> dict:
             if best_h:
                 write_map["Hips"] = best_h
 
+        # 1b. Verify / find live Head control (handles matrix/expression-driven Head controls).
+        if "Head" in base_pos:
+            head_rdag = node_paths[read_map["Head"]]
+
+            def _head_rot_delta_deg(cname: str) -> float:
+                dag = node_paths.get(cname)
+                if not dag or not cmds.objExists(dag):
+                    return 0.0
+                free_r = _free_channel_axes(dag, ("rx", "ry", "rz"))
+                if not any(free_r):
+                    return 0.0
+                r0 = _world_rot_col_matrix(head_rdag)
+                orig = cmds.getAttr(f"{dag}.rotate")[0]
+                best_deg = 0.0
+                for axis_i, attr in enumerate(("rx", "ry", "rz")):
+                    if not free_r[axis_i]:
+                        continue
+                    try:
+                        cmds.setAttr(f"{dag}.{attr}", orig[axis_i] + 8.0)
+                        r1 = _world_rot_col_matrix(head_rdag)
+                        tr = sum(r0[r][c] * r1[r][c] for r in range(3) for c in range(3))
+                        ang = math.degrees(math.acos(max(-1.0, min(1.0, 0.5 * (tr - 1.0)))))
+                        if ang > best_deg:
+                            best_deg = ang
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            cmds.setAttr(f"{dag}.{attr}", orig[axis_i])
+                        except Exception:
+                            pass
+                return best_deg
+
+            head_c = write_map.get("Head", "")
+            head_ok = False
+            if head_c and head_c in node_paths:
+                if _head_rot_delta_deg(head_c) >= 3.0:
+                    head_ok = True
+            if not head_ok:
+                best_hd, best_deg = "", 3.0
+                tp_hd = base_pos["Head"]
+                hd_cands = []
+                for c in cands:
+                    if c not in rest_pos:
+                        continue
+                    low = c.lower()
+                    if any(k in low for k in skip_words + ("jaw", "eye", "brow", "lip", "tongue", "hair", "ear", "neck", "main", "master", "global")):
+                        continue
+                    d = _dist3(rest_pos[c], tp_hd)
+                    if d <= 0.35:
+                        hd_cands.append((0 if "head" in low else 1, d, c))
+                hd_cands.sort()
+                for _, _, c in hd_cands[:12]:
+                    deg = _head_rot_delta_deg(c)
+                    if deg > best_deg:
+                        dt = _test_translate(c)
+                        if dt.get("Hips", 0.0) < 0.01:
+                            best_deg, best_hd = deg, c
+                            if deg >= 7.0:
+                                break
+                if best_hd:
+                    write_map["Head"] = best_hd
+
         # 2. Empirically verify IK vs FK mode per limb (hands & feet).
         limb_spec = {
             "left_arm": ("LeftShoulder", "LeftElbow", "LeftWrist", "left"),
@@ -1351,7 +1509,7 @@ def probe_maya_control_rig_sensitivity(profile: dict, rig_desc: dict) -> dict:
             ok_ik = False
             if tgt:
                 dt = _test_translate(tgt)
-                if dt.get(end_slot, 0.0) > 0.015 and dt.get("Hips", 0.0) < 0.01:
+                if dt.get(end_slot, 0.0) > 0.015 and dt.get(end_slot, 0.0) > 2.5 * dt.get("Hips", 0.0):
                     ok_ik = True
                     limb_modes[limb] = "IK"
             if not ok_ik:
@@ -1360,7 +1518,7 @@ def probe_maya_control_rig_sensitivity(profile: dict, rig_desc: dict) -> dict:
                     if any(k in c.lower() for k in ("shldr", "shoulder", "fk")):
                         continue
                     dt = _test_translate(c)
-                    if dt.get(end_slot, 0.0) > best_d and dt.get("Hips", 0.0) < 0.01:
+                    if dt.get(end_slot, 0.0) > best_d and dt.get(end_slot, 0.0) > 2.5 * dt.get("Hips", 0.0):
                         best_d, best_c = dt[end_slot], c
                 if best_c:
                     ik_controls[limb]["target"] = best_c
@@ -1424,8 +1582,8 @@ def _mmatrix_to_rotmat_col(m: om2.MMatrix) -> List[List[float]]:
 
 
 def _joint_orient_col_matrix(dag_path: str) -> Optional[List[List[float]]]:
-    """Returns 3x3 column-vector jointOrient matrix if ``dag_path`` is a joint with non-zero orient."""
-    if cmds.nodeType(dag_path) != "joint":
+    """Returns 3x3 column-vector jointOrient matrix for any joint/hikFKJoint with non-zero orient."""
+    if not cmds.attributeQuery("jointOrient", node=dag_path, exists=True):
         return None
     try:
         jo = cmds.getAttr(f"{dag_path}.jointOrient")[0]
@@ -1433,6 +1591,21 @@ def _joint_orient_col_matrix(dag_path: str) -> Optional[List[List[float]]]:
             return None
         deg2rad = math.pi / 180.0
         eu = om2.MEulerRotation(jo[0] * deg2rad, jo[1] * deg2rad, jo[2] * deg2rad, om2.MEulerRotation.kXYZ)
+        return _mmatrix_to_rotmat_col(eu.asMatrix())
+    except Exception:
+        return None
+
+
+def _rotate_axis_col_matrix(dag_path: str) -> Optional[List[List[float]]]:
+    """Returns 3x3 column-vector rotateAxis matrix for any transform/joint/hikFKJoint with non-zero rotateAxis."""
+    if not cmds.attributeQuery("rotateAxis", node=dag_path, exists=True):
+        return None
+    try:
+        ra = cmds.getAttr(f"{dag_path}.rotateAxis")[0]
+        if abs(ra[0]) < 1e-7 and abs(ra[1]) < 1e-7 and abs(ra[2]) < 1e-7:
+            return None
+        deg2rad = math.pi / 180.0
+        eu = om2.MEulerRotation(ra[0] * deg2rad, ra[1] * deg2rad, ra[2] * deg2rad, om2.MEulerRotation.kXYZ)
         return _mmatrix_to_rotmat_col(eu.asMatrix())
     except Exception:
         return None
@@ -1480,6 +1653,9 @@ def _apply_world_transform_maya(
         r_jo = _joint_orient_col_matrix(dag_path)
         if r_jo is not None:
             r_loc = _mat3_transpose_mul(r_jo, r_loc)
+        r_ra = _rotate_axis_col_matrix(dag_path)
+        if r_ra is not None:
+            r_loc = _mat3_mul(r_loc, _mat3_transpose(r_ra))
 
         rot_order = int(cmds.getAttr(f"{dag_path}.rotateOrder"))
         tm = om2.MTransformationMatrix(_rotmat_col_to_mmatrix(r_loc))
@@ -1796,20 +1972,37 @@ def bake_retargeted_to_maya_rig(
             except Exception:
                 pass
 
+    is_control_rig = bool(retarget_data.get("split_deform_control", False))
     hips_ctrl = retarget_data.get("hips_ctrl")
     fk_list = list(retarget_data.get("fk_rotations", []))
     ik_targets = dict(retarget_data.get("ik_targets", {}))
     ik_poles = dict(retarget_data.get("ik_poles", {}))
 
-    fk_pre_ik = sorted(
-        [item for item in fk_list if "toe" not in str(item.get("canonical", "")).lower()],
-        key=lambda item: _CANONICAL_DEPTH.get(str(item.get("canonical", "")), 10),
-    )
-    fk_toes = [item for item in fk_list if "toe" in str(item.get("canonical", "")).lower()]
-
     def _resolve(bname: str) -> Optional[str]:
         dag = node_paths.get(bname, bname)
         return dag if (dag and cmds.objExists(dag)) else None
+
+    # Sort Hips + Pre-IK controls by TRUE Maya DAG depth (parent before child) so COG/parent
+    # spine controls always evaluate before child pelvis/chest controls on any rig architecture.
+    _TRANSLATABLE_CORE_SLOTS = {
+        "Hips", "Chest", "Chest2", "Chest3", "Chest4", "Neck", "Head", "LeftCollar", "RightCollar",
+    }
+    pre_ik_items: List[Tuple[int, int, str, str, dict, bool]] = []
+    if hips_ctrl is not None:
+        hdag = _resolve(hips_ctrl["bone"])
+        if hdag:
+            pre_ik_items.append((hdag.count("|"), 0, "Hips", hdag, hips_ctrl, True))
+    for item in fk_list:
+        canon = str(item.get("canonical", ""))
+        if "toe" in canon.lower():
+            continue
+        dag = _resolve(item["bone"])
+        if not dag:
+            continue
+        use_pos = bool(is_control_rig and (canon in _TRANSLATABLE_CORE_SLOTS) and (item.get("pos_m") is not None))
+        pre_ik_items.append((dag.count("|"), _CANONICAL_DEPTH.get(canon, 10), canon, dag, item, use_pos))
+    pre_ik_items.sort(key=lambda x: (x[0], x[1]))
+    fk_toes = [item for item in fk_list if "toe" in str(item.get("canonical", "")).lower()]
 
     # Collect every target node we will touch so we can clear keys cleanly if baking animation.
     touched_dags: List[str] = []
@@ -1854,26 +2047,15 @@ def bake_retargeted_to_maya_rig(
     try:
         for f in frames_to_run:
             frame_t = float(start_frame + f)
-            # 1. Hips (world position + world rotation)
-            if hips_ctrl is not None:
-                hdag = _resolve(hips_ctrl["bone"])
-                if hdag:
-                    t_v, r_v = _apply_world_transform_maya(
-                        hdag, hips_ctrl["pos_m"][f], hips_ctrl["rot"][f],
-                        m_to_ui, z_up, prev_eulers, free_cache,
-                    )
-                    _record(hdag, frame_t, t_v, r_v)
-
-            # 2. Pre-IK FK joints top-down
-            for item in fk_pre_ik:
-                dag = _resolve(item["bone"])
-                if not dag:
-                    continue
-                _, r_v = _apply_world_transform_maya(
-                    dag, None, item["rot"][f],
+            # 1. Hips + Pre-IK controls in true Maya DAG parent-before-child order
+            #    (applies world pos + rot to Hips and translating IK-spine/core controls, rot-only to FK controls).
+            for _, _, _, dag, item, use_pos in pre_ik_items:
+                pos_f = item["pos_m"][f] if use_pos else None
+                t_v, r_v = _apply_world_transform_maya(
+                    dag, pos_f, item["rot"][f],
                     m_to_ui, z_up, prev_eulers, free_cache,
                 )
-                _record(dag, frame_t, None, r_v)
+                _record(dag, frame_t, t_v if use_pos else None, r_v)
 
             # 3. IK targets (world pos + rot) and IK poles (world pos)
             for item in ik_targets.values():
