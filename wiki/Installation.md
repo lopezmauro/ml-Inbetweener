@@ -1,3 +1,6 @@
+| [Home](Home) | ▸ Installation | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | [Custom Rig Mapping](Custom-Rig-Mapping) | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # Installation
 
 **ML Motion Inbetweener** ships as self-contained, 100% offline Windows `.zip` releases (~82 MB per DCC) on [GitHub Releases](https://github.com/lopezmauro/ml-Inbetweener/releases). Each release bundles:

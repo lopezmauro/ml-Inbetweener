@@ -1,3 +1,6 @@
+| [Home](Home) | [Installation](Installation) | ▸ Poses & Timeline | [Guides & Feel](Guides-and-Motion-Feel) | [Custom Rig Mapping](Custom-Rig-Mapping) | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # Poses and Timeline Workflow
 
 The **Poses** tab and the persistent **Sticky Footer** form the core animation loop of **ML Motion Inbetweener**: define your Start, End, and optional In-Between poses, control how strongly each body group is constrained, generate full clips or splice local frame ranges, and explore takes rapidly with **Next Seed**.

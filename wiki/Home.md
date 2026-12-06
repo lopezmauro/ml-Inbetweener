@@ -1,3 +1,6 @@
+| ▸ Home | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | [Custom Rig Mapping](Custom-Rig-Mapping) | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # ML Motion Inbetweener
 
 **ML Motion Inbetweener** is a neural 3D character motion in-betweening tool for **Blender (4.2+ Extension, compatible with 3.6–5.0)** and **Autodesk Maya (2022–2026)** by **Mauro Lopez**.

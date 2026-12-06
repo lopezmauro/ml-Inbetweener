@@ -1,3 +1,6 @@
+| [Home](Home) | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | ▸ Guides & Feel | [Custom Rig Mapping](Custom-Rig-Mapping) | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # Guides and Motion Feel
 
 Use the **Guides** tab to direct *where* limbs and the character travel in 3D space, and the **Feel** tab to direct *how* the character moves—both globally and animated over time.

@@ -1,3 +1,6 @@
+| [Home](Home) | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | ▸ Custom Rig Mapping | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # Custom Rig Mapping
 
 The **Mapping** tab lets you pose directly on your own character rig and bake generated motion straight onto its FK or IK controls—supporting both **Blender** (Rigify, CloudRig, Mixamo, custom armatures) and **Autodesk Maya** (HumanIK, mGear, AdvancedSkeleton, NURBS control rigs, pure FK skeletons).

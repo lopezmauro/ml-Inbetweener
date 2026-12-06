@@ -1,3 +1,6 @@
+| [Home](Home) | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | [Custom Rig Mapping](Custom-Rig-Mapping) | ▸ Troubleshooting |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+
 # Troubleshooting
 
 Common solutions for installation, GPU/DirectML worker startup, custom rig retargeting, guides/path curves, and timeline splicing in **Blender** and **Autodesk Maya**.
