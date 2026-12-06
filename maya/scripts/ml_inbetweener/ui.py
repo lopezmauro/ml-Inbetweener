@@ -1528,10 +1528,10 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         )
         proj_lay.addWidget(
             _link_btn(
-                "Documentation / Wiki (Coming Soon)",
+                "Documentation / Wiki",
                 "document-24.png",
                 "https://github.com/lopezmauro/ml-Inbetweener/wiki",
-                "Project Wiki & user guide (work in progress)",
+                "Open Project Wiki & user guide",
             )
         )
         lay.addWidget(proj_box)

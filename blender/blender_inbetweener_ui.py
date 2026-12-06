@@ -6693,7 +6693,7 @@ def _draw_tab_about(layout):
     col = pbox.column(align=True)
     col.scale_y = 1.25
     _url_btn(col, "GitHub Repository", "https://github.com/lopezmauro/ml-Inbetweener", "github")
-    _url_btn(col, "Documentation / Wiki (Coming Soon)", "https://github.com/lopezmauro/ml-Inbetweener/wiki", "wiki", "HELP")
+    _url_btn(col, "Documentation / Wiki", "https://github.com/lopezmauro/ml-Inbetweener/wiki", "wiki", "HELP")
 
     cbox = layout.box()
     cbox.label(text="Contact", icon="COMMUNITY")
