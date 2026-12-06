@@ -7,14 +7,9 @@
 
 Powered by a **Temporal Conditional Flow Matching Transformer** (`16.68M` parameters) running on a self-contained pure-NumPy + ONNX Runtime engine, it generates full-body character locomotion between your **Start**, **End**, and optional **In-Between** poses—directly on canonical skeletons or on your own custom character rigs, with zero Python or PyTorch setup required.
 
-<!-- GIF_SLOT: 01_pose_to_pose_overview.gif | 720p | 5–6s loop
-Shot: Pose Start and End skeletons in the viewport, click Generate Motion, and play back the resulting full-body locomotion clip.
-Ready-to-drop Markdown:
-![Pose-to-pose neural motion generation](media/01_pose_to_pose_overview.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/01_pose_to_pose_overview.gif`** *(720p, 5–6s loop)*
-> Pose Start and End skeletons in the viewport, click **Generate Motion**, and play back the resulting full-body locomotion clip.
+<p align="center">
+  <img src="media/01_pose_to_pose_overview.gif" width="100%" alt="Pose-to-pose neural motion generation on Snow with Foot-Lock IK">
+</p>
 
 ---
 

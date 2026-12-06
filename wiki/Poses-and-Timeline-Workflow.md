@@ -102,14 +102,9 @@ The 7 controllable body groups are:
 
 To make the **End Pose** soft instead of hard-locked (for example, locking only where the character lands while letting the arms swing naturally), enable **`End Pose Weights`** (Blender) / **`Soft End Pose Weights (0 = free, 0.5 = soft, 1 = lock)`** (Maya) and lower individual limb weights.
 
-<!-- GIF_SLOT: 03_inbetween_soft_weights.gif | 720p | 5–6s loop
-Shot: Add an In-Between pose mid-clip, lower Left Arm and Root Position weights to soft (~0.5) vs. hard lock (1.0), and regenerate to show smooth partial guidance.
-Ready-to-drop Markdown:
-![In-Between pose with soft body-group weights](media/03_inbetween_soft_weights.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/03_inbetween_soft_weights.gif`** *(720p, 5–6s loop)*
-> Add an In-Between pose mid-clip, lower **Left Arm** and **Root Position** weights to soft (`~0.5`) vs. hard lock (`1.0`), and regenerate to show smooth partial guidance.
+<p align="center">
+  <img src="media/03_inbetween_soft_weights.gif" width="100%" alt="In-Between pose at F40 with locked right arm and soft root/left arm weights">
+</p>
 
 ---
 
@@ -133,14 +128,9 @@ Once a full clip exists (`Generated_Motion` in Blender / `Generated_Motion_GRP` 
 
 Under the hood, the solver pads at least `max(4, Overlap)` seam-lock context frames on both sides of `[Start..End]`, hard-locks those boundary context frames to the existing animation, generates the replacement interior, and splices only the selected range back into the action (and re-retargets your Target Rig if enabled). In Blender, the viewport highlights the active splice zone in **green** with **coral-red** seam-lock traces on each side.
 
-<!-- GIF_SLOT: 04_range_splice_timeline.gif | 720p | 5–6s loop
-Shot: Enable Range mode in the sticky footer (highlighting the green/coral seam-lock floor zone in Blender), click Generate Range, and scrub across the seamless splice without disturbing outer keys.
-Ready-to-drop Markdown:
-![Range mode local timeline splice regeneration](media/04_range_splice_timeline.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/04_range_splice_timeline.gif`** *(720p, 5–6s loop)*
-> Enable **Range** mode in the sticky footer (highlighting the green/coral seam-lock floor zone in Blender), click **Generate Range**, and scrub across the seamless splice without disturbing outer keys.
+<p align="center">
+  <img src="media/04_range_splice_timeline.gif" width="100%" alt="Range mode local timeline splice regeneration showing green splice zone and coral seam-lock traces">
+</p>
 
 ---
 
@@ -150,14 +140,9 @@ The **`Seed`** field (`0`–`999999`, default `42`) controls the initial noise s
 
 Click **Next Seed** (refresh icon beside `Generate Motion` in Blender / **`Next Seed`** button in Maya) to increment `Seed` by `+1` and immediately generate a new take in one click—this works in both **Full** and **Range** modes.
 
-<!-- GIF_SLOT: 05_next_seed_variations.gif | 720p | 4–5s loop
-Shot: Click the Next Seed button twice on the same Start/End poses to cycle through distinct natural locomotion variations.
-Ready-to-drop Markdown:
-![Cycling motion variations with Next Seed](media/05_next_seed_variations.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/05_next_seed_variations.gif`** *(720p, 4–5s loop)*
-> Click the **Next Seed** button twice on the same Start/End poses to cycle through distinct natural locomotion variations.
+<p align="center">
+  <img src="media/05_next_seed_variations.gif" width="100%" alt="Cycling distinct locomotion variations on the same Start and End poses using Next Seed">
+</p>
 
 ---
 

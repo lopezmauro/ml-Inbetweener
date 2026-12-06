@@ -46,14 +46,9 @@ Look at the status badge directly beneath the **`Auto-Map` / `Save` / `Load`** b
   Displays `<Template or Auto> · <mapped>/23 joints · <leg_scale>x · <T-Pose | A-Pose Ndeg | Custom T-Pose>` (plus `· Yaw Ndeg` if the rig does not face `+Z` by default).
 - **Red warning (`Missing required: ...`):** Lists any required slots that must be filled before generating or retargeting (`Hips / COG`, at least one `Spine`, `Head`, limb Upper/Lower/End bones, FK write controls when split, and `Hand IK` / `Foot IK` targets for limbs set to `IK` mode).
 
-<!-- GIF_SLOT: 10_custom_rig_automap_retarget.gif | 720p | 5–6s loop
-Shot: Pick a custom character rig (e.g., Rigify/CloudRig in Blender or NURBS/HIK rig in Maya), click Auto-Map, confirm green health status, and play back the retargeted motion with planted feet.
-Ready-to-drop Markdown:
-![Auto-Mapping and retargeting onto a custom character rig](media/10_custom_rig_automap_retarget.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/10_custom_rig_automap_retarget.gif`** *(720p, 5–6s loop)*
-> Pick a custom character rig (e.g., Rigify/CloudRig in Blender or NURBS/HIK rig in Maya), click **Auto-Map**, confirm green health status, and play back the retargeted motion with planted feet.
+<p align="center">
+  <img src="media/10_custom_rig_automap_retarget.gif" width="100%" alt="Auto-mapped CloudRig v4 character (Snow) performing a dynamic curved strut with Foot-Lock IK">
+</p>
 
 ---
 
@@ -125,6 +120,10 @@ Shipped templates live in `mapping_templates/`:
 ---
 
 ## Rig-Specific Tips (Blender & Maya)
+
+<p align="center">
+  <img src="media/11_several_rig_automap_retarget.gif" width="100%" alt="One-click Auto-Map retargeting across multiple diverse character rigs: realistic control rigs, stylized short-legged characters, and FK skeletons">
+</p>
 
 - **Rigify & CloudRig (Blender):** Both templates automatically configure `split_deform_control = true`, read from `DEF-*` deform bones, write to `torso` / `TORSO-Spine` + `FK-*` + `IK-*` controls, and enable pole vector switches via `rig_prop_overrides` when limbs are in `IK` mode. Make sure your rig's IK/FK switches match your chosen Drive Mode (or use **`Auto-Map` -> `Detect Automatically`** so live micro-nudge probing matches your rig's current switch state).
 - **Maya HumanIK:** Selecting the `HIKCharacterNode`, any `hikIKEffector`, `hikFKJoint`, or a rig child with **`Use Sel`** automatically pulls both deform joints and the 2-hop HIK Control Rig (`HIKControlSetNode`).

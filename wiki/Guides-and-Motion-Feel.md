@@ -48,14 +48,9 @@ Use the **Guides** tab to direct *where* limbs and the character travel in 3D sp
 | **`Ease` Curve** | `Smooth (S-Curve)` | Shape of the ease ramps: **`Smooth (S-Curve)`**, **`Linear`**, **`Ease In (Quad)`**, **`Ease Out (Quad)`**, or **`Cubic (Steep S)`**. |
 | **`Weight`** | `1.0` *(Blender)* / `0.9` *(Maya)* | Peak guidance strength (`0.0` = off, `1.0` = strict contact/reach). |
 
-<!-- GIF_SLOT: 06_effector_handle_reach.gif | 720p | 5–6s loop
-Shot: Spawn a Right Hand 3D Handle (Static or animated Trajectory), adjust Ease In / Ease Out, and play back the character smoothly reaching through the target trail.
-Ready-to-drop Markdown:
-![3D Effector Handle guiding a character hand reach](media/06_effector_handle_reach.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/06_effector_handle_reach.gif`** *(720p, 5–6s loop)*
-> Spawn a **Right Hand** 3D Handle (`Static` or animated `Trajectory`), adjust **Ease In / Ease Out**, and play back the character smoothly reaching through the target trail.
+<p align="center">
+  <img src="media/06_effector_handle_reach.gif" width="100%" alt="3D Effector Handle guiding Snow's right hand along an animated trajectory with live trail and halo">
+</p>
 
 ---
 
@@ -76,15 +71,6 @@ The **Floor Path Curve** guides the character's root trajectory across the floor
      - **`Ctrl+T`** — Adjust **facing yaw offset** (`tilt`, shown by directional chevrons: cyan = forward `<30°`, amber = strafe/turn `30°–135°`, magenta = backward `>135°`). Click the **Reset Facing Tilt** rewind button next to `Spawn` to zero all tilts.
      - Scrubbing the timeline shows a speed-colored centerline (blue = pause, green = walk, orange = run), frame beads every 5 frames, and a live green **Playhead Ghost** ring.
    - **Maya (Degree-3 NURBS Curve):** Right-click `Motion_Path` -> **Control Vertex** and move CVs to reshape the trajectory (click **`Use Sel`** to assign any existing NURBS curve, or **`Clear`** to detach). Native viewport guides (`ML_Inbetweener_Guides_GRP`) automatically update direction chevrons, Timing Marker pins, and the live green **Playhead Ghost** ring as you scrub. *(Maya NURBS curves use uniform corridor width and tangent facing without per-CV radius/tilt editing.)*
-
-<!-- GIF_SLOT: 07_floor_path_curve_edit.gif | 720p | 5–6s loop
-Shot: Spawn Motion_Path, sculpt a turn in Edit Mode using G, widen corridor rails with Alt+S, twist facing chevrons with Ctrl+T for a sidestep/backward segment, and generate.
-Ready-to-drop Markdown:
-![Sculpting Floor Path Curve trajectory, corridor width, and facing yaw](media/07_floor_path_curve_edit.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/07_floor_path_curve_edit.gif`** *(720p, 5–6s loop)*
-> Spawn `Motion_Path`, sculpt a turn in Edit Mode using `G`, widen corridor rails with `Alt+S`, twist facing chevrons with `Ctrl+T` for a sidestep/backward segment, and generate.
 
 ---
 
@@ -114,14 +100,9 @@ Both Blender and Maya calculate and display real-time incoming and outgoing trav
 | `1.9 – 3.6 m/s` | **`Run`** | Jogging to fast running |
 | `>= 3.6 m/s` | **`Fast!`** | High-speed sprint (turns into a **red warning / error icon above `4.2 m/s`**, indicating you should spread frames further apart or shorten the segment) |
 
-<!-- GIF_SLOT: 08_path_timing_markers.gif | 720p | 5–6s loop
-Shot: Add a Path Timing Marker with a Hold pause, watch live In / Out m/s speed tags update, and play back the character walking, pausing, and accelerating along the curve.
-Ready-to-drop Markdown:
-![Path Timing Markers with hold pause and live speed feedback](media/08_path_timing_markers.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/08_path_timing_markers.gif`** *(720p, 5–6s loop)*
-> Add a Path Timing Marker with a **Hold** pause, watch live `In / Out m/s` speed tags update, and play back the character walking, pausing, and accelerating along the curve.
+<p align="center">
+  <img src="media/07_floor_path_curve_edit.gif" width="100%" alt="Floor Path Curve with Path Timing Marker hold pause, live walk speed feedback, and Playhead Ghost">
+</p>
 
 ---
 
@@ -212,11 +193,6 @@ You can keyframe Feel sliders across the timeline so a character smoothly transi
    - Click **`Clear Keys`** to delete all animation curves from `ML_Inbetweener_Feel_CTRL`.
 3. An **`Animated: N Feel curve(s) on ML_Inbetweener_Feel_CTRL`** badge confirms active time-varying curves before you generate.
 
-<!-- GIF_SLOT: 09_motion_feel_presets_and_keys.gif | 720p | 5–6s loop
-Shot: Pick a Feel preset (e.g., Sneaky / Crouched or Happy / Skip), drag a slider to auto-pin it (or keyframe a mid-clip Feel transition), and compare the generated gait.
-Ready-to-drop Markdown:
-![Applying Motion Feel presets and animating Feel transitions](media/09_motion_feel_presets_and_keys.gif)
--->
-> [!NOTE]
-> **Showcase GIF Placeholder — `media/09_motion_feel_presets_and_keys.gif`** *(720p, 5–6s loop)*
-> Pick a Feel preset (e.g., `Sneaky / Crouched` or `Happy / Skip`), drag a slider to auto-pin it (or keyframe a mid-clip Feel transition), and compare the generated gait.
+<p align="center">
+  <img src="media/09_motion_feel_presets_and_keys.gif" width="100%" alt="Time-varying keyframed Motion Feel transition from Sneaky/Crouched to Happy/Skip">
+</p>
