@@ -429,11 +429,21 @@ def score_bone_name_roles(name: str) -> Tuple[Dict[str, float], Dict[str, bool]]
     num_r = len(roles)
 
     best_scores = np.zeros(num_r, dtype=np.float32)
+    generic_limb_toks = {"arm", "leg"}
+    has_specific_part = any(
+        tok not in generic_limb_toks
+        and (vocab_index.get(tok) is not None)
+        and float(role_sim[vocab_index[tok]].max()) >= 0.70
+        for tok in tokens
+    )
     for tok in tokens:
         idx = vocab_index.get(tok)
         if idx is not None:
             vec = role_sim[idx]
-            weight = 1.15 if len(tok) >= 7 else 1.0
+            if tok in generic_limb_toks and has_specific_part:
+                weight = 0.25
+            else:
+                weight = 1.15 if len(tok) >= 7 else 1.0
             best_scores = np.maximum(best_scores, vec * weight)
         elif len(tok) >= 3 and "_" not in tok:
             cached = ngram_cache.get(tok)
@@ -468,28 +478,54 @@ def score_bone_name_roles(name: str) -> Tuple[Dict[str, float], Dict[str, bool]]
 
 
 def _is_split_limb_segment(name: str, side: Optional[str]) -> bool:
-    """Detects bendy/twist split limb sub-segments (e.g., DEF-thigh.L.001, DEF-Thigh_2.L, DEF-Thigh2.L)."""
+    """Detects bendy/twist split limb sub-segments (e.g., DEF-thigh.L.001, DEF-Thigh_2.L, shoulderTwist2_env).
+
+    Preserves sequential whole-limb chains like ``BND_L_Arm1/Arm2/Arm3`` and ``BND_L_Leg1/Leg2/Leg3``
+    as well as twist-chain roots (``Twist0``) which some rigs use as their sole upper-limb deform joint.
+    """
     if side is None:
         return False
     low = name.lower()
     if re.search(r"\.00[1-9]$", low):
         return True
-    if re.search(r"[_\-]?[2-9][._\-](l|r|left|right)$", low):
+    if re.search(r"twist[_\-]?[1-9]", low):
         return True
-    if re.search(r"(thigh|shin|knee|calf|arm|forearm|upperarm|lowerarm|leg|hand|foot)[_\-]?[2-9]", low):
+    if re.search(r"(thigh|shin|knee|calf|forearm|upperarm|lowerarm|upper_arm|lower_arm)[_\-]?[2-9]", low):
         return True
     return False
+
+
+_HARD_IGNORE_TOKENS: Set[str] = {
+    # Rig helpers / widgets / rivets / bendy sub-controls
+    "cor", "str", "hng", "os", "child", "parent", "tweak", "mch", "org", "wgt", "vis",
+    "hlp", "helper", "rivet", "rivetenv", "bend", "bendy", "splay", "thickness", "settings",
+    "chk", "stretch", "leaf", "nub", "corrective", "collision", "grip", "handgrip", "handslot",
+    # Fingers (even when compounded with 'hand', e.g., L_handThumb_ctrl, LeftHandIndex1)
+    "finger", "fingers", "thumb", "index", "middle", "ring", "pinky", "pointer",
+    "metacarpal", "phalanx", "knuckle", "fingertip",
+    # Face detail
+    "eyelid", "eyebrow", "eyelash", "eyeball", "pupil", "iris", "jaw", "tongue",
+    "mouth", "lip", "lips", "teeth", "tooth", "cheek", "nostril", "nose", "brow",
+    # Garments / hair / props (even when compounded with 'back', e.g., BND_C_SkirtBack_3, PonchoBack)
+    "skirt", "poncho", "cape", "cloak", "hood", "hair", "ponytail", "braid", "bangs",
+    "scarf", "belt", "strap", "buckle", "pouch", "ribbon", "cloth", "clothes", "dress",
+    "sleeve", "weapon", "sword", "gun", "shield", "prop", "glut", "glute", "boob", "breast",
+}
 
 
 def _is_ignored_bone(name: str, scores: Optional[Dict[str, float]] = None, flags: Optional[Dict[str, bool]] = None) -> bool:
     if flags and flags.get("mch"):
         return True
+    spaced = re.sub(r"([a-z])([A-Z])", r"\1_\2", name)
+    spaced = re.sub(r"([a-zA-Z])(\d+)", r"\1_\2", spaced)
     low = name.lower()
-    if any(k in low for k in ("handslot", "twist", "corrective", "tweak", "leaf", "weapon", "prop", "root_motion")):
+    if any(k in low for k in ("handslot", "corrective", "tweak", "weapon", "prop", "root_motion", "rivet", "poncho", "skirt", "handgrip")):
         return True
-    # Skip CloudRig / Rigify / Maya helper prefixes & suffixes (COR-, STR-, -HNG-, -OS-, _Child, _Parent, P-IK-).
-    toks = [t for t in re.split(r"[._\-\s:/\\]+", low) if t]
-    if any(t in ("cor", "str", "hng", "os", "child", "parent", "tweak", "mch", "org", "wgt", "vis", "hlp", "helper") for t in toks):
+    # Allow Twist0 / twist_0 roots (some rigs skin upper arm / thigh directly to Twist0), ignore other twist joints.
+    if "twist" in low and not re.search(r"twist[_\-]?0(?:\D|$)", low):
+        return True
+    toks = [t for t in re.split(r"[._\-\s:/\\]+", spaced.lower()) if t]
+    if any(t in _HARD_IGNORE_TOKENS for t in toks):
         return True
     if scores:
         ign = float(scores.get("ignore", 0.0))
@@ -584,14 +620,24 @@ def _pick_best_limb_chain(
         return ("", "", "")
 
     def _slot_score(b: str, role: str, y_tgt: float) -> float:
-        sem = float(bone_scores.get(b, {}).get(role, 0.0))
+        b_sc = bone_scores.get(b, {})
+        sem = float(b_sc.get(role, 0.0))
+        # A left/right side-tagged 'hip' bone (e.g., L_leg_hipTwist0_env, LeftHip) is the thigh joint.
+        if role == "thigh":
+            sem = max(sem, 0.90 * float(b_sc.get("hips", 0.0)))
         geo = 0.0
         if b in norm_coords:
             nx, ny, _ = norm_coords[b]
             geo = max(0.0, 1.0 - abs(ny - y_tgt) / 0.35)
             if (side_lbl == "left" and nx < -0.02) or (side_lbl == "right" and nx > 0.02):
                 geo -= 0.5
-        return 1.25 * sem + 0.45 * geo
+        low_b = b.lower()
+        pen = 0.0
+        if "twist" in low_b:
+            pen += 0.20
+        if re.search(r"end(?:[_\-.]|$)", low_b):
+            pen += 0.30
+        return 1.25 * sem + 0.45 * geo - pen
 
     top_r = sorted(candidates, key=lambda b: _slot_score(b, slot_roles[0], slot_y_targets[0]), reverse=True)[:10]
     top_m = sorted(candidates, key=lambda b: _slot_score(b, slot_roles[1], slot_y_targets[1]), reverse=True)[:10]
@@ -777,6 +823,7 @@ def auto_map_rig(
         b for b in raw_pool
         if (not _is_ignored_bone(b, bone_scores[b], bone_flags[b]))
         and (not _is_split_limb_segment(b, bone_sides[b]))
+        and (not bone_flags[b].get("pole"))
     ]
     if len(pool) < 8:
         pool = [b for b in raw_pool if not _is_split_limb_segment(b, bone_sides[b])] or list(raw_pool)
@@ -833,6 +880,8 @@ def auto_map_rig(
                     ts += 0.70
                 if b in norm_coords and norm_coords[b][1] <= 0.14:
                     ts += 0.25
+                if re.search(r"end(?:[_\-.]|$)", b.lower()):
+                    ts -= 0.30
                 if ts > best_ts:
                     best_ts, best_toe = ts, b
             if best_toe:
@@ -880,7 +929,8 @@ def auto_map_rig(
     max_desc = max((desc_count.get(b, 0) for b in mid_pool), default=1) or 1
     for b in mid_pool:
         low = b.lower()
-        if low in ("root", "armature", "reference", "origin"):
+        low_toks = [t for t in re.split(r"[._\-\s:/\\]+", low) if t]
+        if low in ("root", "armature", "reference", "origin") or ("root" in low_toks and bone_scores[b].get("hips", 0.0) < 0.7):
             continue
         hs = 1.40 * bone_scores[b].get("hips", 0.0) + 0.35 * bone_scores[b].get("spine", 0.0)
         if b in norm_coords:
@@ -903,7 +953,8 @@ def auto_map_rig(
         if b in used:
             continue
         low = b.lower()
-        if low in ("root", "armature", "reference", "origin"):
+        low_toks = [t for t in re.split(r"[._\-\s:/\\]+", low) if t]
+        if low in ("root", "armature", "reference", "origin") or ("root" in low_toks and bone_scores[b].get("hips", 0.0) < 0.7):
             continue
         if b in norm_coords and norm_coords[b][1] < hips_y - 0.03:
             continue
@@ -1175,6 +1226,7 @@ def auto_map_rig(
                 + (0.50 if cslot == "Hips" and fl.get("mstr") else 0.0)
                 + (0.20 if ci.get("has_shape") else 0.0)
                 - (0.45 if fl.get("ik") and cslot not in ("LeftToe", "RightToe") else 0.0)
+                - (0.65 if "effector" in c.lower() and cslot != "Hips" else 0.0)
             )
             if ws > best_ws:
                 best_ws, best_w = ws, c
