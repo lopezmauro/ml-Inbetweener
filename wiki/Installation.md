@@ -70,6 +70,10 @@ Ready-to-drop Markdown:
    - Choose a target **`Shelf:`** (defaults to Maya's **`Animation`** shelf, or your active shelf if `Animation` is not present).
    - Click **`Open UI`**.
 
+<p align="center">
+  <img src="media/ui_installer_dialog.png" width="480" alt="Maya Install ML Motion Inbetweener prompt highlighting Shelf Button and Open UI">
+</p>
+
 ### What the Maya Installer Does Automatically
 
 - **Registers the Maya Module (`.mod`):** Writes `<userAppDir>/modules/ml_inbetweener.mod` (typically `Documents/maya/modules/ml_inbetweener.mod`) with the absolute path to your extracted folder so Maya discovers `scripts/` and `icons/` automatically on every startup:
@@ -93,6 +97,10 @@ Ready-to-drop Markdown:
 ## Hardware Device Selection (`Settings` Tab)
 
 Both Blender and Maya let you choose the inference device under **Settings -> Engine & Model**:
+
+<p align="center">
+  <img src="media/ui_settings_engine_and_solver.png" width="640" alt="Settings tab highlighting Solver & Post-Process, Worker Device, Bundled ONNX Engine, and live worker badge">
+</p>
 
 - **`Auto (GPU)`** *(default)* — Uses **`DmlExecutionProvider` (DirectML)** for bundled ONNX models on NVIDIA, AMD, and Intel Windows GPUs, or **CUDA** when running raw PyTorch `.pt` checkpoints in developer mode, automatically falling back to **CPU** if no GPU provider is available.
 - **`CPU Only`** — Forces inference onto the CPU (`CPUExecutionProvider`), keeping 100% of GPU VRAM free for heavy scenes or GPU renders.

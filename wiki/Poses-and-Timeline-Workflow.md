@@ -5,6 +5,10 @@
 
 The **Poses** tab and the persistent **Sticky Footer** form the core animation loop of **ML Motion Inbetweener**: define your Start, End, and optional In-Between poses, control how strongly each body group is constrained, generate full clips or splice local frame ranges, and explore takes rapidly with **Next Seed**.
 
+<p align="center">
+  <img src="media/ui_poses_target_and_weights.png" width="640" alt="Poses tab in Target Rig mode highlighting Pose Source switcher, Capture/Restore, Soft Body-Group Weights, and Footer controls">
+</p>
+
 ---
 
 ## Target Rig Mode vs. Canonical Rigs Mode

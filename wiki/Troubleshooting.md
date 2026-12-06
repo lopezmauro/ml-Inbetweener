@@ -50,6 +50,10 @@ Common solutions for installation, GPU/DirectML worker startup, custom rig retar
 ### Freeing GPU VRAM Between Heavy Renders
 - Open the **Settings** tab and click **`Stop Worker (Free VRAM)`** (Blender) or **`Stop Background Worker`** (Maya). The worker shuts down cleanly and automatically restarts on your next generation.
 
+<p align="center">
+  <img src="media/ui_settings_engine_and_solver.png" width="600" alt="Settings tab showing Worker Device selection, Bundled ONNX Engine status, Stop Background Worker, and live worker badge">
+</p>
+
 ---
 
 ## Custom Rig Mapping & Retargeting Issues
