@@ -40,11 +40,34 @@ IS_BUNDLED_RELEASE = (
     and _BUNDLED_WORKER.exists()
 )
 
-# Default developer workspace paths (auto-detected from repo root when run from source).
+# Default paths: bundled release paths when packaged, or auto-detected repo paths in dev mode.
 _REPO_ROOT = _ADDON_DIR.parent if (_ADDON_DIR.parent / "inference" / "worker.py").exists() else _ADDON_DIR
-DEFAULT_PROJECT_DIR = str(_REPO_ROOT)
-DEFAULT_DATA_PT = r"data\full_100style_lafan_v2.pt"
-DEFAULT_CKPT_PT = r"checkpoints\full_100style_lafan_v2\best.pt"
+
+
+def _default_blender_paths():
+    if IS_BUNDLED_RELEASE:
+        return (
+            str(_BUNDLED_PYTHON),
+            str(_ADDON_DIR),
+            str(_BUNDLED_MODEL_DIR / "model.onnx"),
+            str(_BUNDLED_MODEL_DIR / "model_meta.json"),
+        )
+    for mdir in (
+        _REPO_ROOT / "dist" / "model",
+        _REPO_ROOT / "build" / "packaging_cache" / "exported_model_fp16",
+        _REPO_ROOT / "build" / "packaging_cache" / "exported_model_fp32",
+    ):
+        if (mdir / "model.onnx").is_file() and (mdir / "model_meta.json").is_file():
+            return ("python", str(_REPO_ROOT), str(mdir / "model.onnx"), str(mdir / "model_meta.json"))
+    return (
+        "python",
+        str(_REPO_ROOT),
+        r"checkpoints\full_100style_lafan_v2\best.pt",
+        r"data\full_100style_lafan_v2.pt",
+    )
+
+
+DEFAULT_PYTHON_EXE, DEFAULT_PROJECT_DIR, DEFAULT_CKPT_PT, DEFAULT_DATA_PT = _default_blender_paths()
 
 # Exact basis change from Blender Z-up (import_anim.bvh axis_forward=-Z, axis_up=Y) to BVH Y-up.
 M_BL_TO_BVH = Matrix((
@@ -499,14 +522,26 @@ def _estimate_path_clip_range(settings, curve_len_m: float = None):
     if not settings.auto_duration:
         c_end = max(c_start + 15, int(settings.clip_end))
         return c_start, c_end
+    active_markers = [m for m in getattr(settings, "path_markers", ()) if bool(getattr(m, "enabled", True))]
+    extra_hold = sum(max(0, int(getattr(m, "hold_frames", 0))) for m in active_markers)
+    min_end_rel = (
+        max(int(m.frame) + max(0, int(getattr(m, "hold_frames", 0))) for m in active_markers) - c_start + 12
+        if active_markers
+        else 0
+    )
     if curve_len_m is not None and curve_len_m > 0.05:
-        est_frames = max(24, min(600, int(round((float(curve_len_m) / 1.15) * 30.0 * float(settings.duration_scale)))))
+        travel_f = max(24, int(round((float(curve_len_m) / 1.15) * 30.0 * float(settings.duration_scale))))
+        est_frames = max(24, min(1200, max(travel_f + extra_hold, min_end_rel)))
         return c_start, c_start + est_frames - 1
     gen_obj = bpy.data.objects.get("Generated_Motion")
     if gen_obj is not None and _OVERLAY_CACHE["frame_end"] >= _OVERLAY_CACHE["frame_start"]:
         est_frames = max(16, int(_OVERLAY_CACHE["frame_end"] - _OVERLAY_CACHE["frame_start"] + 1))
+        est_frames = min(1200, max(est_frames, min_end_rel))
         return c_start, c_start + est_frames - 1
-    return c_start, max(c_start + 15, int(settings.clip_end))
+    base_end = max(c_start + 15, int(settings.clip_end))
+    if extra_hold > 0 or min_end_rel > 0:
+        base_end = max(base_end, c_start + max((base_end - c_start + 1) + extra_hold, min_end_rel) - 1)
+    return c_start, base_end
 
 
 def _build_path_marker_knots(markers, clip_start: int, clip_end: int):
@@ -2485,7 +2520,7 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     )
     python_exe: bpy.props.StringProperty(
         name="Python",
-        default=r"C:\Users\vince\AppData\Local\Microsoft\WindowsApps\python.exe",
+        default=DEFAULT_PYTHON_EXE,
         description="Python executable with ONNX Runtime or PyTorch installed",
     )
     project_dir: bpy.props.StringProperty(name="Project Dir", default=DEFAULT_PROJECT_DIR, subtype="DIR_PATH")
@@ -2648,7 +2683,7 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     target_end_frame: bpy.props.IntProperty(name="End Captured Frame", default=72)
     last_timing_ref_frames: bpy.props.IntProperty(name="Last Timing Ref Frames", default=0, options={"HIDDEN"})
 
-    auto_duration: bpy.props.BoolProperty(name="Auto Dur", default=True, description="Estimate clip length automatically from travel distance")
+    auto_duration: bpy.props.BoolProperty(name="Auto Duration", default=True, description="Estimate clip length automatically from travel distance and path hold frames")
     duration_scale: bpy.props.FloatProperty(name="Scale", default=1.0, min=0.5, max=1.5, description="Speed/timing multiplier for Auto Duration")
     clip_start: bpy.props.IntProperty(
         name="Start", default=1, min=1, max=1184, update=_on_clip_start_update,
@@ -3463,6 +3498,13 @@ def _build_inference_request(
                 )
             else:
                 prog = _sample_progress_fcurve(context.scene, s, curve_len_m=curve_len_m)
+                active_m = [m for m in s.path_markers if bool(getattr(m, "enabled", True))]
+                if active_m:
+                    c0_m = max(1, int(s.clip_start))
+                    curve_payload["extra_hold_frames"] = sum(max(0, int(getattr(m, "hold_frames", 0))) for m in active_m)
+                    curve_payload["min_frames_for_markers"] = (
+                        max(int(m.frame) + max(0, int(getattr(m, "hold_frames", 0))) for m in active_m) - c0_m + 12
+                    )
             if prog is not None:
                 curve_payload["progress"] = prog
             request_data["path_curve"] = curve_payload
