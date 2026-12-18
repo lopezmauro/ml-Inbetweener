@@ -1338,6 +1338,14 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.cmb_device.setToolTip("Choose GPU acceleration (DirectML/CUDA) or CPU-only inference")
         e_form.addRow("Worker Device:", self.cmb_device)
 
+        self.cmb_up_axis = QtWidgets.QComboBox()
+        self.cmb_up_axis.addItem("Auto (Scene)", "auto")
+        self.cmb_up_axis.addItem("Y-Up", "y")
+        self.cmb_up_axis.addItem("Z-Up", "z")
+        self.cmb_up_axis.setToolTip("World up-axis used for spawning, extracting, baking, and viewport guides (Auto follows Maya's Up Axis setting)")
+        self.cmb_up_axis.currentIndexChanged.connect(self._on_up_axis_changed)
+        e_form.addRow("Up Axis:", self.cmb_up_axis)
+
         if IS_BUNDLED_RELEASE:
             self.lbl_bundled = QtWidgets.QLabel("Bundled ONNX Engine (Ready)")
             self.lbl_bundled.setStyleSheet("color: #66d17a; font-weight: bold;")
@@ -1732,8 +1740,20 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             idx = self.cmb_device.findData(str(st.value("device", "auto")))
             if idx >= 0:
                 self.cmb_device.setCurrentIndex(idx)
+        up_axis = str(st.value("up_axis", "auto") or "auto").lower()
+        idx_up = self.cmb_up_axis.findData(up_axis)
+        if idx_up >= 0:
+            self.cmb_up_axis.blockSignals(True)
+            self.cmb_up_axis.setCurrentIndex(idx_up)
+            self.cmb_up_axis.blockSignals(False)
+        maya_bridge.set_up_axis_override(str(self.cmb_up_axis.currentData() or "auto"))
         if st.contains("show_viewport_guides"):
             self.btn_toggle_guides.setChecked(str(st.value("show_viewport_guides", "true")).lower() != "false")
+
+    def _on_up_axis_changed(self, _index: int = -1) -> None:
+        maya_bridge.set_up_axis_override(str(self.cmb_up_axis.currentData() or "auto"))
+        self._save_settings()
+        self._schedule_guides_refresh()
 
     def _save_settings(self) -> None:
         st = QtCore.QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
@@ -1743,6 +1763,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         st.setValue("model_path", self.ed_model.text().strip())
         st.setValue("meta_path", self.ed_meta.text().strip())
         st.setValue("device", str(self.cmb_device.currentData() or "auto"))
+        st.setValue("up_axis", str(self.cmb_up_axis.currentData() or "auto"))
         st.setValue("use_custom_paths", bool(self.chk_custom_paths.isChecked()))
         st.setValue("show_viewport_guides", bool(self.btn_toggle_guides.isChecked()))
 

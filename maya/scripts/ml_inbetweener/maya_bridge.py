@@ -102,8 +102,9 @@ def spawn_reference_skeleton(
     parents: List[int] = [int(p) for p in meta["parents"]]
     offsets_m = meta["offsets_m"]
     m_to_ui = 1.0 / get_scene_unit_to_meters()
+    z_up = _is_maya_z_up()
 
-    # Estimate natural standing pelvis height from downward leg offsets so the skeleton stands on Y=0.
+    # Estimate natural standing pelvis height from downward leg offsets so the skeleton stands on the floor (Y=0 / Z=0).
     min_y = 0.0
     world_y = [0.0] * len(joint_names)
     for j, p in enumerate(parents):
@@ -120,12 +121,14 @@ def spawn_reference_skeleton(
         ox, oy, oz = float(offsets_m[j][0]), float(offsets_m[j][1]), float(offsets_m[j][2])
         if p_idx < 0:
             cmds.select(grp, replace=True)
-            tx = (offset_m[0] + ox) * m_to_ui
-            ty = (offset_m[1] + root_y_m + oy) * m_to_ui
-            tz = (offset_m[2] + oz) * m_to_ui
+            tx, ty, tz = _bvh_m_to_maya_pos(
+                (offset_m[0] + ox, offset_m[1] + root_y_m + oy, offset_m[2] + oz),
+                m_to_ui,
+                z_up,
+            )
         else:
             cmds.select(created_dags[p_idx], replace=True)
-            tx, ty, tz = ox * m_to_ui, oy * m_to_ui, oz * m_to_ui
+            tx, ty, tz = _bvh_m_to_maya_pos((ox, oy, oz), m_to_ui, z_up)
 
         jnt = cmds.joint(name=jname, relative=True, position=(tx, ty, tz))
         cmds.setAttr(f"{jnt}.jointOrient", 0.0, 0.0, 0.0, type="double3")
@@ -161,18 +164,19 @@ def extract_rig_pose_bvh(root_joint: str, meta: dict) -> dict:
     joint_names: List[str] = list(meta["joint_names"])
     parents: List[int] = [int(p) for p in meta["parents"]]
     unit_to_m = get_scene_unit_to_meters()
+    z_up = _is_maya_z_up()
     lookup = _build_joint_lookup(root_joint)
 
     root_dag = lookup.get(joint_names[0], cmds.ls(root_joint, long=True)[0])
     pos_ui = cmds.xform(root_dag, q=True, ws=True, translation=True)
-    root_pos_m = [float(pos_ui[0]) * unit_to_m, float(pos_ui[1]) * unit_to_m, float(pos_ui[2]) * unit_to_m]
+    root_pos_m = _maya_pos_to_bvh_m(pos_ui, unit_to_m, z_up)
 
     ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     world_rots: List[List[List[float]]] = []
     for j_idx, jname in enumerate(joint_names):
         dag = lookup.get(jname)
         if dag is not None:
-            world_rots.append(_world_rot_col_matrix(dag))
+            world_rots.append(_maya_rot_to_bvh(_world_rot_col_matrix(dag), z_up))
         elif parents[j_idx] >= 0:
             world_rots.append(world_rots[parents[j_idx]])
         else:
@@ -610,20 +614,26 @@ def snap_inbetween_from_rig(src_root: str, dst_root: str, meta: dict) -> None:
     """Copies the evaluated pose of ``src_root`` at the current frame onto static pose rig ``dst_root``."""
     pose = extract_rig_pose_bvh(src_root, meta)
     m_to_ui = 1.0 / get_scene_unit_to_meters()
+    z_up = _is_maya_z_up()
     rad_to_deg = 180.0 / math.pi
     lookup = _build_joint_lookup(dst_root)
     all_dags = [lookup[j] for j in meta["joint_names"] if j in lookup]
     if all_dags:
         cmds.cutKey(all_dags, clear=True)
-    root_dag = lookup.get(meta["joint_names"][0], cmds.ls(dst_root, long=True)[0])
-    rp = pose["root_pos_m"]
-    cmds.xform(root_dag, ws=True, translation=(rp[0] * m_to_ui, rp[1] * m_to_ui, rp[2] * m_to_ui))
+    root_name = meta["joint_names"][0]
+    root_dag = lookup.get(root_name, cmds.ls(dst_root, long=True)[0])
+    rp_ui = _bvh_m_to_maya_pos(pose["root_pos_m"], m_to_ui, z_up)
+    cmds.xform(root_dag, ws=True, translation=(rp_ui[0], rp_ui[1], rp_ui[2]))
     for jname, r_loc in pose["local_rots"].items():
         dag = lookup.get(jname)
         if dag is None:
             continue
+        r_maya = _bvh_rot_to_maya(r_loc, z_up)
+        if jname == root_name:
+            p_world = _parent_world_col_matrix(dag)
+            r_maya = _mat3_transpose_mul(p_world, r_maya)
         rot_order = int(cmds.getAttr(f"{dag}.rotateOrder"))
-        tm = om2.MTransformationMatrix(_rotmat_col_to_mmatrix(r_loc))
+        tm = om2.MTransformationMatrix(_rotmat_col_to_mmatrix(r_maya))
         euler = tm.rotation(asQuaternion=True).asEulerRotation()
         if euler.order != rot_order:
             euler.reorderIt(rot_order)
@@ -690,6 +700,7 @@ def bake_motion_to_maya_rig(
         return
 
     m_to_ui = 1.0 / get_scene_unit_to_meters()
+    z_up = _is_maya_z_up()
     lookup = _build_joint_lookup(root_joint)
     root_dag = lookup.get(joint_names[0], cmds.ls(root_joint, long=True)[0])
 
@@ -717,9 +728,10 @@ def bake_motion_to_maya_rig(
             if f_int < w_start or f_int > w_end:
                 continue
             frame = float(f_int)
-            cmds.setKeyframe(root_dag, attribute="translateX", time=frame, value=float(pos_m[0]) * m_to_ui)
-            cmds.setKeyframe(root_dag, attribute="translateY", time=frame, value=float(pos_m[1]) * m_to_ui)
-            cmds.setKeyframe(root_dag, attribute="translateZ", time=frame, value=float(pos_m[2]) * m_to_ui)
+            px, py, pz = _bvh_m_to_maya_pos(pos_m, m_to_ui, z_up)
+            cmds.setKeyframe(root_dag, attribute="translateX", time=frame, value=px)
+            cmds.setKeyframe(root_dag, attribute="translateY", time=frame, value=py)
+            cmds.setKeyframe(root_dag, attribute="translateZ", time=frame, value=pz)
 
         # Bake local rotations for every joint.
         for j_idx, jname in enumerate(joint_names):
@@ -729,7 +741,8 @@ def bake_motion_to_maya_rig(
             rot_order = int(cmds.getAttr(f"{dag}.rotateOrder"))
             for f_idx in range(num_frames):
                 w, x, y, z = local_quats_wxyz[f_idx][j_idx]
-                quat = om2.MQuaternion(float(x), float(y), float(z), float(w))
+                qx, qy, qz, qw = _bvh_quat_wxyz_to_maya_xyzw(w, x, y, z, z_up)
+                quat = om2.MQuaternion(qx, qy, qz, qw)
                 euler = quat.asEulerRotation()
                 if euler.order != rot_order:
                     euler.reorderIt(rot_order)
@@ -772,8 +785,37 @@ _CANONICAL_DEPTH: Dict[str, int] = {
 }
 
 
+_UP_AXIS_OVERRIDE: str = "auto"
+
+
+def set_up_axis_override(mode: str) -> str:
+    """Sets up-axis handling mode: ``'auto'`` (Maya scene upAxis), ``'y'``, or ``'z'``."""
+    global _UP_AXIS_OVERRIDE
+    val = str(mode or "auto").strip().lower()
+    _UP_AXIS_OVERRIDE = val if val in ("auto", "y", "z") else "auto"
+    return _UP_AXIS_OVERRIDE
+
+
+def get_up_axis_override() -> str:
+    """Returns current up-axis override mode (``'auto'``, ``'y'``, or ``'z'``)."""
+    return _UP_AXIS_OVERRIDE
+
+
 def _is_maya_z_up() -> bool:
+    if _UP_AXIS_OVERRIDE == "z":
+        return True
+    if _UP_AXIS_OVERRIDE == "y":
+        return False
     return str(cmds.upAxis(q=True, axis=True)).lower() == "z"
+
+
+def _bvh_quat_wxyz_to_maya_xyzw(w: float, x: float, y: float, z: float, z_up: bool) -> Tuple[float, float, float, float]:
+    """Converts a BVH Y-up WXYZ local quaternion into Maya XYZW (for ``MQuaternion``), conjugating by ``C^T`` when Z-up."""
+    fw, fx, fy, fz = float(w), float(x), float(y), float(z)
+    if not z_up:
+        return fx, fy, fz, fw
+    # Conjugating R_bvh by C^T ((x, y, z) -> (x, -z, y)) rotates the quaternion axis by C^T.
+    return fx, -fz, fy, fw
 
 
 def _maya_pos_to_bvh_m(pos_ui: Sequence[float], scale_m: float, z_up: bool) -> List[float]:
