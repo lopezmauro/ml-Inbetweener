@@ -388,7 +388,7 @@ def main():
             )
         world_pos_np = world_pos_m.numpy()
         world_rots_np = world_rots_m.numpy()
-        contacts = compute_foot_contacts(world_pos_np, foot_indices, fps=30.0)
+        contacts = compute_foot_contacts(world_pos_np, foot_indices, fps=30.0, joint_names=ref_bvh.joint_names)
         clip_frame_signals = extract_clip_frame_signals(
             root_pos_m=root_pos_m,
             local_rots=local_rots,
@@ -441,7 +441,7 @@ def main():
                 win_root[:, 1] -= y_shift
                 win_wp = win_wp.copy()
                 win_wp[:, :, 1] -= y_shift
-                win_contacts = compute_foot_contacts(win_wp, foot_indices, fps=30.0)
+                win_contacts = compute_foot_contacts(win_wp, foot_indices, fps=30.0, joint_names=ref_bvh.joint_names)
                 win_signals = win_signals.copy()
                 win_signals[:, 3] = win_root[:, 1] / max(rest_leg_length, 0.5)
                 win_la_y = win_wp[:, int(skel["left_ankle"]), 1]

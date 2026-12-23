@@ -147,12 +147,17 @@ def _trim_tpose_margins(
     r_sh = joint_names.index("RightShoulder")
     r_wr = joint_names.index("RightWrist")
 
-    # T-pose signature: both wrists near shoulder height (|y_wr - y_sh| < 18cm) AND nearly stationary root.
+    # T-pose signature: upright standing posture, wrists near shoulder height, and stationary root.
+    upright = (
+        (world_pos_m[:, 0, 1] > 0.65)
+        & (world_pos_m[:, l_sh, 1] > 1.0)
+        & (world_pos_m[:, r_sh, 1] > 1.0)
+    )
     l_arm_flat = np.abs(world_pos_m[:, l_wr, 1] - world_pos_m[:, l_sh, 1]) < 0.18
     r_arm_flat = np.abs(world_pos_m[:, r_wr, 1] - world_pos_m[:, r_sh, 1]) < 0.18
     root_vel = np.zeros(num_frames, dtype=np.float32)
     root_vel[1:] = np.linalg.norm(world_pos_m[1:, 0] - world_pos_m[:-1, 0], axis=-1) * 30.0
-    is_tpose = l_arm_flat & r_arm_flat & (root_vel < 0.15)
+    is_tpose = upright & l_arm_flat & r_arm_flat & (root_vel < 0.15)
 
     start = 0
     while start < min(max_trim_frames, num_frames - 120) and is_tpose[start]:

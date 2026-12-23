@@ -490,10 +490,17 @@ def _facing_yaw_from_frame(
             world_pos_frame[left_hip_idx] - world_pos_frame[right_hip_idx],
             np.array([0.0, 1.0, 0.0], dtype=np.float32),
         )
-    else:
-        forward = root_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
-    forward[1] = 0.0
-    return float(np.arctan2(forward[0], forward[2])) if float(np.linalg.norm(forward)) > 1e-5 else 0.0
+        forward[1] = 0.0
+        if float(np.linalg.norm(forward)) >= 0.05:
+            return float(np.arctan2(forward[0], forward[2]))
+
+    pelvis_fwd = root_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    pelvis_fwd[1] = 0.0
+    if float(np.linalg.norm(pelvis_fwd)) >= 0.2:
+        return float(np.arctan2(pelvis_fwd[0], pelvis_fwd[2]))
+    pelvis_up = root_rot @ np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    pelvis_up[1] = 0.0
+    return float(np.arctan2(pelvis_up[0], pelvis_up[2])) if float(np.linalg.norm(pelvis_up)) > 1e-5 else 0.0
 
 
 def compute_canonical_transform_np(

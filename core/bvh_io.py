@@ -212,11 +212,23 @@ def _facing_yaw_from_frame(
     right_hip_idx: Optional[int],
 ) -> float:
     if left_hip_idx is not None and right_hip_idx is not None:
-        forward = np.cross(world_pos_frame[left_hip_idx] - world_pos_frame[right_hip_idx], np.array([0.0, 1.0, 0.0], dtype=np.float32))
-    else:
-        forward = root_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
-    forward[1] = 0.0
-    return float(np.arctan2(forward[0], forward[2])) if float(np.linalg.norm(forward)) > 1e-5 else 0.0
+        forward = np.cross(
+            world_pos_frame[left_hip_idx] - world_pos_frame[right_hip_idx],
+            np.array([0.0, 1.0, 0.0], dtype=np.float32),
+        )
+        forward[1] = 0.0
+        # When upright/prone/supine, hip-line XZ projection is ~0.21m; when lying on one side it collapses.
+        if float(np.linalg.norm(forward)) >= 0.05:
+            return float(np.arctan2(forward[0], forward[2]))
+
+    # Fallback for side-lying / rolling poses: pelvis +Z projected onto XZ, then pelvis +Y if +Z is vertical.
+    pelvis_fwd = root_rot @ np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    pelvis_fwd[1] = 0.0
+    if float(np.linalg.norm(pelvis_fwd)) >= 0.2:
+        return float(np.arctan2(pelvis_fwd[0], pelvis_fwd[2]))
+    pelvis_up = root_rot @ np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    pelvis_up[1] = 0.0
+    return float(np.arctan2(pelvis_up[0], pelvis_up[2])) if float(np.linalg.norm(pelvis_up)) > 1e-5 else 0.0
 
 
 def compute_canonical_transform(
@@ -260,14 +272,26 @@ def compute_foot_contacts(
     fps: float = 30.0,
     vel_thresh: float = 0.15,
     height_margin: float = 0.06,
+    joint_names: Optional[List[str]] = None,
 ) -> np.ndarray:
-    """Returns binary foot contact flags (N, len(foot_indices))."""
+    """Returns binary foot contact flags (N, len(foot_indices)) anchored to world floor height."""
     foot_pos = world_pos_m[:, foot_indices, :]
-    floor_y = np.percentile(foot_pos[:, :, 1], 2.0, axis=0, keepdims=True)
-    horiz_speed = np.zeros_like(foot_pos[:, :, 0])
-    horiz_speed[1:] = np.linalg.norm(foot_pos[1:, :, [0, 2]] - foot_pos[:-1, :, [0, 2]], axis=-1) * fps
-    horiz_speed[0] = horiz_speed[1]
-    return ((horiz_speed < vel_thresh) & ((foot_pos[:, :, 1] - floor_y) < height_margin)).astype(np.float32)
+    # Cap empirical 2nd-percentile floor_y so purely airborne or lying-down clips never invent a floating floor.
+    empirical_floor_y = np.percentile(foot_pos[:, :, 1], 2.0, axis=0, keepdims=True)
+    if joint_names is not None:
+        max_floor = np.array(
+            [0.04 if "toe" in joint_names[idx].lower() else 0.12 for idx in foot_indices],
+            dtype=np.float32,
+        )[None, :]
+    else:
+        max_floor = np.full((1, len(foot_indices)), 0.12, dtype=np.float32)
+    floor_y = np.minimum(empirical_floor_y, max_floor)
+
+    # Use 3D foot speed so vertical jump takeoff/landing isn't mistaken for planted stance.
+    speed_3d = np.zeros_like(foot_pos[:, :, 0])
+    speed_3d[1:] = np.linalg.norm(foot_pos[1:] - foot_pos[:-1], axis=-1) * fps
+    speed_3d[0] = speed_3d[1]
+    return ((speed_3d < vel_thresh) & ((foot_pos[:, :, 1] - floor_y) < height_margin)).astype(np.float32)
 
 
 # Canonical 5-effector handle ordering shared across training, inference, and DCC UI.
