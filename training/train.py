@@ -350,18 +350,22 @@ def evaluate_validation(
 
 def save_checkpoint(
     inbetweener: KeyframeInbetweener,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
     data: dict,
     args: argparse.Namespace,
     epoch: int,
+    best_val_loss: float,
     is_best: bool,
 ) -> None:
-    """Saves latest.pt (and best.pt on new validation minimum) with normalization stats embedded."""
+    """Saves latest.pt (with optimizer/scheduler state for resume) and lean best.pt on new validation minimum."""
     checkpoint = {
         "arch": "flat_temporal_v3_fourier",
         "model": inbetweener.state_dict(),
         "mean": data["mean_cpu"],
         "std": data["std_cpu"],
         "epoch": epoch,
+        "best_val_loss": best_val_loss,
         "feat_dim": data["feat_dim"],
         "style_dim": data["style_dim"],
         "style_axis_names": data["style_axis_names"],
@@ -375,9 +379,12 @@ def save_checkpoint(
         "min_frames": args.min_frames,
         "max_frames": data["max_frames"],
     }
-    torch.save(checkpoint, args.out_dir / "latest.pt")
     if is_best:
         torch.save(checkpoint, args.out_dir / "best.pt")
+    latest = dict(checkpoint)
+    latest["optimizer"] = optimizer.state_dict()
+    latest["scheduler"] = scheduler.state_dict()
+    torch.save(latest, args.out_dir / "latest.pt")
 
 
 def parse_args() -> argparse.Namespace:
@@ -400,6 +407,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
     parser.add_argument("--min_frames", type=int, default=30, help="Minimum active clip length for variable-length training")
     parser.add_argument("--val_every", type=int, default=10)
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Optional checkpoint path (e.g. latest.pt) to resume training from; starts fresh if file does not exist yet",
+    )
     return parser.parse_args()
 
 
@@ -443,9 +456,30 @@ def main() -> None:
     steps_per_epoch = max(num_train // eff_batch_size, 1)
     print(f"[Schedule] batch_size={eff_batch_size} | {steps_per_epoch} steps/epoch | {steps_per_epoch * args.epochs} total steps")
 
+    start_epoch = 1
     best_val_loss = float("inf")
+    if args.resume is not None:
+        if args.resume.exists():
+            ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+            inbetweener.load_state_dict(ckpt["model"])
+            if "optimizer" in ckpt:
+                optimizer.load_state_dict(ckpt["optimizer"])
+            if "scheduler" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler"])
+            else:
+                for _ in range(int(ckpt.get("epoch", 0))):
+                    scheduler.step()
+            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+            print(
+                f"[Resume] Loaded {args.resume} (epoch={start_epoch - 1}, best_val={best_val_loss:.4f}) "
+                f"-> continuing to epoch {args.epochs}."
+            )
+        else:
+            print(f"[Resume] {args.resume} not found yet -> starting fresh from epoch 1.")
+
     t0 = time.time()
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(start_epoch, args.epochs + 1):
         ep_start = time.time()
         train_loss, cur_aug_prob = train_one_epoch(
             inbetweener, optimizer, data, body_groups, args, epoch, args.cfg_drop, device, use_amp
@@ -466,7 +500,7 @@ def main() -> None:
             is_best = val_metrics["total"] < best_val_loss
             if is_best:
                 best_val_loss = val_metrics["total"]
-            save_checkpoint(inbetweener, data, args, epoch, is_best)
+            save_checkpoint(inbetweener, optimizer, scheduler, data, args, epoch, best_val_loss, is_best)
     print(f"[Done] Finished {args.epochs} epochs in {(time.time() - t0) / 60.0:.1f} min | best_val={best_val_loss:.4f}")
 
 
