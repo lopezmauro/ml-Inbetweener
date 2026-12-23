@@ -40,6 +40,10 @@ from dataset.retarget_lafan import (
     is_lafan_skeleton,
     retarget_lafan_to_100style,
 )
+from dataset.retarget_sfu import (
+    is_sfu_skeleton,
+    retarget_sfu_to_100style,
+)
 
 DEFAULT_STYLES = [
     "Neutral", "Crouched", "Heavy", "Depressed", "Drunk", "Zombie",
@@ -97,6 +101,75 @@ def find_joint_indices(joint_names: List[str], keywords: Tuple[str, ...]) -> Lis
         for joint_idx, joint_name in enumerate(joint_names)
         if any(keyword in joint_name.lower() for keyword in keywords)
     ]
+
+
+def _classify_lafan_movement(action_prefix: str) -> str:
+    """Buckets LAFAN1 clips into movement categories for balanced training sampling."""
+    if action_prefix in ("run", "sprint"):
+        return "LAFAN_RUN"
+    if action_prefix in ("ground", "fallandgetup", "pushandfall"):
+        return "LAFAN_FLOOR"
+    if action_prefix in ("jumps", "fight", "fightandsports", "dance", "obstacles", "multipleactions"):
+        return "LAFAN_ACTION"
+    return "LAFAN_LOCO"
+
+
+def _classify_sfu_clip(stem: str) -> Tuple[str, str]:
+    """Extracts (style_label, movement_label) from an SFU filename like '0007_Crawling001'."""
+    action_raw = stem.split("_", 1)[1] if "_" in stem else stem
+    action_clean = action_raw.rstrip("0123456789") or action_raw
+    action_low = action_clean.lower()
+    style_label = f"SFU_{action_clean}"
+    if any(k in action_low for k in ("crawl", "yoga", "bridge", "roll", "cartwheel")):
+        return style_label, "SFU_FLOOR"
+    if any(k in action_low for k in ("jump", "vault", "hop", "kendo", "kirikaeshi", "wushu", "dance", "chacha", "xinjiang", "moonwalk", "balance")):
+        return style_label, "SFU_ACTION"
+    return style_label, "SFU_LOCO"
+
+
+def _window_has_elevated_terrain(
+    win_wp: np.ndarray,
+    foot_indices: List[int],
+    fps: float = 30.0,
+    elev_thresh_m: float = 0.15,
+    static_speed_mps: float = 0.25,
+    min_static_frames: int = 6,
+    max_airborne_frames: int = 25,
+) -> bool:
+    """Detects elevated terrain (stairs, boxes, benches) without rejecting low floor poses or flat-ground jumps.
+
+    Returns True if:
+      - The entire body is elevated (> elev_thresh_m) while a foot is stationary (< static_speed_mps)
+        for at least min_static_frames (standing/stepping on a box, bench, or stairs), OR
+      - The entire body stays elevated (> elev_thresh_m) for >= max_airborne_frames consecutively
+        (> 0.83s at 30fps, longer than a flat-ground human jump — catches running across benches/platforms).
+    """
+    min_body_y = win_wp[:, :, 1].min(axis=-1)
+    elevated = min_body_y > elev_thresh_m
+    if not np.any(elevated):
+        return False
+
+    # Condition B: sustained elevation longer than flat-ground human hang-time.
+    longest_run = 0
+    cur_run = 0
+    for is_elev in elevated:
+        if is_elev:
+            cur_run += 1
+            if cur_run > longest_run:
+                longest_run = cur_run
+        else:
+            cur_run = 0
+    if longest_run >= max_airborne_frames:
+        return True
+
+    # Condition A: stationary foot support while entire body is elevated above the floor.
+    foot_pos = win_wp[:, foot_indices, :]
+    foot_speed = np.zeros(foot_pos.shape[:2], dtype=np.float32)
+    foot_speed[1:] = np.linalg.norm(foot_pos[1:] - foot_pos[:-1], axis=-1) * fps
+    foot_speed[0] = foot_speed[1]
+    min_foot_speed = foot_speed.min(axis=-1)
+    static_elevated_frames = int(np.sum(elevated & (min_foot_speed < static_speed_mps)))
+    return static_elevated_frames >= min_static_frames
 
 
 def run_fk_and_roundtrip_check(bvh: BVHData, scale_to_m: float, debug_out: Path) -> None:
@@ -158,8 +231,20 @@ def main():
     parser.add_argument(
         "--lafan_mode",
         choices=["locomotion", "all", "none"],
-        default="locomotion",
-        help="Which LAFAN1 clips to include when LAFAN1 folder is present (default: locomotion)",
+        default="all",
+        help="Which LAFAN1 clips to include when LAFAN1 folder is present (default: all)",
+    )
+    parser.add_argument(
+        "--sfu_dir",
+        type=Path,
+        default=None,
+        help="Optional SFU Mocap BVH folder (auto-detects <data_dir>/SFU if present)",
+    )
+    parser.add_argument(
+        "--sfu_mode",
+        choices=["all", "none"],
+        default="all",
+        help="Whether to include SFU Mocap BVH clips when SFU folder is present (default: all)",
     )
     parser.add_argument("--window", type=int, default=120, help="Max window length at 30 fps (120 = 4s)")
     parser.add_argument("--stride", type=int, default=30, help="Sliding window stride at 30 fps")
@@ -177,21 +262,27 @@ def main():
     style_lookup = {style.lower(): style for style in expanded_styles}
     movement_filter = {mov.upper() for mov in args.movements} if args.movements else None
 
-    # Resolve optional LAFAN1 directory (default: <data_dir>/LAFAN1 if it exists).
+    # Resolve optional LAFAN1 and SFU directories (default: <data_dir>/LAFAN1 and <data_dir>/SFU if present).
     lafan_dir: Optional[Path] = None
     if args.lafan_mode != "none":
         cand_lafan = args.lafan_dir if args.lafan_dir is not None else (args.data_dir / "LAFAN1")
         if cand_lafan.exists() and cand_lafan.is_dir():
             lafan_dir = cand_lafan.resolve()
 
+    sfu_dir: Optional[Path] = None
+    if args.sfu_mode != "none":
+        cand_sfu = args.sfu_dir if args.sfu_dir is not None else (args.data_dir / "SFU")
+        if cand_sfu.exists() and cand_sfu.is_dir():
+            sfu_dir = cand_sfu.resolve()
+
     bvh_files = sorted(args.data_dir.rglob("*.bvh"))
     assert bvh_files, f"No .bvh files found under {args.data_dir}"
 
-    selected_files: List[Tuple[Path, str, str, bool]] = []  # (path, style_name, movement, is_lafan)
+    selected_files: List[Tuple[Path, str, str, str]] = []  # (path, style_name, movement, source_kind)
     available_styles = set()
     for bvh_path in bvh_files:
-        # Exclude LAFAN1 folder from 100STYLE discovery (handled separately with exact retargeting).
-        if any(part.lower() == "lafan1" for part in bvh_path.parts):
+        # Exclude LAFAN1 & SFU folders from 100STYLE discovery (handled separately with exact retargeting).
+        if any(part.lower() in ("lafan1", "sfu") for part in bvh_path.parts):
             continue
         stem_parts = bvh_path.stem.rsplit("_", 1)
         if len(stem_parts) != 2:
@@ -201,7 +292,7 @@ def main():
         if include_all_styles or style_raw.lower() in style_lookup:
             if movement_filter is None or movement in movement_filter:
                 resolved_style = style_raw if include_all_styles else style_lookup[style_raw.lower()]
-                selected_files.append((bvh_path, resolved_style, movement, False))
+                selected_files.append((bvh_path, resolved_style, movement, "100style"))
 
     if not selected_files:
         raise RuntimeError(f"No matching 100STYLE BVHs for styles={args.styles}, movements={args.movements}. Found styles sample: {sorted(available_styles)[:15]}")
@@ -216,13 +307,26 @@ def main():
             stem_low = lf_path.stem.lower()
             action_prefix = "".join(ch for ch in stem_low.split("_")[0] if not ch.isdigit())
             style_label = f"LAFAN_{action_prefix.capitalize()}"
-            mov_label = "LAFAN_RUN" if action_prefix in ("run", "sprint") else "LAFAN_LOCO"
-            selected_files.append((lf_path, style_label, mov_label, True))
+            mov_label = (
+                ("LAFAN_RUN" if action_prefix in ("run", "sprint") else "LAFAN_LOCO")
+                if args.lafan_mode == "locomotion"
+                else _classify_lafan_movement(action_prefix)
+            )
+            selected_files.append((lf_path, style_label, mov_label, "lafan"))
             num_lafan += 1
 
+    num_sfu = 0
+    if sfu_dir is not None:
+        sfu_files = sorted(sfu_dir.rglob("*.bvh"))
+        for sfu_path in sfu_files:
+            style_label, mov_label = _classify_sfu_clip(sfu_path.stem)
+            selected_files.append((sfu_path, style_label, mov_label, "sfu"))
+            num_sfu += 1
+
     print(
-        f"[Discovery] Matched {num_100style} 100STYLE + {num_lafan} LAFAN1 ({args.lafan_mode}) = "
-        f"{len(selected_files)} BVH files across {len({s for _, s, _, _ in selected_files})} styles."
+        f"[Discovery] Matched {num_100style} 100STYLE + {num_lafan} LAFAN1 ({args.lafan_mode}) "
+        f"+ {num_sfu} SFU ({args.sfu_mode}) = {len(selected_files)} BVH files across "
+        f"{len({s for _, s, _, _ in selected_files})} styles."
     )
 
     ref_bvh = read_bvh(selected_files[0][0])
@@ -248,11 +352,11 @@ def main():
     style_ids: List[int] = []
     movement_ids: List[int] = []
     val_mask: List[bool] = []  # Hold out last 10% of each clip (non-overlapping) for validation
-    lafan_skipped_windows = 0
+    terrain_skipped_windows = 0
 
-    for path, style_name, movement, is_lafan in tqdm(selected_files, desc="Preprocessing BVHs"):
+    for path, style_name, movement, source_kind in tqdm(selected_files, desc="Preprocessing BVHs"):
         bvh = read_bvh(path)
-        if is_lafan or is_lafan_skeleton(bvh.joint_names):
+        if source_kind == "lafan" or is_lafan_skeleton(bvh.joint_names):
             # LAFAN1 is already 30 fps; retarget 22-joint +X-bone rig -> 100STYLE 23-joint T-pose rig.
             root_pos_m, local_rots = retarget_lafan_to_100style(
                 bvh, ref_bvh, scale_to_m=args.scale_to_m, trim_tpose=True
@@ -260,6 +364,11 @@ def main():
             if bvh.frame_time < 0.022:  # Safety check if a 60fps LAFAN variant is ever supplied.
                 root_pos_m = root_pos_m[::2]
                 local_rots = local_rots[::2]
+        elif source_kind == "sfu" or is_sfu_skeleton(bvh.joint_names):
+            # SFU is 120 fps; retarget 25-joint T-pose rig -> 100STYLE 23-joint T-pose rig at 30 fps.
+            root_pos_m, local_rots = retarget_sfu_to_100style(
+                bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
+            )
         else:
             if len(bvh.joint_names) != len(ref_bvh.joint_names):
                 print(f"[WARN] Skipping {path.name}: joint count {len(bvh.joint_names)} != {len(ref_bvh.joint_names)}")
@@ -297,21 +406,25 @@ def main():
         for win_start in window_starts:
             win_end = win_start + args.window
             y_shift = 0.0
-            if is_lafan:
-                # Keep flat-ground locomotion, deep crouches (>=0.40m above local floor), & ground jumps (<=1.35m);
-                # reject stairs/ramps where the lowest foot shifts by >0.12m across 1s slices.
+            if source_kind == "lafan" and args.lafan_mode == "locomotion":
+                # Legacy locomotion-only filter: flat-ground upright/crouch locomotion.
                 win_foot_y = world_pos_np[win_start:win_end, foot_indices, 1].min(axis=-1)
                 slice_mins = [float(s.min()) for s in np.array_split(win_foot_y, 4)]
                 if (max(slice_mins) - min(slice_mins)) > 0.12:
-                    lafan_skipped_windows += 1
+                    terrain_skipped_windows += 1
                     continue
                 win_floor_y = float(np.percentile(win_foot_y, 2.0))
                 rel_hip_y = root_pos_m[win_start:win_end, 1] - win_floor_y
                 if float(rel_hip_y.min()) < 0.40 or float(rel_hip_y.max()) > 1.35:
-                    lafan_skipped_windows += 1
+                    terrain_skipped_windows += 1
                     continue
                 if abs(win_floor_y - 0.015) > 0.02:
                     y_shift = win_floor_y - 0.015
+            elif source_kind in ("lafan", "sfu"):
+                # Terrain-elevation filter only (rejects stairs/boxes/benches; keeps crawls, lying down & jumps).
+                if _window_has_elevated_terrain(world_pos_np[win_start:win_end], foot_indices, fps=30.0):
+                    terrain_skipped_windows += 1
+                    continue
             valid_windows.append((win_start, y_shift))
 
         if not valid_windows:
@@ -351,8 +464,8 @@ def main():
             movement_ids.append(movement_to_id[movement])
             val_mask.append(win_idx >= val_split_idx)
 
-    if lafan_skipped_windows > 0:
-        print(f"[LAFAN1 Filter] Skipped {lafan_skipped_windows} stairs/ramp/floor-crawl windows (kept flat HipY in [0.40, 1.35]m).")
+    if terrain_skipped_windows > 0:
+        print(f"[Terrain Filter] Skipped {terrain_skipped_windows} elevated-terrain (stairs/boxes/benches) windows.")
 
     motions = torch.from_numpy(np.stack(windows_list, axis=0))  # (M, N, D)
     frame_style_signals = torch.from_numpy(np.stack(frame_signals_list, axis=0))  # (M, N, S) float16
