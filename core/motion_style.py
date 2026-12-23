@@ -45,6 +45,10 @@ STYLE_AXIS_NAMES: List[str] = [
     "arm_spread",
 ]
 
+# Axes that only apply to upright locomotion/postures (auto-masked on floor/crawl/roll/inverted frames).
+# Universal axes kept active everywhere: body_energy (0), arm_energy (1), stiffness (3), arm_spread (11).
+UPRIGHT_ONLY_STYLE_INDICES: Tuple[int, ...] = (2, 4, 5, 6, 7, 8, 9, 10)
+
 # Axes normalized relative to a smooth baseline curve f(speed) so walk <-> run
 # gait switching is never blocked by style conditioning.
 SPEED_RESIDUALIZED_AXES: Tuple[str, ...] = (
@@ -558,6 +562,10 @@ def aggregate_raw_style_features(
     valid_mask = torch.ones((batch_size, NUM_STYLE_AXES), dtype=torch.bool, device=sig.device)
     valid_mask[:, 6] = (mean_speed >= 0.25) & (total_steps >= 1.0)
     valid_mask[:, 8] = mean_speed >= 0.20
+    # Auto-mask upright/locomotion-only axes on floor, crawl, roll, and inverted clips.
+    upright = (_wmean(sig[..., 3]) >= 0.55) & (_wmean(sig[..., 8]).abs() < 1.1)
+    for ax_idx in UPRIGHT_ONLY_STYLE_INDICES:
+        valid_mask[:, ax_idx] = valid_mask[:, ax_idx] & upright
     return raw_feats, valid_mask, mean_speed
 
 
@@ -596,6 +604,10 @@ def aggregate_per_frame_style_features(
     valid_mask = active_b.unsqueeze(-1).expand(batch_size, num_frames, NUM_STYLE_AXES).clone()
     valid_mask[..., 6] = active_b & (local_speed >= 0.25) & (cadence_hz >= 0.40)
     valid_mask[..., 8] = active_b & (local_speed >= 0.20)
+    # Auto-mask upright/locomotion-only axes on floor, crawl, roll, and inverted frames.
+    upright = (_lmean(sig[..., 3]) >= 0.55) & (_lmean(sig[..., 8]).abs() < 1.1)
+    for ax_idx in UPRIGHT_ONLY_STYLE_INDICES:
+        valid_mask[..., ax_idx] = valid_mask[..., ax_idx] & upright
     return raw_feats, valid_mask, local_speed
 
 

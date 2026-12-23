@@ -474,14 +474,25 @@ def main():
     is_val = torch.tensor(val_mask, dtype=torch.bool)
 
     # Fit continuous speed-residualized style curves on ~1s locally-smoothed training frames,
-    # excluding theatrical 100STYLE gimmicks from baseline stats (while keeping them in training).
+    # excluding theatrical 100STYLE gimmicks and non-locomotion floor/action clips from baseline stats
+    # (while keeping all of them in training).
     outlier_style_ids = {
         sid for name, sid in style_to_id.items() if name in THEATRICAL_OUTLIER_STYLES
     }
+    non_loco_mov_ids = {
+        mid
+        for mov, mid in movement_to_id.items()
+        if mov in ("LAFAN_FLOOR", "LAFAN_ACTION", "SFU_FLOOR", "SFU_ACTION")
+    }
     train_sig_all = frame_style_signals[~is_val]
     train_sids_all = style_ids_tensor[~is_val]
+    train_mids_all = movement_ids_tensor[~is_val]
     train_clean_win = torch.tensor(
-        [int(sid) not in outlier_style_ids for sid in train_sids_all.tolist()], dtype=torch.bool
+        [
+            (int(sid) not in outlier_style_ids) and (int(mid) not in non_loco_mov_ids)
+            for sid, mid in zip(train_sids_all.tolist(), train_mids_all.tolist())
+        ],
+        dtype=torch.bool,
     )
     fit_raw_chunks: List[torch.Tensor] = []
     fit_val_chunks: List[torch.Tensor] = []
