@@ -103,6 +103,39 @@ def find_joint_indices(joint_names: List[str], keywords: Tuple[str, ...]) -> Lis
     ]
 
 
+def build_lr_swap_indices(joint_names: List[str]) -> np.ndarray:
+    """Returns index permutation swapping every Left* joint with its matching Right* joint."""
+    name_to_idx = {name: idx for idx, name in enumerate(joint_names)}
+    swap = np.arange(len(joint_names), dtype=np.int64)
+    for idx, name in enumerate(joint_names):
+        if name.startswith("Left"):
+            partner = "Right" + name[4:]
+        elif name.startswith("Right"):
+            partner = "Left" + name[5:]
+        else:
+            continue
+        if partner in name_to_idx:
+            swap[idx] = name_to_idx[partner]
+    return swap
+
+
+def mirror_clip_x(
+    root_pos_m: np.ndarray,
+    local_rots: np.ndarray,
+    lr_swap: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact YZ-plane reflection (x -> -x) for mirror-symmetric Y-up +Z-facing +X-left rigs."""
+    m_root = root_pos_m.copy()
+    m_root[:, 0] *= -1.0
+    m_rots = local_rots[:, lr_swap].copy()
+    # M @ R @ M with M = diag(-1, 1, 1) negates off-diagonal row-0 and col-0 entries.
+    m_rots[:, :, 0, 1] *= -1.0
+    m_rots[:, :, 0, 2] *= -1.0
+    m_rots[:, :, 1, 0] *= -1.0
+    m_rots[:, :, 2, 0] *= -1.0
+    return m_root, m_rots
+
+
 def _classify_lafan_movement(action_prefix: str) -> str:
     """Buckets LAFAN1 clips into movement categories for balanced training sampling."""
     if action_prefix in ("run", "sprint"):
@@ -248,6 +281,17 @@ def main():
     )
     parser.add_argument("--window", type=int, default=120, help="Max window length at 30 fps (120 = 4s)")
     parser.add_argument("--stride", type=int, default=30, help="Sliding window stride at 30 fps")
+    parser.add_argument(
+        "--rare_stride",
+        type=int,
+        default=10,
+        help="Denser sliding window stride at 30 fps for rare floor/getup and SFU clips (default: 10)",
+    )
+    parser.add_argument(
+        "--no_mirror_rare",
+        action="store_true",
+        help="Disable Left/Right X-mirroring of LAFAN floor/action and SFU training windows",
+    )
     parser.add_argument("--scale_to_m", type=float, default=0.01, help="0.01 for cm->m (100STYLE default)")
     args = parser.parse_args()
 
@@ -336,6 +380,7 @@ def main():
     offsets_m = torch.from_numpy(ref_bvh.offsets * args.scale_to_m)
     skel = resolve_skeleton_groups(ref_bvh.joint_names)
     left_hip_idx, right_hip_idx = int(skel["left_hip"]), int(skel["right_hip"])
+    lr_swap = build_lr_swap_indices(ref_bvh.joint_names)
     foot_indices = find_joint_indices(ref_bvh.joint_names, ("ankle", "foot", "toe"))
     print(f"[Skeleton] Foot joints ({len(foot_indices)}): {[ref_bvh.joint_names[idx] for idx in foot_indices]}")
 
@@ -401,7 +446,15 @@ def main():
             fps=30.0,
         )
 
-        window_starts = list(range(0, len(root_pos_m) - args.window + 1, args.stride))
+        clip_stride = (
+            args.rare_stride
+            if (source_kind == "sfu" or movement == "LAFAN_FLOOR")
+            else args.stride
+        )
+        mirror_this_clip = (not args.no_mirror_rare) and (
+            source_kind == "sfu" or movement in ("LAFAN_FLOOR", "LAFAN_ACTION")
+        )
+        window_starts = list(range(0, len(root_pos_m) - args.window + 1, clip_stride))
         valid_windows: List[Tuple[int, float]] = []  # (win_start, floor_y_shift)
         for win_start in window_starts:
             win_end = win_start + args.window
@@ -431,38 +484,73 @@ def main():
             continue
         val_split_idx = max(1, int(len(valid_windows) * 0.9))
 
-        for win_idx, (win_start, y_shift) in enumerate(valid_windows):
-            win_end = win_start + args.window
-            win_root = root_pos_m[win_start:win_end].copy()
-            win_wp = world_pos_np[win_start:win_end]
-            win_contacts = contacts[win_start:win_end]
-            win_signals = clip_frame_signals[win_start:win_end]
-            if y_shift != 0.0:
-                win_root[:, 1] -= y_shift
-                win_wp = win_wp.copy()
-                win_wp[:, :, 1] -= y_shift
-                win_contacts = compute_foot_contacts(win_wp, foot_indices, fps=30.0, joint_names=ref_bvh.joint_names)
-                win_signals = win_signals.copy()
-                win_signals[:, 3] = win_root[:, 1] / max(rest_leg_length, 0.5)
-                win_la_y = win_wp[:, int(skel["left_ankle"]), 1]
-                win_ra_y = win_wp[:, int(skel["right_ankle"]), 1]
-                win_ank_floor = float(np.percentile(np.concatenate([win_la_y, win_ra_y]), 2.0))
-                win_signals[:, 9] = np.maximum(win_la_y, win_ra_y) - win_ank_floor
+        def _append_windows(
+            c_root: np.ndarray,
+            c_rots: np.ndarray,
+            c_wp: np.ndarray,
+            c_contacts: np.ndarray,
+            c_signals: np.ndarray,
+            train_only: bool,
+        ) -> None:
+            for win_idx, (win_start, y_shift) in enumerate(valid_windows):
+                is_val_win = win_idx >= val_split_idx
+                if train_only and is_val_win:
+                    continue
+                win_end = win_start + args.window
+                win_root = c_root[win_start:win_end].copy()
+                win_wp = c_wp[win_start:win_end]
+                win_contacts = c_contacts[win_start:win_end]
+                win_signals = c_signals[win_start:win_end]
+                if y_shift != 0.0:
+                    win_root[:, 1] -= y_shift
+                    win_wp = win_wp.copy()
+                    win_wp[:, :, 1] -= y_shift
+                    win_contacts = compute_foot_contacts(win_wp, foot_indices, fps=30.0, joint_names=ref_bvh.joint_names)
+                    win_signals = win_signals.copy()
+                    win_signals[:, 3] = win_root[:, 1] / max(rest_leg_length, 0.5)
+                    win_la_y = win_wp[:, int(skel["left_ankle"]), 1]
+                    win_ra_y = win_wp[:, int(skel["right_ankle"]), 1]
+                    win_ank_floor = float(np.percentile(np.concatenate([win_la_y, win_ra_y]), 2.0))
+                    win_signals[:, 9] = np.maximum(win_la_y, win_ra_y) - win_ank_floor
 
-            canon_root_pos, canon_local_rots = canonicalize_clip(
-                win_root,
-                local_rots[win_start:win_end],
-                win_wp,
-                left_hip_idx,
-                right_hip_idx,
+                canon_root_pos, canon_local_rots = canonicalize_clip(
+                    win_root,
+                    c_rots[win_start:win_end],
+                    win_wp,
+                    left_hip_idx,
+                    right_hip_idx,
+                )
+                rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_local_rots)).numpy().reshape(args.window, -1)
+                window_features = np.concatenate([canon_root_pos, rot6d_flat, win_contacts], axis=-1)
+                windows_list.append(window_features)
+                frame_signals_list.append(win_signals.astype(np.float16))
+                style_ids.append(style_to_id[style_name])
+                movement_ids.append(movement_to_id[movement])
+                val_mask.append(is_val_win)
+
+        _append_windows(root_pos_m, local_rots, world_pos_np, contacts, clip_frame_signals, train_only=False)
+
+        if mirror_this_clip:
+            m_root, m_rots = mirror_clip_x(root_pos_m, local_rots, lr_swap)
+            with torch.no_grad():
+                m_wp_t, m_wr_t = forward_kinematics(
+                    torch.from_numpy(m_root), torch.from_numpy(m_rots), parents, offsets_m
+                )
+            m_wp_np = m_wp_t.numpy()
+            m_wr_np = m_wr_t.numpy()
+            m_contacts = compute_foot_contacts(m_wp_np, foot_indices, fps=30.0, joint_names=ref_bvh.joint_names)
+            m_signals = extract_clip_frame_signals(
+                root_pos_m=m_root,
+                local_rots=m_rots,
+                world_pos_m=m_wp_np,
+                world_rots=m_wr_np,
+                contacts=m_contacts,
+                joint_names=ref_bvh.joint_names,
+                foot_indices=foot_indices,
+                rest_leg_length=rest_leg_length,
+                fps=30.0,
             )
-            rot6d_flat = mat_to_rot6d(torch.from_numpy(canon_local_rots)).numpy().reshape(args.window, -1)
-            window_features = np.concatenate([canon_root_pos, rot6d_flat, win_contacts], axis=-1)
-            windows_list.append(window_features)
-            frame_signals_list.append(win_signals.astype(np.float16))
-            style_ids.append(style_to_id[style_name])
-            movement_ids.append(movement_to_id[movement])
-            val_mask.append(win_idx >= val_split_idx)
+            _append_windows(m_root, m_rots, m_wp_np, m_contacts, m_signals, train_only=True)
 
     if terrain_skipped_windows > 0:
         print(f"[Terrain Filter] Skipped {terrain_skipped_windows} elevated-terrain (stairs/boxes/benches) windows.")
