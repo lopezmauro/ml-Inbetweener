@@ -37,7 +37,7 @@ def _build_movement_sample_weights(
     movement_ids: Optional[torch.Tensor],
     movement_to_id: Optional[dict],
     power: float = 0.75,
-    max_upsample: float = 2.5,
+    max_upsample: float = 6.0,
 ) -> Optional[torch.Tensor]:
     """Computes capped inverse-frequency sampling weights so runs/idles balance cleanly without overfitting."""
     if movement_ids is None or len(movement_ids) == 0:
@@ -62,7 +62,12 @@ def _build_movement_sample_weights(
     return weights.float()
 
 
-def load_training_dataset(data_pt: Path, device: torch.device, balance_movements: bool = True) -> dict:
+def load_training_dataset(
+    data_pt: Path,
+    device: torch.device,
+    balance_movements: bool = True,
+    max_upsample: float = 6.0,
+) -> dict:
     """Loads preprocessed continuous-style .pt, applies safe 0.05 std floor, splits train/val, and preloads if small."""
     pkg = torch.load(data_pt, weights_only=False)
     motions, is_val = pkg["motions"], pkg["is_val"]
@@ -84,7 +89,7 @@ def load_training_dataset(data_pt: Path, device: torch.device, balance_movements
 
     train_mov_ids = pkg["movement_ids"][~is_val] if "movement_ids" in pkg else None
     train_sample_weights = (
-        _build_movement_sample_weights(train_mov_ids, pkg.get("movement_to_id", None))
+        _build_movement_sample_weights(train_mov_ids, pkg.get("movement_to_id", None), max_upsample=max_upsample)
         if balance_movements
         else None
     )
@@ -260,7 +265,7 @@ def evaluate_validation(
     inbetweener.eval()
     val_totals = {
         "total": 0.0, "uncond": 0.0, "root_cond": 0.0, "root_uncond": 0.0,
-        "rec": 0.0, "fk": 0.0, "vel": 0.0, "acc": 0.0, "rvel": 0.0, "foot": 0.0, "contact": 0.0, "snap": 0.0,
+        "rec": 0.0, "fk": 0.0, "vel": 0.0, "acc": 0.0, "rvel": 0.0, "foot": 0.0, "floor": 0.0, "contact": 0.0, "snap": 0.0,
     }
     val_batches = 0
     val_rng = torch.Generator(device=device).manual_seed(1234)
@@ -403,6 +408,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--root_only_prob", type=float, default=0.25, help="Fraction of clips with Root-XYZ-only boundaries to prevent style leakage")
     parser.add_argument("--path_xz_prob", type=float, default=0.15, help="Fraction of clips with strided/soft Floor Path-XZ conditioning (Root Y free)")
     parser.add_argument("--no_balance_movements", action="store_true", help="Disable inverse-frequency movement balancing")
+    parser.add_argument("--max_upsample", type=float, default=6.0, help="Max inverse-frequency upsample cap per movement bucket")
     parser.add_argument("--aug_prob", type=float, default=0.35, help="Target probability of scheduled keyframe-gated pose edits")
     parser.add_argument("--soft_noise_scale", type=float, default=1.5, help="Normalized guide noise scale as soft weight w -> 0")
     parser.add_argument("--min_frames", type=int, default=30, help="Minimum active clip length for variable-length training")
@@ -422,7 +428,12 @@ def main() -> None:
     use_amp = device.type == "cuda"
     gpu_name = torch.cuda.get_device_name(0) if use_amp else "CPU"
 
-    data = load_training_dataset(args.data_pt, device, balance_movements=(not args.no_balance_movements))
+    data = load_training_dataset(
+        args.data_pt,
+        device,
+        balance_movements=(not args.no_balance_movements),
+        max_upsample=args.max_upsample,
+    )
     print(f"[Device] {gpu_name} | arch=flat_temporal_v3_fourier | amp={'bfloat16' if use_amp else 'off'}")
 
     body_groups = build_body_group_masks(data["joint_names"], device)
@@ -495,7 +506,7 @@ def main() -> None:
                 f"root_style={val_metrics['root_cond']:.3f}/{val_metrics['root_uncond']:.3f} "
                 f"(rec={val_metrics['rec']:.4f}, fk={val_metrics['fk']:.4f}, vel={val_metrics['vel']:.4f}, "
                 f"acc={val_metrics['acc']:.4f}, rvel={val_metrics['rvel']:.4f}, foot={val_metrics['foot']:.4f}, "
-                f"ct={val_metrics['contact']:.4f}, snap={val_metrics['snap']:.4f})"
+                f"flr={val_metrics['floor']:.4f}, ct={val_metrics['contact']:.4f}, snap={val_metrics['snap']:.4f})"
             )
             is_best = val_metrics["total"] < best_val_loss
             if is_best:

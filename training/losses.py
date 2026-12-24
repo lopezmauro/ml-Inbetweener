@@ -11,6 +11,7 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "acc": 0.5,
     "rvel": 0.5,
     "foot": 5.0,
+    "floor": 10.0,
     "contact": 1.5,
     "snap_vel": 1.0,
     "snap_rot": 1.0,
@@ -187,6 +188,24 @@ def foot_skating_loss(
     return weight * (skate_raw + 15.0 * height_raw)
 
 
+def floor_penetration_loss(
+    pred_world_pos: torch.Tensor,
+    gt_world_pos: torch.Tensor,
+    valid_frames: torch.Tensor,
+    kin_time_scale: torch.Tensor,
+    weight: float = DEFAULT_LOSS_WEIGHTS["floor"],
+) -> torch.Tensor:
+    """Penalizes any joint dropping below y=0 (or below GT if GT dips slightly) across all frames."""
+    if weight <= 0.0:
+        return pred_world_pos.new_zeros(())
+    floor_limit = gt_world_pos[..., 1].clamp(max=0.0)
+    pen = F.relu(floor_limit - pred_world_pos[..., 1])
+    # Sum across joints per frame so single-limb underground dips aren't diluted by 1/J.
+    frame_pen = (pen.pow(2) + 0.1 * pen).sum(dim=-1)
+    raw = (frame_pen * valid_frames * kin_time_scale[:, None]).sum() / valid_frames.sum().clamp(min=1.0)
+    return weight * raw
+
+
 def foot_contact_loss(
     pred_contacts: torch.Tensor,
     gt_contacts: torch.Tensor,
@@ -295,11 +314,14 @@ def compute_losses(
     l_foot = foot_skating_loss(
         pred_world_pos, gt_world_pos, gt_contacts, valid_frames, valid_pairs, kin_time_scale, foot_indices, fps, weight=weights["foot"]
     )
+    l_floor = floor_penetration_loss(
+        pred_world_pos, gt_world_pos, valid_frames, kin_time_scale, weight=weights["floor"]
+    )
     l_contact = foot_contact_loss(pred_contacts, gt_contacts, valid_frames, kin_time_scale, weight=weights["contact"])
     l_snap_vel = boundary_snap_vel_loss(pred_vel_mps, gt_vel_mps, weight_mask, valid_pairs, weight=weights["snap_vel"])
     l_snap_rot = boundary_snap_rot_loss(pred_rot_vel, gt_rot_vel, weight_mask, valid_pairs, weight=weights["snap_rot"])
 
-    total_loss = l_rec + l_fk + l_vel + l_acc + l_rvel + l_foot + l_contact + l_snap_vel + l_snap_rot
+    total_loss = l_rec + l_fk + l_vel + l_acc + l_rvel + l_foot + l_floor + l_contact + l_snap_vel + l_snap_rot
     return total_loss, {
         "rec": l_rec.item(),
         "fk": l_fk.item(),
@@ -307,6 +329,7 @@ def compute_losses(
         "acc": l_acc.item(),
         "rvel": l_rvel.item(),
         "foot": l_foot.item(),
+        "floor": l_floor.item(),
         "contact": l_contact.item(),
         "snap": (l_snap_vel + l_snap_rot).item(),
     }
