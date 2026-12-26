@@ -44,6 +44,12 @@ from dataset.retarget_sfu import (
     is_sfu_skeleton,
     retarget_sfu_to_100style,
 )
+from dataset.retarget_cmu import (
+    classify_cmu_clip,
+    is_cmu_skeleton,
+    load_cmu_descriptions,
+    retarget_cmu_to_100style,
+)
 
 DEFAULT_STYLES = [
     "Neutral", "Crouched", "Heavy", "Depressed", "Drunk", "Zombie",
@@ -279,6 +285,18 @@ def main():
         default="all",
         help="Whether to include SFU Mocap BVH clips when SFU folder is present (default: all)",
     )
+    parser.add_argument(
+        "--cmu_dir",
+        type=Path,
+        default=None,
+        help="Optional CMU BVH folder (auto-detects <data_dir>/CMU if present)",
+    )
+    parser.add_argument(
+        "--cmu_mode",
+        choices=["clean", "acrobatic", "all", "none"],
+        default="clean",
+        help="Which CMU clips to include: clean (flat-ground), acrobatic (floor/jump/action only), all, or none (default: clean)",
+    )
     parser.add_argument("--window", type=int, default=120, help="Max window length at 30 fps (120 = 4s)")
     parser.add_argument("--stride", type=int, default=30, help="Sliding window stride at 30 fps")
     parser.add_argument(
@@ -319,14 +337,20 @@ def main():
         if cand_sfu.exists() and cand_sfu.is_dir():
             sfu_dir = cand_sfu.resolve()
 
+    cmu_dir: Optional[Path] = None
+    if args.cmu_mode != "none":
+        cand_cmu = args.cmu_dir if args.cmu_dir is not None else (args.data_dir / "CMU")
+        if cand_cmu.exists() and cand_cmu.is_dir():
+            cmu_dir = cand_cmu.resolve()
+
     bvh_files = sorted(args.data_dir.rglob("*.bvh"))
     assert bvh_files, f"No .bvh files found under {args.data_dir}"
 
     selected_files: List[Tuple[Path, str, str, str]] = []  # (path, style_name, movement, source_kind)
     available_styles = set()
     for bvh_path in bvh_files:
-        # Exclude LAFAN1 & SFU folders from 100STYLE discovery (handled separately with exact retargeting).
-        if any(part.lower() in ("lafan1", "sfu") for part in bvh_path.parts):
+        # Exclude LAFAN1, SFU & CMU folders from 100STYLE discovery (handled separately with exact retargeting).
+        if any(part.lower() in ("lafan1", "sfu", "cmu") for part in bvh_path.parts):
             continue
         stem_parts = bvh_path.stem.rsplit("_", 1)
         if len(stem_parts) != 2:
@@ -367,9 +391,22 @@ def main():
             selected_files.append((sfu_path, style_label, mov_label, "sfu"))
             num_sfu += 1
 
+    num_cmu = 0
+    if cmu_dir is not None:
+        cmu_descs = load_cmu_descriptions(cmu_dir)
+        cmu_files = sorted(cmu_dir.rglob("*.bvh"))
+        for cmu_path in cmu_files:
+            style_label, mov_label, is_excl = classify_cmu_clip(cmu_path.stem, cmu_descs.get(cmu_path.stem, ""))
+            if args.cmu_mode in ("clean", "acrobatic") and is_excl:
+                continue
+            if args.cmu_mode == "acrobatic" and mov_label not in ("CMU_FLOOR", "CMU_JUMP", "CMU_ACTION"):
+                continue
+            selected_files.append((cmu_path, style_label, mov_label, "cmu"))
+            num_cmu += 1
+
     print(
         f"[Discovery] Matched {num_100style} 100STYLE + {num_lafan} LAFAN1 ({args.lafan_mode}) "
-        f"+ {num_sfu} SFU ({args.sfu_mode}) = {len(selected_files)} BVH files across "
+        f"+ {num_sfu} SFU ({args.sfu_mode}) + {num_cmu} CMU ({args.cmu_mode}) = {len(selected_files)} BVH files across "
         f"{len({s for _, s, _, _ in selected_files})} styles."
     )
 
@@ -414,6 +451,11 @@ def main():
             root_pos_m, local_rots = retarget_sfu_to_100style(
                 bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
             )
+        elif source_kind == "cmu" or is_cmu_skeleton(bvh.joint_names):
+            # CMU is 120 fps with Frame-0 T-pose; retarget 31-joint rig -> 100STYLE 23-joint rig at 30 fps.
+            root_pos_m, local_rots = retarget_cmu_to_100style(
+                bvh, ref_bvh, scale_to_m=args.scale_to_m, target_fps=30.0
+            )
         else:
             if len(bvh.joint_names) != len(ref_bvh.joint_names):
                 print(f"[WARN] Skipping {path.name}: joint count {len(bvh.joint_names)} != {len(ref_bvh.joint_names)}")
@@ -448,11 +490,12 @@ def main():
 
         clip_stride = (
             args.rare_stride
-            if (source_kind == "sfu" or movement == "LAFAN_FLOOR")
+            if (source_kind == "sfu" or movement in ("LAFAN_FLOOR", "CMU_FLOOR", "CMU_JUMP"))
             else args.stride
         )
         mirror_this_clip = (not args.no_mirror_rare) and (
-            source_kind == "sfu" or movement in ("LAFAN_FLOOR", "LAFAN_ACTION")
+            source_kind == "sfu"
+            or movement in ("LAFAN_FLOOR", "LAFAN_ACTION", "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION")
         )
         window_starts = list(range(0, len(root_pos_m) - args.window + 1, clip_stride))
         valid_windows: List[Tuple[int, float]] = []  # (win_start, floor_y_shift)
@@ -473,7 +516,7 @@ def main():
                     continue
                 if abs(win_floor_y - 0.015) > 0.02:
                     y_shift = win_floor_y - 0.015
-            elif source_kind in ("lafan", "sfu"):
+            elif source_kind in ("lafan", "sfu", "cmu"):
                 # Terrain-elevation filter only (rejects stairs/boxes/benches; keeps crawls, lying down & jumps).
                 if _window_has_elevated_terrain(world_pos_np[win_start:win_end], foot_indices, fps=30.0):
                     terrain_skipped_windows += 1
@@ -570,7 +613,7 @@ def main():
     non_loco_mov_ids = {
         mid
         for mov, mid in movement_to_id.items()
-        if mov in ("LAFAN_FLOOR", "LAFAN_ACTION", "SFU_FLOOR", "SFU_ACTION")
+        if mov in ("LAFAN_FLOOR", "LAFAN_ACTION", "SFU_FLOOR", "SFU_ACTION", "CMU_FLOOR", "CMU_JUMP", "CMU_ACTION")
     }
     train_sig_all = frame_style_signals[~is_val]
     train_sids_all = style_ids_tensor[~is_val]
