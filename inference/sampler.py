@@ -588,6 +588,9 @@ def _apply_foot_lock_guidance(
     free_root = (1.0 - hard_mask.astype(np.float32)[..., :3])
 
     world_pos, world_rot = forward_kinematics_np(root_pos, rot6d_to_mat_np(rot6d), parents, offsets_m)
+    is_upright = ((root_pos[0, :, 1] >= 0.45) & (world_rot[0, :, 0, 1, 1] >= 0.45)).astype(np.float32)
+    if float(is_upright.max()) < 0.5:
+        return pred_clean
 
     total_rot_step = np.zeros_like(rot6d)
     total_root_grad = np.zeros_like(root_pos)
@@ -596,9 +599,10 @@ def _apply_foot_lock_guidance(
         if c_idx >= pred_contacts.shape[-1]:
             break
         p = world_pos[0, :, j_idx, :]  # (N, 3)
-        floor_y = float(np.percentile(p[:, 1], 5.0))
+        upright_bool = is_upright > 0.5
+        floor_y = max(0.0, float(np.percentile(p[upright_bool, 1], 5.0)))
         height_gate = np.clip(1.0 - np.maximum(p[:, 1] - floor_y - 0.025, 0.0) / 0.055, 0.0, 1.0)
-        w_c = np.clip((pred_contacts[:, c_idx] - 0.40) / 0.40, 0.0, 1.0) * height_gate
+        w_c = np.clip((pred_contacts[:, c_idx] - 0.40) / 0.40, 0.0, 1.0) * height_gate * is_upright
 
         excl = guide["handle_excl"].get(guide["foot_sides"][c_idx])
         if excl is not None:
@@ -666,6 +670,124 @@ def _apply_foot_lock_guidance(
     return out
 
 
+def _prepare_floor_repulsion_guide(
+    floor_repulsion: bool,
+    target_poses_norm: np.ndarray,
+    hard_mask: np.ndarray,
+    parents: Optional[List[int]],
+    offsets_m: Optional[np.ndarray],
+    mean: Optional[np.ndarray],
+    std: Optional[np.ndarray],
+    strength: float = 0.85,
+) -> Optional[dict]:
+    if not floor_repulsion or strength <= 0.0 or parents is None or offsets_m is None or mean is None or std is None:
+        return None
+    mean_arr = np.asarray(mean, dtype=np.float32).reshape(1, 1, -1)
+    std_arr = np.asarray(std, dtype=np.float32).reshape(1, 1, -1)
+    num_joints = len(parents)
+    rot_end = 3 + 6 * num_joints
+    offsets_arr = np.asarray(offsets_m, dtype=np.float32)
+
+    # Respect any user hard-locked keyframe that intentionally sits slightly below y=0.
+    floor_y_min = 0.0
+    locked_frames = np.where(np.min(hard_mask[0, :, :rot_end], axis=-1) >= 0.999)[0]
+    if len(locked_frames) > 0:
+        unnorm_tgt = target_poses_norm[:, locked_frames] * std_arr + mean_arr
+        tgt_wp, _ = forward_kinematics_np(
+            unnorm_tgt[..., :3],
+            rot6d_to_mat_np(unnorm_tgt[..., 3:rot_end].reshape(1, len(locked_frames), num_joints, 6)),
+            parents,
+            offsets_arr,
+        )
+        floor_y_min = min(0.0, float(tgt_wp[..., 1].min()))
+
+    return {
+        "parents": [int(p) for p in parents],
+        "offsets_m": offsets_arr,
+        "mean": mean_arr,
+        "std": std_arr,
+        "num_joints": num_joints,
+        "rot_end": rot_end,
+        "floor_y_min": float(floor_y_min),
+        "strength": float(strength),
+        "lpf": np.array([0.25, 0.50, 0.25], dtype=np.float32),
+        "lpf_pad": 1,
+    }
+
+
+def _apply_floor_repulsion_guidance(
+    pred_clean: np.ndarray,
+    hard_mask: np.ndarray,
+    progress: float,
+    guide: dict,
+) -> np.ndarray:
+    """Pushes any joint penetrating below floor_y_min back above the floor via analytic FK gradients."""
+    if progress < 0.20 or progress > 0.96:
+        return pred_clean
+
+    mean, std = guide["mean"], guide["std"]
+    parents, offsets_m = guide["parents"], guide["offsets_m"]
+    num_joints, rot_end = guide["num_joints"], guide["rot_end"]
+    floor_y_min = guide["floor_y_min"]
+
+    unnorm = pred_clean * std + mean
+    root_pos = unnorm[..., :3].copy()
+    rot6d_prior = unnorm[..., 3:rot_end].reshape(1, -1, num_joints, 6)
+    num_frames = rot6d_prior.shape[1]
+
+    world_pos, world_rot = forward_kinematics_np(root_pos, rot6d_to_mat_np(rot6d_prior), parents, offsets_m)
+    pen_all = np.maximum(floor_y_min - world_pos[0, :, :, 1], 0.0)  # (N, J)
+    if float(pen_all.max()) < 1e-4:
+        return pred_clean
+
+    # Ramp smoothly into full strength as ODE noise clears.
+    ramp = min(1.0, (progress - 0.20) / 0.20)
+    eff_strength = guide["strength"] * ramp
+    free_rot = (1.0 - hard_mask.astype(np.float32)[..., 3:rot_end]).reshape(1, num_frames, num_joints, 6)
+    free_root_y = 1.0 - hard_mask.astype(np.float32)[..., 1]
+
+    total_rot_step = np.zeros_like(rot6d_prior)
+    max_rot_delta = 0.22
+    jac_damping = 0.06
+
+    for j_idx in range(1, num_joints):
+        pen_j = pen_all[:, j_idx]
+        if float(pen_j.max()) < 1e-4:
+            continue
+        grad_pos = np.zeros((1, num_frames, 3), dtype=np.float32)
+        grad_pos[0, :, 1] = -pen_j
+        grad_rot = fk_effector_rot6d_grad(rot6d_prior, world_pos, world_rot, parents, j_idx, grad_pos)
+        # Keep root orientation untouched unless no intermediate joint can lift the limb.
+        g_masked = grad_rot * free_rot
+        g_norm_sq = np.sum(g_masked * g_masked, axis=(-2, -1), keepdims=True)
+        err_sq_4d = (pen_j * pen_j).reshape(1, num_frames, 1, 1)
+        lm_step = (0.55 * eff_strength) * err_sq_4d / (g_norm_sq + jac_damping * err_sq_4d + 1e-8)
+        total_rot_step += np.clip(-lm_step * g_masked, -max_rot_delta, max_rot_delta)
+
+    smooth_rot_delta = _lowpass_delta(
+        np.clip(total_rot_step, -max_rot_delta, max_rot_delta).reshape(1, num_frames, 6 * num_joints),
+        guide["lpf"],
+        guide["lpf_pad"],
+    ).reshape(1, num_frames, num_joints, 6)
+    rot6d_clean = (
+        free_rot * mat_to_rot6d_np(rot6d_to_mat_np(rot6d_prior + smooth_rot_delta))
+        + (1.0 - free_rot) * rot6d_prior
+    )
+
+    # Also lift pelvis Y slightly on frames where deep penetration remains (e.g., hips/torso/wrist below floor).
+    max_frame_pen = pen_all.max(axis=-1).reshape(1, num_frames, 1)
+    root_y_lift = np.clip(0.35 * eff_strength * max_frame_pen, 0.0, 0.06)
+    smooth_y_lift = _lowpass_delta(root_y_lift, guide["lpf"], guide["lpf_pad"])[..., 0] * free_root_y
+    root_pos[..., 1] = root_pos[..., 1] + smooth_y_lift
+
+    out = pred_clean.copy()
+    out[..., :3] = ((root_pos - mean[..., :3]) / std[..., :3]).astype(np.float32)
+    out[..., 3:rot_end] = (
+        (rot6d_clean.reshape(1, num_frames, 6 * num_joints) - mean[..., 3:rot_end]) / std[..., 3:rot_end]
+    ).astype(np.float32)
+    return out
+
+
 def sample_inbetween_clip(
     inbetweener,
     target_poses_norm: np.ndarray,
@@ -694,6 +816,7 @@ def sample_inbetween_clip(
     foot_indices: Optional[List[int]] = None,
     foot_lock_guide: bool = False,
     foot_lock_strength: float = 0.65,
+    floor_repulsion: bool = True,
     mean: Optional[np.ndarray] = None,
     std: Optional[np.ndarray] = None,
     init_noise: Optional[np.ndarray] = None,
@@ -766,6 +889,15 @@ def sample_inbetween_clip(
         effector_guide=effector_guide,
         foot_lock_strength=foot_lock_strength,
     )
+    floor_guide = _prepare_floor_repulsion_guide(
+        floor_repulsion=floor_repulsion,
+        target_poses_norm=target_poses_norm,
+        hard_mask=hard_mask,
+        parents=parents,
+        offsets_m=offsets_m,
+        mean=mean,
+        std=std,
+    )
 
     step_size = 1.0 / steps
     for step_idx in range(steps):
@@ -804,6 +936,8 @@ def sample_inbetween_clip(
             pred_clean = _apply_effector_fk_guidance(pred_clean, hard_mask, progress_scalar, effector_guide)
         if foot_guide is not None:
             pred_clean = _apply_foot_lock_guidance(pred_clean, hard_mask, progress_scalar, foot_guide)
+        if floor_guide is not None:
+            pred_clean = _apply_floor_repulsion_guidance(pred_clean, hard_mask, progress_scalar, floor_guide)
 
         flow_velocity = (pred_clean - current_clip) / max(1.0 - progress_scalar, 1e-5)
         current_clip = current_clip + step_size * flow_velocity

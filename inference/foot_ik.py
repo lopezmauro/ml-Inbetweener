@@ -252,6 +252,7 @@ def _plan_leg_lock(
     knee_idx: int,
     ankle_idx: int,
     world_pos: np.ndarray,
+    world_rot: np.ndarray,
     pred_contacts: Optional[np.ndarray],
     joint_names: List[str],
     parents: List[int],
@@ -266,9 +267,14 @@ def _plan_leg_lock(
     """Pass 1 (per leg): detects stances, plans continuous foot-roll ankle targets, and measures pelvis-drop need."""
     s = max(0.15, float(char_scale))
     num_frames = world_pos.shape[0]
+    # Only lock feet when pelvis is upright and off the floor (skips lying, rolling, and inverted acrobatics).
+    is_upright = (world_pos[:, 0, 1] >= (0.45 * s)) & (world_rot[:, 0, 1, 1] >= 0.45)
+    if not np.any(is_upright):
+        return None
+
     toe_idx = _find_toe_child(ankle_idx, joint_names, parents)
     ankle_pos = world_pos[:, ankle_idx, :]
-    ankle_floor_y = float(np.percentile(ankle_pos[:, 1], 5.0))
+    ankle_floor_y = max(0.02 * s, float(np.percentile(ankle_pos[is_upright, 1], 5.0)))
 
     ankle_speed_xz = np.zeros(num_frames, dtype=np.float32)
     ankle_speed_xz[1:] = np.linalg.norm(ankle_pos[1:, [0, 2]] - ankle_pos[:-1, [0, 2]], axis=-1) * fps
@@ -277,7 +283,7 @@ def _plan_leg_lock(
 
     if toe_idx is not None:
         toe_pos = world_pos[:, toe_idx, :]
-        toe_floor_y = float(np.percentile(toe_pos[:, 1], 5.0))
+        toe_floor_y = max(0.0, float(np.percentile(toe_pos[is_upright, 1], 5.0)))
         toe_speed_xz = np.zeros(num_frames, dtype=np.float32)
         toe_speed_xz[1:] = np.linalg.norm(toe_pos[1:, [0, 2]] - toe_pos[:-1, [0, 2]], axis=-1) * fps
         toe_speed_xz[0] = toe_speed_xz[1]
@@ -292,13 +298,13 @@ def _plan_leg_lock(
     side_contact_cols = [c for c, j in enumerate(foot_indices) if side in joint_names[j].lower()]
     if pred_contacts is not None and side_contact_cols:
         contact_prob = pred_contacts[:, side_contact_cols].max(axis=-1)
-        raw_planted = near_floor & (
+        raw_planted = is_upright & near_floor & (
             ((contact_prob > 0.70) & (min_speed_xz < (1.10 * s)))
             | ((contact_prob > 0.45) & (min_speed_xz < (0.65 * s)))
             | (min_speed_xz < (0.25 * s))
         )
     else:
-        raw_planted = near_floor & (min_speed_xz < (0.25 * s))
+        raw_planted = is_upright & near_floor & (min_speed_xz < (0.25 * s))
 
     intervals = _extract_intervals(_clean_binary_contacts(raw_planted, min_gap=2, min_run=2))
     if not intervals:
@@ -384,18 +390,17 @@ def _plan_leg_lock(
                     delta_pos[post_f] = alpha * delta_end
                     blend_weight[post_f] = alpha
 
+    taper_span = max(int(blend_frames), 5)
     for locked_f in locked_set:
         if 0 <= locked_f < num_frames:
-            needs_taper = float(np.linalg.norm(delta_pos[locked_f])) > 0.01
             blend_weight[locked_f] = 0.0
             delta_pos[locked_f] = 0.0
-            if needs_taper:
-                for offset in range(1, 3):
-                    scale = float(offset) / 3.0
-                    for nf in (locked_f - offset, locked_f + offset):
-                        if 0 <= nf < num_frames and blend_weight[nf] > 1e-4:
-                            delta_pos[nf] *= scale
-                            blend_weight[nf] *= scale
+            for offset in range(1, taper_span + 1):
+                scale = 0.5 * (1.0 - float(np.cos(np.pi * offset / float(taper_span + 1))))
+                for nf in (locked_f - offset, locked_f + offset):
+                    if 0 <= nf < num_frames and blend_weight[nf] > 1e-4:
+                        delta_pos[nf] *= scale
+                        blend_weight[nf] *= scale
 
     delta_pos = _smooth_delta_curve(delta_pos, locked_set, passes=2)
     target_pos = ankle_pos + delta_pos
@@ -499,7 +504,7 @@ def apply_foot_lock_ik(
     raw_pelvis_drop = np.zeros(num_frames, dtype=np.float32)
     for side, (hip_idx, knee_idx, ankle_idx) in chains.items():
         planned = _plan_leg_lock(
-            side, hip_idx, knee_idx, ankle_idx, world_pos, pred_contacts,
+            side, hip_idx, knee_idx, ankle_idx, world_pos, world_rot, pred_contacts,
             joint_names, parents, foot_indices, locked_set, blend_frames, fps,
             max_pull_m, scaled_pelvis_drop, char_scale=s,
         )
