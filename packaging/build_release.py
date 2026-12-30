@@ -63,20 +63,26 @@ INFERENCE_RUNTIME_FILES = (
     "worker.py",
 )
 
-MODEL_LICENSE_TEXT = """Pre-Trained Model Weights License Notice
-========================================
+MODEL_LICENSE_TEXT = """Pre-Trained Model Weights License & Dataset Attributions
+========================================================
 
 Source code in this package (Blender/Maya UI and inference engine) is licensed
 under the GNU General Public License v3.0 (see LICENSE).
 
 The bundled pre-trained neural network weights (`model/model.onnx` and
-`model/model_meta.json`) were trained on public locomotion datasets including
-100STYLE and LAFAN1 (CC BY-NC 4.0) and are therefore distributed for
-NON-COMMERCIAL / RESEARCH / PERSONAL USE ONLY (CC BY-NC 4.0).
+`model/model_meta.json`) are licensed under Creative Commons Attribution 4.0
+International (CC BY 4.0) and are FREE FOR BOTH PERSONAL AND COMMERCIAL USE
+(including commercial games, films, VFX, and client animation work), provided
+appropriate attribution is preserved.
 
-If you wish to use this tool commercially, you may train your own checkpoint
-from the open-source training code on your own licensed motion-capture data
-and export it via `packaging/export_onnx.py`.
+Training Dataset Attributions:
+  - The 100STYLE Dataset — Ian Mason, Sebastian Starke, and Taku Komura
+    (CC BY 4.0, https://www.ianxmason.com/100style/)
+  - CMU Graphics Lab Motion Capture Database — The data used in this project
+    was obtained from mocap.cs.cmu.edu. The database was created with funding
+    from NSF EIA-0196217 (cgspeed MotionBuilder-friendly BVH conversion).
+  - Open Motion Project by ACCAD / The Ohio State University
+    (CC BY 3.0, https://accad.osu.edu/research/motion-lab/mocap-system-and-data)
 """
 
 
@@ -98,6 +104,11 @@ Quick Start inside Maya:
      or 3D Effector Handle Locators).
   3. Pick a Motion Feel preset or tweak sliders in the Feel tab.
   4. Click "Generate Motion".
+
+License:
+  - Plugin source code: GNU GPL v3.0 (see LICENSE).
+  - Pre-trained model weights: CC BY 4.0 — commercial use permitted with attribution
+    (trained on 100STYLE, CMU Graphics Lab MoCap, and ACCAD; see MODEL_LICENSE.txt).
 """
 
 
@@ -322,7 +333,7 @@ def build_blender_zip(
         shutil.copy2(ROOT_DIR / "blender" / "blender_inbetweener_ui.py", stage / "__init__.py")
         _stamp_blender_ui_version(stage / "__init__.py", version)
 
-        # 2. License notices (GPL-3.0 code + CC BY-NC 4.0 weights note).
+        # 2. License notices (GPL-3.0 code + CC BY 4.0 commercial-permissive weights note).
         if (ROOT_DIR / "LICENSE").exists():
             shutil.copy2(ROOT_DIR / "LICENSE", stage / "LICENSE")
         (stage / "MODEL_LICENSE.txt").write_text(MODEL_LICENSE_TEXT, encoding="utf-8")

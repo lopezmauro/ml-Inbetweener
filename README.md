@@ -1,6 +1,6 @@
 # ml-Inbetweener
 
-3D character motion in-betweening using a **Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`) trained on **100STYLE** and retargeted **LAFAN1** BVH locomotion data. Features a continuous 12D time-varying **Motion Feel** style space, native continuous body-group constraint weights, 3D end-effector handles, floor path curves, multi-window lookahead chaining, 3-pass Foot-Lock IK, and plug-and-play plugins for **Blender (3.6–4.x)** and **Autodesk Maya (2022–2026)**.
+3D character motion in-betweening using a **Temporal Conditional Flow Matching Transformer** (`KeyframeInbetweener`) trained on **100STYLE**, retargeted **CMU Graphics Lab MoCap**, and **ACCAD Open Motion Project** BVH data (all commercially permissive). Features a continuous 12D time-varying **Motion Feel** style space, native continuous body-group constraint weights, 3D end-effector handles, floor path curves, multi-window lookahead chaining, 3-pass Foot-Lock IK, and plug-and-play plugins for **Blender (3.6–4.x)** and **Autodesk Maya (2022–2026)**.
 
 ## Key Features
 
@@ -60,16 +60,17 @@ pip install numpy scipy tqdm
 pip install onnx onnxruntime-directml
 ```
 
-## Datasets (100STYLE + LAFAN1)
+## Datasets (100STYLE + CMU + ACCAD)
 
-Download the **100STYLE** locomotion dataset (BVH files + `Frame_Cuts.csv`) from the official project page:
-- **Official 100STYLE Page & Downloads**: https://www.ianxmason.com/100style/ *(Mason, Starke, & Komura, ACM I3D / PACMCGIT 2022)*
+The released pre-trained weights are trained exclusively on **commercially-permissive** open motion capture datasets:
 
-Extract the archive into a `100STYLE/` directory at the repository root so it contains the per-style BVH folders (e.g., `100STYLE/Neutral/Neutral_FW.bvh`) alongside `100STYLE/Frame_Cuts.csv`.
+- **100STYLE** *(CC BY 4.0 — Mason, Starke, & Komura, ACM I3D / PACMCGIT 2022)*: https://www.ianxmason.com/100style/ — Extract into `100STYLE/` so per-style BVH folders (e.g., `100STYLE/Neutral/Neutral_FW.bvh`) sit alongside `100STYLE/Frame_Cuts.csv`.
+- **CMU Graphics Lab Motion Capture Database** *(Free for commercial & research use; cgspeed MotionBuilder-friendly BVH conversion)*: http://mocap.cs.cmu.edu/ — Place under `100STYLE/CMU/` (auto-detected via `--cmu_mode clean`, retargeted by `dataset/retarget_cmu.py`).
+- **ACCAD Open Motion Project** *(CC BY 3.0 — The Ohio State University)*: https://accad.osu.edu/research/motion-lab/mocap-system-and-data — Place under `100STYLE/ACCAD/` (auto-detected via `--accad_mode all`, retargeted by `dataset/retarget_accad.py`).
 
-To include **LAFAN1** (for dynamic locomotion, sprints, obstacles, and deep crouch-walks), place the LAFAN1 BVH files under `100STYLE/LAFAN1/` (auto-detected during preprocessing) or pass `--lafan_dir <path>`. `dataset/retarget_lafan.py` automatically retargets LAFAN1 onto the 23-joint 100STYLE skeleton and aligns flat-ground foot heights.
+*(Optional non-commercial research datasets: `dataset/retarget_lafan.py` and `dataset/retarget_sfu.py` also support LAFAN1 and SFU MoCap for non-commercial research experiments via `--lafan_mode` / `--sfu_mode`; both are excluded from the released weights.)*
 
-Movement codes: `FW` (Forward Walk), `FR` (Forward Run), `BW` (Backward Walk), `BR` (Backward Run), `SW` (Sidestep Walk), `SR` (Sidestep Run), `ID` (Idle), `TR1`/`TR2`/`TR3` (Transitions / Turns / Start-Stop), plus `LAFAN_LOCO` and `LAFAN_RUN`.
+Movement codes: `FW`/`FR`/`BW`/`BR`/`SW`/`SR`/`ID`/`TR1`–`TR3` (100STYLE), plus `CMU_LOCO`/`CMU_FLOOR`/`CMU_JUMP`/`CMU_ACTION` and `ACCAD_LOCO`/`ACCAD_RUN`/`ACCAD_FLOOR`/`ACCAD_JUMP`/`ACCAD_ACTION`.
 
 ## Project Structure
 
@@ -81,7 +82,10 @@ ml-Inbetweener/
 │   └── model.py                  # KeyframeInbetweener, FourierMotionStyleEncoder, temporal self-attention
 │
 ├── dataset/                      # Offline dataset creation & diagnostics
-│   ├── retarget_lafan.py         # LAFAN1 -> 100STYLE exact world-frame skeleton retargeter
+│   ├── retarget_cmu.py           # CMU MoCap (31-joint) -> 100STYLE exact world-frame retargeter
+│   ├── retarget_accad.py         # ACCAD Open Motion Project -> 100STYLE exact world-frame retargeter
+│   ├── retarget_lafan.py         # Optional LAFAN1 -> 100STYLE retargeter (non-commercial research only)
+│   ├── retarget_sfu.py           # Optional SFU -> 100STYLE retargeter (non-commercial research only)
 │   ├── preprocess_locomotion_data.py # Trim, downsample (30 fps), retarget, canonicalize & compute style stats (CLI)
 │   └── audit_style_space.py      # Continuous style-space quantile, correlation & preset diagnostics (CLI)
 │
@@ -197,7 +201,10 @@ Outputs ready to upload to **GitHub Releases**:
 - `dist/releases/ml-inbetweener-blender-win64-v<version>.zip` (~82 MB)
 - `dist/releases/ml-inbetweener-maya-win64-v<version>.zip` (~82 MB)
 
-## License
+## License & Dataset Attributions
 
 - **Source Code (`LICENSE`)**: GNU General Public License v3.0 (`GPL-3.0`).
-- **Pre-Trained Weights (`MODEL_LICENSE.txt` in releases)**: Distributed for **non-commercial / research / personal use only (`CC BY-NC 4.0`)** when trained on 100STYLE + LAFAN1. For commercial use, train your own checkpoint from source on your own licensed mocap data and export it via `packaging/export_onnx.py`.
+- **Pre-Trained Weights (`MODEL_LICENSE.txt` in releases)**: Licensed under **Creative Commons Attribution 4.0 International (`CC BY 4.0`)** — **free for both personal and commercial use** (games, films, VFX, client work) with attribution. The bundled weights are trained exclusively on commercially-permissive datasets:
+  - **The 100STYLE Dataset** — Ian Mason, Sebastian Starke, and Taku Komura (*CC BY 4.0*, https://www.ianxmason.com/100style/).
+  - **CMU Graphics Lab Motion Capture Database** — *The data used in this project was obtained from mocap.cs.cmu.edu. The database was created with funding from NSF EIA-0196217* (cgspeed MotionBuilder-friendly BVH conversion).
+  - **Open Motion Project by ACCAD / The Ohio State University** (*CC BY 3.0*, https://accad.osu.edu/research/motion-lab/mocap-system-and-data).
