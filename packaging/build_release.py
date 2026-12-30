@@ -331,6 +331,7 @@ def build_blender_zip(
         # 1. Blender Extension manifest + addon entrypoint (dual-compatible with 3.6-4.1 via bl_info).
         (stage / "blender_manifest.toml").write_text(_make_blender_manifest(version), encoding="utf-8")
         shutil.copy2(ROOT_DIR / "blender" / "blender_inbetweener_ui.py", stage / "__init__.py")
+        shutil.copy2(ROOT_DIR / "blender" / "timing_strip_hud.py", stage / "timing_strip_hud.py")
         _stamp_blender_ui_version(stage / "__init__.py", version)
 
         # 2. License notices (GPL-3.0 code + CC BY 4.0 commercial-permissive weights note).
