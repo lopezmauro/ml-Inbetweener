@@ -27,6 +27,7 @@ from ml_inbetweener import maya_bridge
 from ml_inbetweener.mapping_tab import MappingTabWidget, _CollapsibleSection
 from ml_inbetweener.qt_compat import QtCore, QtGui, QtWidgets, get_icon, get_maya_main_window
 from ml_inbetweener.style import apply_theme
+from ml_inbetweener.timing_strip_widget import TimingStripDockWidget
 from ml_inbetweener.viewport_guides import ViewportGuidesManager
 from ml_inbetweener.worker_client import (
     IS_BUNDLED_RELEASE,
@@ -667,6 +668,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self._guide_refresh_timer.timeout.connect(self._rebuild_viewport_guides)
         self._script_jobs: List[int] = []
         self._was_editing_path: bool = False
+        self._timing_strip: Optional[TimingStripDockWidget] = None
 
         self._build_ui()
         apply_theme(self)
@@ -1674,6 +1676,18 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         row3.addWidget(self.btn_next_seed, 1)
         lay.addLayout(row3)
 
+        # Row 3b: Open / Close Dockable Timing Strip button
+        self.btn_timing_strip = QtWidgets.QPushButton("Open Timing Strip")
+        self.btn_timing_strip.setIcon(get_icon("clock-24.png"))
+        self.btn_timing_strip.setCheckable(True)
+        self.btn_timing_strip.setChecked(False)
+        self.btn_timing_strip.setMinimumHeight(30)
+        self.btn_timing_strip.setToolTip(
+            "Open or close the dockable 4-track Timing Strip (Poses, Guides, Path & 12D Feel)"
+        )
+        self.btn_timing_strip.clicked.connect(self._on_toggle_timing_strip)
+        lay.addWidget(self.btn_timing_strip)
+
         # Row 4: Status + Viewport Guides toggle + Worker status indicator
         row4 = QtWidgets.QHBoxLayout()
         self.lbl_status = QtWidgets.QLabel("Ready")
@@ -1793,7 +1807,28 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             self._guide_refresh_timer.stop()
             self._guides.clear()
 
+    def _on_toggle_timing_strip(self, checked: bool) -> None:
+        if self._timing_strip is None:
+            self._timing_strip = TimingStripDockWidget(self, parent=get_maya_main_window())
+            self._timing_strip.visibilityChanged.connect(self._on_timing_strip_visibility_changed)
+        if checked:
+            self._timing_strip.show_docked()
+        else:
+            self._timing_strip.close_panel()
+
+    def _on_timing_strip_visibility_changed(self, visible: bool) -> None:
+        if hasattr(self, "btn_timing_strip"):
+            self.btn_timing_strip.blockSignals(True)
+            self.btn_timing_strip.setChecked(visible)
+            self.btn_timing_strip.setText("Close Timing Strip" if visible else "Open Timing Strip")
+            self.btn_timing_strip.blockSignals(False)
+
+    def _refresh_timing_strip(self) -> None:
+        if self._timing_strip is not None:
+            self._timing_strip.refresh()
+
     def _schedule_guides_refresh(self) -> None:
+        self._refresh_timing_strip()
         if hasattr(self, "btn_toggle_guides") and not self.btn_toggle_guides.isChecked():
             return
         self._guide_refresh_timer.start()
@@ -1828,6 +1863,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             if self.btn_toggle_guides.isChecked():
                 self._guides.update_playhead(cur_f)
             self._sync_feel_from_node(cur_f)
+            self._refresh_timing_strip()
         except Exception:
             pass
 
@@ -1857,6 +1893,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
     def closeEvent(self, event) -> None:
         self._guide_refresh_timer.stop()
+        if self._timing_strip is not None:
+            try:
+                self._timing_strip.close_panel()
+            except Exception:
+                pass
         self._remove_maya_script_jobs()
         self._save_settings()
         super().closeEvent(event)
@@ -1935,11 +1976,6 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
     def _refresh_footer_ui(self) -> None:
         has_gen = maya_bridge.find_existing_generated_rig() is not None
         self.mapping_tab.set_has_generated_motion(has_gen)
-        self.chk_regen_range.setEnabled(has_gen)
-        if not has_gen and self.chk_regen_range.isChecked():
-            self.chk_regen_range.blockSignals(True)
-            self.chk_regen_range.setChecked(False)
-            self.chk_regen_range.blockSignals(False)
 
         in_range = bool(self.chk_regen_range.isChecked() and has_gen)
         auto_dur = bool(self.chk_auto_dur.isChecked())
@@ -3667,7 +3703,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 )
                 return
 
-        if not self.chk_regen_range.isChecked():
+        use_range = bool(self.chk_regen_range.isChecked() and maya_bridge.find_existing_generated_rig() is not None)
+        if not use_range:
             try:
                 if not self._check_and_resolve_pre_generate(py_exe, worker_dir):
                     return
@@ -3678,7 +3715,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         if increment_seed:
             self.spin_seed.setValue((int(self.spin_seed.value()) + 1) % 1000000)
 
-        if self.chk_regen_range.isChecked():
+        if use_range:
             self._run_generate_range(py_exe, worker_dir, model_payload)
         else:
             self._run_generate_full(py_exe, worker_dir, model_payload)

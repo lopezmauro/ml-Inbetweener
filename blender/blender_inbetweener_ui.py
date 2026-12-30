@@ -43,6 +43,13 @@ IS_BUNDLED_RELEASE = (
 # Default paths: bundled release paths when packaged, or auto-detected repo paths in dev mode.
 _REPO_ROOT = _ADDON_DIR.parent if (_ADDON_DIR.parent / "inference" / "worker.py").exists() else _ADDON_DIR
 
+try:
+    from . import timing_strip_hud as _timing_strip_hud
+except ImportError:
+    if str(_ADDON_DIR) not in sys.path:
+        sys.path.insert(0, str(_ADDON_DIR))
+    import timing_strip_hud as _timing_strip_hud
+
 
 def _default_blender_paths():
     if IS_BUNDLED_RELEASE:
@@ -5228,6 +5235,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
         existing_obj = bpy.data.objects.get("Generated_Motion")
         if reuse_existing and existing_obj is not None and motion_data is not None:
             gen_obj = existing_obj
+            if gen_obj.name not in context.scene.objects:
+                context.scene.collection.objects.link(gen_obj)
             bake_motion_to_armature(context, gen_obj, motion_data, span_start=clip_start)
         else:
             if existing_obj is not None:
@@ -5413,7 +5422,8 @@ class INBTW_OT_Generate(bpy.types.Operator):
 
         self._apply_conflict_resolution(context, s)
 
-        if s.use_regen_range:
+        gen_obj = context.scene.objects.get("Generated_Motion")
+        if s.use_regen_range and gen_obj is not None and gen_obj.type == "ARMATURE":
             job = self._prepare_range_job(context, s, python_exe, worker_dir, model_payload, out_bvh)
         else:
             job = self._prepare_full_job(context, s, python_exe, worker_dir, model_payload, out_bvh)
@@ -6590,9 +6600,7 @@ def _draw_footer_generate(layout, s):
 
     # Row 1: Mode toggle (Range vs Full Auto Duration) + Seed.
     row1 = box.row(align=True)
-    rsub = row1.row(align=True)
-    rsub.enabled = has_gen
-    rsub.prop(s, "use_regen_range")
+    row1.prop(s, "use_regen_range")
     if not in_range:
         row1.prop(s, "auto_duration")
         if s.auto_duration:
@@ -6631,6 +6639,16 @@ def _draw_footer_generate(layout, s):
     op_gen.increment_seed = False
     op_next = grow.operator("inbetweener.generate", text="", icon="FILE_REFRESH")
     op_next.increment_seed = True
+
+    tstrip_row = box.row(align=True)
+    tstrip_row.scale_y = 1.15
+    tstrip_open = _timing_strip_hud.is_timing_strip_active()
+    tstrip_row.operator(
+        "inbetweener.timing_strip_hud",
+        text="Close Timing Strip" if tstrip_open else "Open Timing Strip",
+        icon="TIME",
+        depress=tstrip_open,
+    )
 
     srow = box.row(align=True)
     srow.label(text=_BUSY_UI_STATE["stage"] if _BUSY_UI_STATE["active"] else s.last_status, icon="INFO")
@@ -6671,7 +6689,7 @@ def _draw_tab_about(layout):
     mcol = box.column(align=True)
     mcol.scale_y = 1.05
     mcol.label(text=f"Release: v{ver}  ·  Author: Mauro Lopez", icon="USER")
-    mcol.label(text="License: GNU GPL v3.0 (Code) · CC BY-NC 4.0 (Weights)", icon="LOCKED")
+    mcol.label(text="License: GNU GPL v3.0 (Code) · CC BY 4.0 (Weights)", icon="LOCKED")
 
     desc = box.column(align=True)
     desc.scale_y = 1.05
@@ -6768,6 +6786,8 @@ CLASSES = (
     INBTW_OT_LoadMappingPreset,
     INBTW_OT_RetargetGenerated,
     INBTW_OT_Generate,
+    _timing_strip_hud.INBTW_OT_TimingStripDeleteConfirm,
+    _timing_strip_hud.INBTW_OT_TimingStripHUD,
     INBTW_PT_MainPanel,
 )
 
@@ -6804,6 +6824,7 @@ def register():
 def unregister():
     _WORKER.stop()
     _remove_busy_popup_handler()
+    _timing_strip_hud.remove_timing_strip_handler()
     _remove_draw_handler()
     _unload_custom_icons()
     if hasattr(bpy.types.Scene, "inbetweener_settings"):
