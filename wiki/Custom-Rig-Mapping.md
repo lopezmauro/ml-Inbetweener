@@ -1,5 +1,5 @@
-| [Home](Home) | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | ▸ Custom Rig Mapping | [Troubleshooting](Troubleshooting) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
+| [Home](Home) | [Installation](Installation) | [Poses & Timeline](Poses-and-Timeline-Workflow) | [Guides & Feel](Guides-and-Motion-Feel) | [Timing Strip HUD](Timing-Strip-HUD) | ▸ Custom Rig Mapping | [Troubleshooting](Troubleshooting) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 
 # Custom Rig Mapping
 
