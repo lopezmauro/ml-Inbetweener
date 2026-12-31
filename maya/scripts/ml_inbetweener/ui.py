@@ -1498,7 +1498,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
 
         lbl_meta = QtWidgets.QLabel(
             f"<b>Release:</b> v{ver}  &nbsp;·&nbsp;  <b>Author:</b> Mauro Lopez<br>"
-            "<b>License:</b> GNU GPL v3.0 (Code) &nbsp;·&nbsp; CC BY-NC 4.0 (Weights)"
+            "<b>License:</b> GNU GPL v3.0 (Code) &nbsp;·&nbsp; CC BY 4.0 (Weights)"
         )
         lbl_meta.setWordWrap(True)
         lbl_meta.setStyleSheet("color: #8ab4f8; font-size: 18px;")

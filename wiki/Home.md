@@ -85,4 +85,7 @@ Both plugins talk to the exact same persistent warm inference worker (`inference
 - **Repository:** [github.com/lopezmauro/ml-Inbetweener](https://github.com/lopezmauro/ml-Inbetweener)
 - **Wiki:** [github.com/lopezmauro/ml-Inbetweener/wiki](https://github.com/lopezmauro/ml-Inbetweener/wiki)
 - **Code License:** GNU General Public License v3.0 (`GPL-3.0`)
-- **Pre-Trained Weights License:** Creative Commons Attribution-NonCommercial 4.0 (`CC BY-NC 4.0`) — trained on 100STYLE and LAFAN1 for non-commercial, research, and personal use. For commercial use, train your own checkpoint on licensed motion-capture data and export via `packaging/export_onnx.py`.
+- **Pre-Trained Weights License:** Creative Commons Attribution 4.0 International (`CC BY 4.0`) — **free for both personal and commercial use** (games, films, VFX, client work) with attribution. The bundled weights are trained exclusively on commercially-permissive datasets:
+  - **The 100STYLE Dataset** — Ian Mason, Sebastian Starke, and Taku Komura (*CC BY 4.0*, [ianxmason.com/100style](https://www.ianxmason.com/100style/))
+  - **CMU Graphics Lab Motion Capture Database** — *The data used in this project was obtained from [mocap.cs.cmu.edu](http://mocap.cs.cmu.edu/). The database was created with funding from NSF EIA-0196217* (cgspeed MotionBuilder-friendly BVH conversion)
+  - **Open Motion Project by ACCAD / The Ohio State University** (*CC BY 3.0*, [accad.osu.edu](https://accad.osu.edu/research/motion-lab/mocap-system-and-data))
