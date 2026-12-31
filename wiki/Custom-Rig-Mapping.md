@@ -57,7 +57,7 @@ Look at the status badge directly beneath the **`Auto-Map` / `Save` / `Load`** b
 | Control (Blender / Maya) | Default | Description |
 |---|---|---|
 | **`Split Deform (Read) / Control (Write)`** / **`Split Deform / Control Bones (Control Rig)`** | Auto-set by `Auto-Map` | Enables dual columns (`Read (Deform)` + `Write (Control)`): poses are read from clean deform joints (`DEF-*` / skin joints) while baked animation writes to animator controls (`FK-*`, `IK-*`, NURBS curves, `torso`). Leave unchecked for pure single-skeleton FK rigs. |
-| **`Foot-Lock IK`** | On | Runs target-proportion Foot-Lock IK during retargeting so stance feet stay firmly planted on the floor even on characters with very different leg lengths. |
+| **`Foot-Lock IK`** | On | Runs target-proportion Foot-Lock IK during retargeting so stance feet stay firmly planted on the floor even on characters with very different leg lengths. Honors any keyframed **`Foot IK Weight`** (`0.0–1.0`) curve from the Settings tab / Timing Strip HUD. |
 | **`Scale Travel`** | On | Scales horizontal root travel distance by your Target Rig's leg-height ratio relative to the canonical skeleton (shorter characters take proportional strides; taller characters cover more ground). |
 | **`Auto A-Pose`** | On | Automatically measures and compensates shoulder/arm rest drop angle when your rig's rest pose is an A-Pose instead of a T-Pose. |
 | **`Capture T-Pose`** + **Reset** | Off | If your rig has an unusual rest pose (e.g., bent elbows, relaxed hands, non-standard clavicles), pose the character into a clean T-Pose and click **`Capture T-Pose`**. Click the adjacent **Reset** button (rewind icon in Blender / **`Reset`** in Maya) to revert to the default rest pose. |

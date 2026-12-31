@@ -463,7 +463,7 @@ def _compute_layout(region, ui_scale: float, feel_expanded: bool = False) -> dic
 
     x0 = 0.5 * (rw - hud_w)
     y0 = max(12.0 * ui_scale, 16.0 * ui_scale)
-    label_w = 82.0 * ui_scale
+    label_w = 94.0 * ui_scale
     track_x0 = x0 + label_w + 8.0 * ui_scale
     track_x1 = x0 + hud_w - 14.0 * ui_scale
 

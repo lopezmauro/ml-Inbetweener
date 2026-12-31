@@ -343,7 +343,7 @@ class TimingStripCanvas(QtWidgets.QWidget):
         y_tracks_bottom = y_sub_top + num_sub * sub_h
         total_h = y_tracks_bottom + footer_pad
 
-        label_w = 112.0
+        label_w = 122.0
         track_x0 = label_w + 10.0
         track_x1 = max(track_x0 + 60.0, w - 16.0)
 

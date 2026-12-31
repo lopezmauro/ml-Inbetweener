@@ -18,9 +18,9 @@ Powered by a **Temporal Conditional Flow Matching Transformer** (`16.68M` parame
 - **Pose-to-Pose & Live Timeline Workflow** — Pose directly on your mapped **Target Rig** (via live timeline reading or Capture/Restore snapshots) or on lightweight **Canonical Rigs**, with per-body-group soft/hard constraint weights (`0.0 = free`, `0.5 = soft`, `1.0 = lock`) on both In-Betweens and End poses.
 - **3D Effector Handles & Floor Path Curves** — Guide `Head`, `Left/Right Hand`, and `Left/Right Foot` along static or animated 3D trajectories with configurable ease ramps, and sculpt floor travel curves with Timing Markers, Hold pauses, and live `m/s` speed feedback.
 - **Continuous 12D Motion Feel Space** — Direct performance style with **17 curated presets**, **6 Primary axes** + **Step Cadence** (`Auto`, `Step Size`, `Target Steps`), **5 Advanced axes**, partial single-slider pinning, and **time-varying keyframed Feel curves** in both Blender and Maya (e.g., walk → crouch → sprint in one clip).
-- **Interactive 4-Track Timing Strip HUD** — Direct-manipulation timeline for **Poses** (with live `m/s` speed pills), **Guides** (trapezoids with vertical `Weight` dragging), **Path Markers**, **expandable 12D Feel intensity curves** (2D time + intensity drag), **hollow Regen Range** handles, **`Auto Gen`** live regeneration, and middle-click delete with confirmation—available in both Blender (3D Viewport HUD) and Maya (dockable `PySide2`/`PySide6` panel). See **[Timing Strip HUD](Timing-Strip-HUD)**.
+- **Interactive 5-Track Timing Strip HUD** — Direct-manipulation timeline for **Poses** (with live `m/s` speed pills), **Guides** (trapezoids with vertical `Weight` dragging), **Path Markers**, **keyable Foot-Lock IK (`0.0–1.0`)**, **expandable 12D Feel intensity curves** (2D time + intensity drag), **hollow Regen Range** handles, **`Auto Gen`** live regeneration, and middle-click delete with confirmation—available in both Blender (3D Viewport HUD) and Maya (dockable `PySide2`/`PySide6` panel). See **[Timing Strip HUD](Timing-Strip-HUD)**.
 - **Zero-Template Custom Rig Auto-Mapping** — Automatically maps arbitrary humanoid rigs (Rigify, CloudRig v3/v4, Maya HumanIK, mGear, AdvancedSkeleton, custom NURBS control rigs, or pure FK skeletons) using multilingual semantic matching, 3D rest geometry, constraint tracing, and non-destructive live micro-nudge probing.
-- **Production-Ready Cleanup & Splicing** — Built-in **3-pass analytic Foot-Lock IK**, raised-cosine **Smooth Boundary Easing**, automatic **Sliding-Window / Multi-Window Chaining (>120f)**, and **Range** mode for seamless local regeneration without disturbing outer keyframes.
+- **Production-Ready Cleanup & Splicing** — Built-in **keyable 3-pass analytic Foot-Lock IK (`0.0–1.0`)**, raised-cosine **Smooth Boundary Easing**, automatic **Sliding-Window / Multi-Window Chaining (>120f)**, and **Range** mode for seamless local regeneration without disturbing outer keyframes.
 - **100% Offline Plug-and-Play Windows Releases** — ~82 MB self-contained `.zip` packages bundling Windows Embeddable Python 3.10, `numpy`, `onnxruntime-directml` (GPU acceleration on NVIDIA, AMD, and Intel with automatic CPU fallback), and the `fp16` ONNX model.
 
 ---
@@ -50,7 +50,7 @@ Both plugins talk to the exact same persistent warm inference worker (`inference
 | **Guides** | 3D Effector Handles (static & trajectory) and Floor Path Curve with Timing Markers, Hold pauses, and live `m/s` speed feedback |
 | **Feel** | 17 curated presets, `Feel Strength` (CFG), Step Timing, Primary & Advanced Feel axes, auto-pinning, and keyframed Feel curves |
 | **Mapping** | Custom character rig auto-mapping, built-in templates, Save/Load JSON presets, T-Pose calibration, FK/IK limb drive, and instant retargeting |
-| **Settings** | ODE denoise steps, 3-Pass Foot-Lock IK, Smooth Boundary Easing, Chaining (>120f), GPU/CPU device selection, custom/dev paths, BVH export, and worker control |
+| **Settings** | ODE denoise steps, keyable 3-Pass Foot-Lock IK (`0.0–1.0`), Smooth Boundary Easing, Chaining (>120f), GPU/CPU device selection, custom/dev paths, BVH export, and worker control |
 | **About** | Installed release version, author credits, licenses, and repository/contact links |
 | **Sticky Footer** | Always visible below all tabs: `Range` splice toggle, `Auto Duration` + `Scale`, `Seed`, `Start` / `End` + Sync, **Generate Motion / Generate Range**, **Next Seed**, **Open / Close Timing Strip**, Viewport Guides toggle, and live status/worker indicator |
 
@@ -73,7 +73,7 @@ Both plugins talk to the exact same persistent warm inference worker (`inference
 - **[Installation](Installation)** — Offline Windows setup for Blender and Maya, hardware/DirectML notes, and developer/custom model paths.
 - **[Poses and Timeline Workflow](Poses-and-Timeline-Workflow)** — Target Rig vs. Canonical Rigs, Live Timeline vs. Snapshots, In-Betweens, body-group weights, Range splicing, and Next Seed.
 - **[Guides and Motion Feel](Guides-and-Motion-Feel)** — 3D Effector Handles, Floor Path Curves, Timing Markers & speed feedback, 12D Feel sliders, presets, and animated Feel curves.
-- **[Timing Strip HUD](Timing-Strip-HUD)** — Unified 4-track interactive timeline in Blender and Maya for retiming Poses, Guide weights, Path markers, expandable 12D Feel intensity curves, Regen Range, and `Auto Gen`.
+- **[Timing Strip HUD](Timing-Strip-HUD)** — Unified 5-track interactive timeline in Blender and Maya for retiming Poses, Guide weights, Path markers, keyable Foot-Lock IK (`0.0–1.0`), expandable 12D Feel intensity curves, Regen Range, and `Auto Gen`.
 - **[Custom Rig Mapping](Custom-Rig-Mapping)** — Auto-Mapping, built-in templates, live micro-nudge probing, T-Pose calibration, FK/IK limb modes, JSON presets, and Retarget Now.
 - **[Troubleshooting](Troubleshooting)** — Fixes for installation, GPU/DirectML worker errors, retargeting alignment, path conflicts, and timeline splicing.
 
