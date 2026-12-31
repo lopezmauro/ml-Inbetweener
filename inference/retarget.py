@@ -1633,6 +1633,7 @@ def retarget_motion_to_target(
     foot_indices: Sequence[int] = DEFAULT_FOOT_INDICES,
     fps: float = 30.0,
     apply_target_foot_ik: bool = True,
+    foot_ik_weights: Optional[Sequence[float]] = None,
     scale_root_xz: bool = True,
     anchor_start_xz_m: Optional[Tuple[float, float]] = None,
     locked_frames: Sequence[int] = (),
@@ -1710,6 +1711,7 @@ def retarget_motion_to_target(
             fps=fps,
             max_pelvis_drop_m=0.06,
             char_scale=leg_scale,
+            foot_ik_weights=foot_ik_weights,
         )
     tgt_wp, tgt_wr = forward_kinematics_np(tgt_root_m, tgt_local_rots, mapped_parents, target_offsets_m)
 

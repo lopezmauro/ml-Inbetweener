@@ -488,6 +488,7 @@ def _prepare_foot_lock_guide(
     std: Optional[np.ndarray],
     effector_guide: Optional[dict],
     foot_lock_strength: float,
+    foot_ik_weights: Optional[np.ndarray] = None,
 ) -> Optional[dict]:
     """Precomputes leg-chain masks & handle exclusions for mid/late-step ODE foot-lock guidance."""
     if (
@@ -501,6 +502,11 @@ def _prepare_foot_lock_guide(
         or std is None
     ):
         return None
+    ik_w = None
+    if foot_ik_weights is not None:
+        ik_w = np.clip(np.asarray(foot_ik_weights, dtype=np.float32).reshape(-1), 0.0, 1.0)
+        if ik_w.size == 0 or float(ik_w.max()) <= 1e-4:
+            return None
 
     num_joints = len(parents)
     foot_joint_masks: List[np.ndarray] = []
@@ -542,6 +548,7 @@ def _prepare_foot_lock_guide(
         "mean": np.asarray(mean, dtype=np.float32).reshape(1, 1, -1),
         "std": np.asarray(std, dtype=np.float32).reshape(1, 1, -1),
         "strength": float(foot_lock_strength),
+        "ik_weights": ik_w,
         "delta_lpf": delta_lpf,
         "delta_lpf_pad": 3,
     }
@@ -595,6 +602,14 @@ def _apply_foot_lock_guidance(
     total_rot_step = np.zeros_like(rot6d)
     total_root_grad = np.zeros_like(root_pos)
 
+    ik_w = guide.get("ik_weights")
+    if ik_w is not None:
+        if ik_w.size != num_frames:
+            xs = np.linspace(0.0, float(ik_w.size - 1), num_frames, dtype=np.float32)
+            ik_w = np.interp(xs, np.arange(ik_w.size, dtype=np.float32), ik_w).astype(np.float32)
+        if float(ik_w.max()) <= 1e-4:
+            return pred_clean
+
     for c_idx, j_idx in enumerate(guide["foot_indices"]):
         if c_idx >= pred_contacts.shape[-1]:
             break
@@ -603,6 +618,9 @@ def _apply_foot_lock_guidance(
         floor_y = max(0.0, float(np.percentile(p[upright_bool, 1], 5.0)))
         height_gate = np.clip(1.0 - np.maximum(p[:, 1] - floor_y - 0.025, 0.0) / 0.055, 0.0, 1.0)
         w_c = np.clip((pred_contacts[:, c_idx] - 0.40) / 0.40, 0.0, 1.0) * height_gate * is_upright
+
+        if ik_w is not None:
+            w_c = w_c * ik_w
 
         excl = guide["handle_excl"].get(guide["foot_sides"][c_idx])
         if excl is not None:
@@ -622,6 +640,8 @@ def _apply_foot_lock_guidance(
 
         # 2. Soft floor penetration push-up + gentle planted settle.
         pen_y = np.minimum(p[:, 1] - floor_y, 0.0)
+        if ik_w is not None:
+            pen_y = pen_y * ik_w
         grad_pos[0, :, 1] += 1.5 * pen_y + 0.20 * w_c * np.clip(p[:, 1] - floor_y, 0.0, 0.03)
 
         err_sq = np.sum(grad_pos * grad_pos, axis=-1)  # (1, N)
@@ -816,6 +836,7 @@ def sample_inbetween_clip(
     foot_indices: Optional[List[int]] = None,
     foot_lock_guide: bool = False,
     foot_lock_strength: float = 0.65,
+    foot_ik_weights: Optional[np.ndarray] = None,
     floor_repulsion: bool = True,
     mean: Optional[np.ndarray] = None,
     std: Optional[np.ndarray] = None,
@@ -888,6 +909,7 @@ def sample_inbetween_clip(
         std=std,
         effector_guide=effector_guide,
         foot_lock_strength=foot_lock_strength,
+        foot_ik_weights=foot_ik_weights,
     )
     floor_guide = _prepare_floor_repulsion_guide(
         floor_repulsion=floor_repulsion,

@@ -418,6 +418,7 @@ def generate_chained_motion(
     joint_names: Optional[List[str]] = None,
     window_noises: Optional[Sequence[np.ndarray]] = None,
     foot_lock_guide: bool = False,
+    foot_ik_weights: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Generates arbitrary-length motion by chaining re-canonicalized overlapping ODE windows."""
     num_joints = len(parents)
@@ -655,6 +656,14 @@ def generate_chained_motion(
             else style_mask
         )
 
+        win_foot_ik_w = None
+        if foot_ik_weights is not None:
+            sl = np.asarray(foot_ik_weights[win_start : min(total_frames, gen_end + 1)], dtype=np.float32)
+            if sl.size < gen_len:
+                pad_val = float(sl[-1]) if sl.size > 0 else 1.0
+                sl = np.pad(sl, (0, gen_len - sl.size), mode="constant", constant_values=pad_val)
+            win_foot_ik_w = sl
+
         init_noise = window_noises[win_idx] if (window_noises is not None and win_idx < len(window_noises)) else None
         pred_norm = sample_inbetween_clip(
             inbetweener=inbetweener,
@@ -683,6 +692,7 @@ def generate_chained_motion(
             offsets_m=offsets_m,
             foot_indices=foot_indices,
             foot_lock_guide=foot_lock_guide,
+            foot_ik_weights=win_foot_ik_w,
             mean=mean,
             std=std,
             init_noise=init_noise,

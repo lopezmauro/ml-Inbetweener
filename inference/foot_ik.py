@@ -246,6 +246,24 @@ def _smooth_delta_curve(delta: np.ndarray, locked_set: set, passes: int = 2) -> 
     return out
 
 
+def _normalize_foot_ik_weights(
+    foot_ik_weights: Optional[Sequence[float]], num_frames: int
+) -> Optional[np.ndarray]:
+    """Normalizes an optional per-frame Foot-Lock IK weight curve onto (num_frames,) in [0, 1]."""
+    if foot_ik_weights is None or num_frames <= 0:
+        return None
+    arr = np.asarray(foot_ik_weights, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return None
+    arr = np.clip(arr, 0.0, 1.0)
+    if arr.size == 1:
+        return np.full(num_frames, float(arr[0]), dtype=np.float32)
+    if arr.size != num_frames:
+        xs = np.linspace(0.0, float(arr.size - 1), num_frames, dtype=np.float32)
+        arr = np.interp(xs, np.arange(arr.size, dtype=np.float32), arr).astype(np.float32)
+    return arr
+
+
 def _plan_leg_lock(
     side: str,
     hip_idx: int,
@@ -263,6 +281,7 @@ def _plan_leg_lock(
     max_pull_m: float,
     max_pelvis_drop_m: float,
     char_scale: float = 1.0,
+    foot_ik_weights: Optional[np.ndarray] = None,
 ) -> Optional[Tuple[dict, np.ndarray]]:
     """Pass 1 (per leg): detects stances, plans continuous foot-roll ankle targets, and measures pelvis-drop need."""
     s = max(0.15, float(char_scale))
@@ -305,6 +324,9 @@ def _plan_leg_lock(
         )
     else:
         raw_planted = is_upright & near_floor & (min_speed_xz < (0.25 * s))
+
+    if foot_ik_weights is not None:
+        raw_planted = raw_planted & (foot_ik_weights > 0.05)
 
     intervals = _extract_intervals(_clean_binary_contacts(raw_planted, min_gap=2, min_run=2))
     if not intervals:
@@ -403,6 +425,9 @@ def _plan_leg_lock(
                         blend_weight[nf] *= scale
 
     delta_pos = _smooth_delta_curve(delta_pos, locked_set, passes=2)
+    if foot_ik_weights is not None:
+        delta_pos = delta_pos * foot_ik_weights[:, None]
+        blend_weight = blend_weight * foot_ik_weights
     target_pos = ankle_pos + delta_pos
 
     leg_drop = np.zeros(num_frames, dtype=np.float32)
@@ -484,6 +509,7 @@ def apply_foot_lock_ik(
     fps: float = 30.0,
     max_pelvis_drop_m: float = 0.06,
     char_scale: float = 1.0,
+    foot_ik_weights: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Locks planted ankles & push-off toes in world space via pelvis-Y lowering + analytic 2-bone IK."""
     s = max(0.15, float(char_scale))
@@ -491,6 +517,10 @@ def apply_foot_lock_ik(
     chains = find_biped_leg_chains(joint_names, parents)
     fixed_root_pos_m = root_pos_m.astype(np.float32).copy()
     if not chains or num_frames < 4:
+        return fixed_root_pos_m, local_rots
+
+    ik_w = _normalize_foot_ik_weights(foot_ik_weights, num_frames)
+    if ik_w is not None and float(ik_w.max()) <= 1e-4:
         return fixed_root_pos_m, local_rots
 
     locked_set = {(f if f >= 0 else num_frames + f) for f in locked_frames}
@@ -506,7 +536,7 @@ def apply_foot_lock_ik(
         planned = _plan_leg_lock(
             side, hip_idx, knee_idx, ankle_idx, world_pos, world_rot, pred_contacts,
             joint_names, parents, foot_indices, locked_set, blend_frames, fps,
-            max_pull_m, scaled_pelvis_drop, char_scale=s,
+            max_pull_m, scaled_pelvis_drop, char_scale=s, foot_ik_weights=ik_w,
         )
         if planned is not None:
             plan, leg_drop = planned

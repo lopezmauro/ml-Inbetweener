@@ -26,7 +26,7 @@ from inference.chaining import (
     generate_chained_motion,
     resolve_inbetween_frames,
 )
-from inference.foot_ik import apply_foot_lock_ik
+from inference.foot_ik import _normalize_foot_ik_weights, apply_foot_lock_ik
 from inference.math_utils import (
     EFFECTOR_NAMES,
     matrix_to_quat_xyzw,
@@ -497,6 +497,18 @@ def run_inference_request(
     chain_lookahead = int(np.clip(req.get("chain_lookahead", 24), 0, 40))
     auto_turn_path = bool(req.get("auto_turn_path", True))
 
+    foot_ik_enabled = bool(req.get("foot_ik", True))
+    foot_ik_weights: Optional[np.ndarray] = None
+    if foot_ik_enabled:
+        raw_ik_w = req.get("foot_ik_weights")
+        if raw_ik_w is not None:
+            foot_ik_weights = _normalize_foot_ik_weights(raw_ik_w, num_frames)
+        elif "foot_ik_weight" in req:
+            scalar_w = float(np.clip(req.get("foot_ik_weight", 1.0), 0.0, 1.0))
+            if scalar_w < 0.9999:
+                foot_ik_weights = np.full(num_frames, scalar_w, dtype=np.float32)
+    has_foot_ik = foot_ik_enabled and (foot_ik_weights is None or float(foot_ik_weights.max()) > 1e-4)
+
     world_root_m, world_rots, pred_contacts, user_weight_mask, num_windows = generate_chained_motion(
         inbetweener=inbetweener,
         start_root=start_root,
@@ -527,7 +539,8 @@ def run_inference_request(
         path_curve=path_curve,
         joint_names=joint_names,
         window_noises=window_noises,
-        foot_lock_guide=bool(req.get("foot_ik", True)),
+        foot_lock_guide=has_foot_ik,
+        foot_ik_weights=foot_ik_weights,
     )
 
     if bool(req.get("boundary_ease", True)):
@@ -538,7 +551,7 @@ def run_inference_request(
             ease_frames=int(req.get("ease_frames", 6)),
         )
 
-    if bool(req.get("foot_ik", True)) and num_frames >= 4:
+    if has_foot_ik and num_frames >= 4:
         world_root_m, world_rots = apply_foot_lock_ik(
             root_pos_m=world_root_m,
             local_rots=world_rots,
@@ -550,6 +563,7 @@ def run_inference_request(
             locked_frames=tuple(sorted(set(hard_locked_frames))),
             blend_frames=4,
             fps=fps,
+            foot_ik_weights=foot_ik_weights,
         )
 
     if write_bvh_file and out_bvh is not None:

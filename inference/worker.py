@@ -240,6 +240,7 @@ def _handle_command(msg: dict, cache: InferenceCache, calib_store: Dict[str, dic
             pred_contacts=pred_contacts,
             fps=float(msg.get("fps", 30.0)),
             apply_target_foot_ik=bool(msg.get("apply_target_foot_ik", True)),
+            foot_ik_weights=msg.get("foot_ik_weights"),
             scale_root_xz=bool(msg.get("scale_root_xz", True)),
             anchor_start_xz_m=(float(anchor_xz[0]), float(anchor_xz[1])) if anchor_xz is not None else None,
             locked_frames=tuple(int(x) for x in msg.get("locked_frames", ())),

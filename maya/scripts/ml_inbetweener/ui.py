@@ -1300,6 +1300,20 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.chk_foot_ik = QtWidgets.QCheckBox("3-Pass Foot-Lock IK")
         self.chk_foot_ik.setChecked(True)
         self.chk_foot_ik.setToolTip("Post-process contact feet with 3-pass analytical IK to eliminate foot sliding and floor penetration")
+        self.spin_foot_ik_weight = QtWidgets.QDoubleSpinBox()
+        self.spin_foot_ik_weight.setRange(0.0, 1.0)
+        self.spin_foot_ik_weight.setSingleStep(0.05)
+        self.spin_foot_ik_weight.setDecimals(2)
+        self.spin_foot_ik_weight.setValue(1.0)
+        self.spin_foot_ik_weight.setFixedWidth(72)
+        self.spin_foot_ik_weight.setToolTip("Keyable Foot-Lock IK strength (0.0 = free for jumps/flips, 1.0 = full floor lock)")
+        self.btn_key_foot_ik = QtWidgets.QPushButton("K")
+        self.btn_key_foot_ik.setFixedWidth(26)
+        self.btn_key_foot_ik.setToolTip("Keyframe Foot-Lock IK weight at the current Maya frame (on ML_Inbetweener_Feel_CTRL)")
+        self.chk_foot_ik.toggled.connect(self.spin_foot_ik_weight.setEnabled)
+        self.chk_foot_ik.toggled.connect(self.btn_key_foot_ik.setEnabled)
+        self.spin_foot_ik_weight.valueChanged.connect(self._on_foot_ik_weight_edited)
+        self.btn_key_foot_ik.clicked.connect(self._on_key_foot_ik)
         self.chk_boundary_ease = QtWidgets.QCheckBox("Smooth Boundary Easing")
         self.chk_boundary_ease.setChecked(True)
         self.chk_boundary_ease.setToolTip("Blend any residual seam delta gently across adjacent frames while keeping boundary poses exact")
@@ -1318,7 +1332,12 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
         self.chk_chaining.toggled.connect(self.spin_overlap.setEnabled)
 
         s_form.addRow("ODE Steps:", self.spin_steps)
-        s_form.addRow(self.chk_foot_ik)
+        ik_row = QtWidgets.QHBoxLayout()
+        ik_row.addWidget(self.chk_foot_ik)
+        ik_row.addWidget(QtWidgets.QLabel("Weight:"))
+        ik_row.addWidget(self.spin_foot_ik_weight)
+        ik_row.addWidget(self.btn_key_foot_ik)
+        s_form.addRow(ik_row)
         e_row = QtWidgets.QHBoxLayout()
         e_row.addWidget(self.chk_boundary_ease)
         e_row.addWidget(self.spin_ease_frames)
@@ -2790,7 +2809,35 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 use_attr = f"use_{key}"
                 if not cmds.attributeQuery(use_attr, node=node, exists=True):
                     cmds.addAttr(node, longName=use_attr, attributeType="bool", defaultValue=False, keyable=True)
+        if not cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+            cmds.addAttr(node, longName="foot_ik_weight", attributeType="double", min=0.0, max=1.0, defaultValue=1.0, keyable=True)
         return node
+
+    def _on_foot_ik_weight_edited(self) -> None:
+        if self._updating_preset:
+            return
+        node = self._ensure_feel_ctrl_node(create=False)
+        if node is None:
+            return
+        try:
+            cur_f = float(cmds.currentTime(q=True))
+            val = float(self.spin_foot_ik_weight.value())
+            cmds.setAttr(f"{node}.foot_ik_weight", val)
+            if bool(cmds.autoKeyframe(q=True, state=True)) and (cmds.keyframe(f"{node}.foot_ik_weight", q=True, keyframeCount=True) or 0) > 0:
+                cmds.setKeyframe(node, attribute="foot_ik_weight", time=cur_f, value=val)
+            self._sync_feel_from_node(int(round(cur_f)), read_values=False)
+        except Exception:
+            pass
+
+    def _on_key_foot_ik(self) -> None:
+        node = self._ensure_feel_ctrl_node(create=True)
+        if node is None:
+            return
+        cur_f = float(cmds.currentTime(q=True))
+        val = float(self.spin_foot_ik_weight.value())
+        cmds.setKeyframe(node, attribute="foot_ik_weight", time=cur_f, value=val)
+        self.lbl_status.setText(f"Keyed Foot-Lock IK = {val:.2f} at F{int(round(cur_f))}")
+        self._sync_feel_from_node(int(round(cur_f)), read_values=False)
 
     def _on_feel_axis_edited(self, key: str) -> None:
         if self._updating_preset:
@@ -2880,6 +2927,8 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 row.set_key_state("none")
             if hasattr(self, "btn_key_step"):
                 self.btn_key_step.setStyleSheet("")
+            if hasattr(self, "btn_key_foot_ik"):
+                self.btn_key_foot_ik.setStyleSheet("")
             if hasattr(self, "lbl_feel_anim"):
                 self.lbl_feel_anim.setVisible(False)
             return
@@ -2920,6 +2969,23 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                     self.spin_step_size.blockSignals(False)
             else:
                 self.btn_key_step.setStyleSheet("")
+
+            if cmds.attributeQuery("foot_ik_weight", node=node, exists=True) and hasattr(self, "btn_key_foot_ik"):
+                ik_attr = f"{node}.foot_ik_weight"
+                ik_times = cmds.keyframe(ik_attr, q=True, timeChange=True) or []
+                if ik_times:
+                    on_k = any(abs(float(t) - float(cur_frame)) < 1e-3 for t in ik_times)
+                    self.btn_key_foot_ik.setStyleSheet(
+                        "background-color: #a61e22; border-color: #ff6b6b; color: #ffffff; font-weight: bold;"
+                        if on_k
+                        else "background-color: #5c3236; border-color: #c97a7e; color: #f8d7da;"
+                    )
+                    if read_values:
+                        self.spin_foot_ik_weight.blockSignals(True)
+                        self.spin_foot_ik_weight.setValue(max(0.0, min(1.0, float(cmds.getAttr(ik_attr, time=cur_frame)))))
+                        self.spin_foot_ik_weight.blockSignals(False)
+                else:
+                    self.btn_key_foot_ik.setStyleSheet("")
         finally:
             self._updating_preset = False
 
@@ -2928,6 +2994,29 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             self.lbl_feel_anim.setVisible(True)
         else:
             self.lbl_feel_anim.setVisible(False)
+
+    def _build_foot_ik_weights_payload(self, clip_start: int, frames_val: int) -> Optional[List[float]]:
+        """Samples the keyable Foot-Lock IK weight animCurve on ML_Inbetweener_Feel_CTRL (or scalar weight)."""
+        node = self._ensure_feel_ctrl_node(create=False)
+        f0 = int(clip_start)
+        if frames_val > 0:
+            f1 = f0 + int(frames_val) - 1
+        else:
+            max_k = 0
+            if node is not None and cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+                kts = cmds.keyframe(f"{node}.foot_ik_weight", q=True, timeChange=True) or []
+                if len(kts) >= 2:
+                    max_k = int(round(max(kts))) + 1
+            f1 = min(f0 + 1199, max(int(self.spin_clip_end.value()), max_k, f0 + 300))
+
+        if node is not None and cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+            attr = f"{node}.foot_ik_weight"
+            if (cmds.keyframe(attr, q=True, keyframeCount=True) or 0) >= 1:
+                return [round(max(0.0, min(1.0, float(cmds.getAttr(attr, time=f)))), 4) for f in range(f0, f1 + 1)]
+        scalar_w = max(0.0, min(1.0, float(self.spin_foot_ik_weight.value())))
+        if scalar_w < 0.9999:
+            return [round(scalar_w, 4)]
+        return None
 
     def _build_style_controls_payload(self, clip_start: int, frames_val: int) -> dict:
         """Packs current Motion Feel sliders plus any keyframed Maya animCurves (mirrors Blender)."""
@@ -3066,6 +3155,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                 start_frame=f0,
                 fps=_maya_fps(),
                 apply_target_foot_ik=bool(self.mapping_tab.chk_apply_foot_ik.isChecked()),
+                foot_ik_weights=(
+                    self._build_foot_ik_weights_payload(clip_start=f0, frames_val=len(roots))
+                    if self.mapping_tab.chk_apply_foot_ik.isChecked()
+                    else None
+                ),
                 scale_root_xz=bool(self.mapping_tab.chk_scale_root_xz.isChecked()),
             )
             short = self.mapping_tab.target_rig_name().rsplit("|", 1)[-1]
@@ -3077,10 +3171,16 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
     # Generation Pipeline (Full Canonical, Target Rig, and Range Splice)
     # ------------------------------------------------------------------
 
-    def _build_base_request(self, model_payload: dict, device: str, frames_override: Optional[int] = None) -> dict:
+    def _build_base_request(
+        self,
+        model_payload: dict,
+        device: str,
+        frames_override: Optional[int] = None,
+        start_override: Optional[int] = None,
+    ) -> dict:
         out_bvh = Path(tempfile.gettempdir()) / "ml_inbetweener" / "pred_maya.bvh"
         out_bvh.parent.mkdir(parents=True, exist_ok=True)
-        clip_start = max(1, int(self.spin_clip_start.value()))
+        clip_start = int(start_override) if start_override is not None else max(1, int(self.spin_clip_start.value()))
         if frames_override is not None:
             frames_val = int(frames_override)
         else:
@@ -3109,6 +3209,13 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
             "boundary_ease": bool(self.chk_boundary_ease.isChecked()),
             "ease_frames": int(self.spin_ease_frames.value()),
             "foot_ik": bool(self.chk_foot_ik.isChecked()),
+            "foot_ik_weight": float(self.spin_foot_ik_weight.value()),
+            **(
+                {"foot_ik_weights": ik_w}
+                if self.chk_foot_ik.isChecked()
+                and (ik_w := self._build_foot_ik_weights_payload(clip_start=clip_start, frames_val=frames_val)) is not None
+                else {}
+            ),
         }
 
     def _build_curve_payload(
@@ -3783,7 +3890,7 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                     })
 
             device = str(self.cmb_device.currentData() or "auto")
-            req = self._build_base_request(model_payload, device, frames_override=span_len)
+            req = self._build_base_request(model_payload, device, frames_override=span_len, start_override=span_start)
             req.update({
                 "start_pose": start_pose,
                 "end_pose": end_pose,
@@ -3826,6 +3933,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                         start_frame=f0,
                         fps=_maya_fps(),
                         apply_target_foot_ik=bool(self.mapping_tab.chk_apply_foot_ik.isChecked()),
+                        foot_ik_weights=(
+                            self._build_foot_ik_weights_payload(clip_start=f0, frames_val=len(roots))
+                            if self.mapping_tab.chk_apply_foot_ik.isChecked()
+                            else None
+                        ),
                         scale_root_xz=bool(self.mapping_tab.chk_scale_root_xz.isChecked()),
                         splice_existing=bool(self._is_target_pose_mode() and self.chk_target_timeline.isChecked()),
                     )
@@ -4045,6 +4157,11 @@ class MLInbetweenerWindow(QtWidgets.QDialog):
                         start_frame=clip_start,
                         fps=_maya_fps(),
                         apply_target_foot_ik=bool(self.mapping_tab.chk_apply_foot_ik.isChecked()),
+                        foot_ik_weights=(
+                            self._build_foot_ik_weights_payload(clip_start=clip_start, frames_val=num_f)
+                            if self.mapping_tab.chk_apply_foot_ik.isChecked()
+                            else None
+                        ),
                         scale_root_xz=use_scale_xz,
                         anchor_start_xz_m=tmeta.get("anchor_start_xz_m"),
                         locked_frames=locked_frames,

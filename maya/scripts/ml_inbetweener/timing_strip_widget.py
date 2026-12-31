@@ -245,6 +245,63 @@ def _delete_single_feel_keyframe(node: Optional[str], axis: str, frame: int) -> 
     return False
 
 
+def _collect_foot_ik_keyframes(node: Optional[str]) -> List[Tuple[int, float]]:
+    if cmds is None or not node or not cmds.objExists(node):
+        return []
+    if not cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+        return []
+    try:
+        times = cmds.keyframe(f"{node}.foot_ik_weight", q=True, timeChange=True) or []
+        vals = cmds.keyframe(f"{node}.foot_ik_weight", q=True, valueChange=True) or []
+        pts = [(int(round(float(t))), max(0.0, min(1.0, float(v)))) for t, v in zip(times, vals)]
+        pts.sort(key=lambda pair: pair[0])
+        return pts
+    except Exception:
+        return []
+
+
+def _eval_foot_ik_curve(node: Optional[str], frame: float) -> float:
+    if cmds is None or not node or not cmds.objExists(node):
+        return 1.0
+    if not cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+        return 1.0
+    try:
+        return max(0.0, min(1.0, float(cmds.getAttr(f"{node}.foot_ik_weight", time=float(frame)))))
+    except Exception:
+        return 1.0
+
+
+def _edit_foot_ik_keyframe(
+    node: Optional[str], old_frame: int, new_frame: int, new_val: Optional[float] = None
+) -> bool:
+    if cmds is None or not node or not cmds.objExists(node):
+        return False
+    if not cmds.attributeQuery("foot_ik_weight", node=node, exists=True):
+        return False
+    plug = f"{node}.foot_ik_weight"
+    edited = False
+    try:
+        cnt = cmds.keyframe(plug, q=True, time=(old_frame, old_frame), keyframeCount=True) or 0
+        if cnt <= 0:
+            return False
+        cur_t = old_frame
+        if new_frame != old_frame:
+            cmds.keyframe(plug, edit=True, time=(old_frame, old_frame), timeChange=float(new_frame))
+            cur_t = new_frame
+            edited = True
+        if new_val is not None:
+            clamped_v = max(0.0, min(1.0, float(new_val)))
+            cmds.keyframe(plug, edit=True, time=(cur_t, cur_t), valueChange=clamped_v)
+            edited = True
+    except Exception:
+        pass
+    return edited
+
+
+def _delete_foot_ik_keyframe(node: Optional[str], frame: int) -> bool:
+    return _delete_single_feel_keyframe(node, "foot_ik_weight", frame)
+
+
 class TimingStripCanvas(QtWidgets.QWidget):
     """QPainter-rendered 4-track interactive Timing Strip canvas (with expandable 12D Feel)."""
 
@@ -280,7 +337,8 @@ class TimingStripCanvas(QtWidgets.QWidget):
         y_poses = y_ruler + ruler_h
         y_guides = y_poses + track_h
         y_path = y_guides + track_h
-        y_feel = y_path + track_h
+        y_foot_ik = y_path + track_h
+        y_feel = y_foot_ik + track_h
         y_sub_top = y_feel + track_h
         y_tracks_bottom = y_sub_top + num_sub * sub_h
         total_h = y_tracks_bottom + footer_pad
@@ -296,7 +354,7 @@ class TimingStripCanvas(QtWidgets.QWidget):
             "label_w": label_w, "track_x0": track_x0, "track_x1": track_x1,
             "y_header": y_header, "y_ruler": y_ruler,
             "y_poses": y_poses, "y_guides": y_guides,
-            "y_path": y_path, "y_feel": y_feel,
+            "y_path": y_path, "y_foot_ik": y_foot_ik, "y_feel": y_feel,
             "y_sub_top": y_sub_top, "y_tracks_bottom": y_tracks_bottom,
         }
 
@@ -345,6 +403,20 @@ class TimingStripCanvas(QtWidgets.QWidget):
         t = 1.0 - max(0.0, min(1.0, (y - (sy_top + pad)) / uh))
         return round(-2.5 + t * 5.0, 2)
 
+    @staticmethod
+    def _ik_val_to_y(val: float, y_top: float, track_h: float) -> float:
+        """Maps Foot IK weight [0.0, 1.0] -> Qt pixel Y (top = 1.0, bottom = 0.0)."""
+        pad = 4.5
+        uh = max(4.0, track_h - 2.0 * pad)
+        t = max(0.0, min(1.0, float(val)))
+        return y_top + pad + (1.0 - t) * uh
+
+    @staticmethod
+    def _y_to_ik_val(y: float, y_top: float, track_h: float) -> float:
+        pad = 4.5
+        uh = max(4.0, track_h - 2.0 * pad)
+        return round(1.0 - max(0.0, min(1.0, (y - (y_top + pad)) / uh)), 2)
+
     def _is_axis_enabled(self, axis_key: str) -> bool:
         win = self._win
         if axis_key == "step_size":
@@ -382,9 +454,10 @@ class TimingStripCanvas(QtWidgets.QWidget):
         # Alternating track lane backgrounds & labels
         track_defs = [
             ("Poses",  lay["y_poses"],  QtGui.QColor(76, 163, 255)),
-            ("Guides", lay["y_guides"], QtGui.QColor(46, 212, 191)),
-            ("Path",   lay["y_path"],   QtGui.QColor(245, 176, 64)),
-            ("Feel",   lay["y_feel"],   QtGui.QColor(245, 158, 12)),
+            ("Guides",  lay["y_guides"],  QtGui.QColor(46, 212, 191)),
+            ("Path",    lay["y_path"],    QtGui.QColor(245, 176, 64)),
+            ("Foot IK", lay["y_foot_ik"], QtGui.QColor(194, 112, 250)),
+            ("Feel",    lay["y_feel"],    QtGui.QColor(245, 158, 12)),
         ]
         font_lbl = QtGui.QFont(self.font())
         font_lbl.setPointSize(9)
@@ -635,9 +708,69 @@ class TimingStripCanvas(QtWidgets.QWidget):
                 "delete_label": f"Path Marker @ F{mf}",
             })
 
-        # 6. Track 4: FEEL (Collapsed summary + "+Key" + Expand 12D toggle + Expanded 12D intensity curves)
-        fy = lay["y_feel"] + 0.5 * lay["track_h"]
+        # 5b. Track 4: FOOT IK (Keyable Foot-Lock IK Weight [0.0..1.0] curve + 2D draggable keyframes + "+Key")
+        ik_y = lay["y_foot_ik"]
+        ik_h = lay["track_h"]
+        ik_on = bool(win.chk_foot_ik.isChecked())
         feel_node = win._ensure_feel_ctrl_node(create=False)
+        ik_kfs = _collect_foot_ik_keyframes(feel_node)
+        y_ik_zero = self._ik_val_to_y(0.0, ik_y, ik_h)
+        p.setPen(QtGui.QPen(QtGui.QColor(72, 77, 92, 95), 1.0))
+        p.drawLine(QtCore.QPointF(lay["track_x0"], y_ik_zero), QtCore.QPointF(lay["track_x1"], y_ik_zero))
+
+        if len(ik_kfs) >= 2:
+            n_samples = min(90, max(20, f_end - f_start + 1))
+            ik_path = QtGui.QPainterPath()
+            for si in range(n_samples):
+                sf = f_start + (float(si) / float(n_samples - 1)) * float(f_end - f_start)
+                sv = _eval_foot_ik_curve(feel_node, sf)
+                pt = QtCore.QPointF(self._frame_to_x(sf, f_start, f_end, lay), self._ik_val_to_y(sv, ik_y, ik_h))
+                if si == 0:
+                    ik_path.moveTo(pt)
+                else:
+                    ik_path.lineTo(pt)
+            p.setPen(QtGui.QPen(QtGui.QColor(204, 122, 255, 235) if ik_on else QtGui.QColor(128, 102, 148, 115), 1.8))
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawPath(ik_path)
+        else:
+            flat_v = ik_kfs[0][1] if len(ik_kfs) == 1 else float(win.spin_foot_ik_weight.value())
+            flat_y = self._ik_val_to_y(flat_v if ik_on else 0.0, ik_y, ik_h)
+            p.setPen(QtGui.QPen(QtGui.QColor(194, 112, 250, 120) if ik_on else QtGui.QColor(115, 102, 128, 70), 1.4))
+            p.drawLine(QtCore.QPointF(lay["track_x0"], flat_y), QtCore.QPointF(lay["track_x1"], flat_y))
+
+        for kf, kval in ik_kfs:
+            if kf < f_start or kf > f_end:
+                continue
+            kx = self._frame_to_x(kf, f_start, f_end, lay)
+            ky = self._ik_val_to_y(kval, ik_y, ik_h)
+            is_cur = (kf == cur_f)
+            is_hov = (hover is not None and hover.get("kind") == "foot_ik_key" and hover.get("frame") == kf)
+            self._draw_diamond(
+                p, kx, ky, 5.8,
+                QtGui.QColor(230, 166, 255) if (is_cur or is_hov) else (QtGui.QColor(194, 112, 250) if ik_on else QtGui.QColor(133, 112, 153)),
+                QtGui.QColor(255, 255, 255) if (is_cur or is_hov) else QtGui.QColor(41, 20, 56),
+            )
+            hitboxes.append({
+                "kind": "foot_ik_key", "frame": kf, "val": kval,
+                "x0": kx - 7.5, "x1": kx + 7.5,
+                "y0": ky - 7.5, "y1": ky + 7.5,
+                "label": f"Foot IK • F{kf} ({kval:.2f}) • Drag 2D / MMB Delete",
+                "delete_label": f"Foot IK key @ F{kf}",
+            })
+
+        ikb_w, ikb_h = 36.0, 18.0
+        ikb_x = lay["label_w"] - ikb_w - 2.0
+        ikb_y = ik_y + 0.5 * (ik_h - ikb_h)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(148, 76, 199))
+        p.drawRoundedRect(QtCore.QRectF(ikb_x, ikb_y, ikb_w, ikb_h), 3.0, 3.0)
+        p.setFont(font_sm)
+        p.setPen(QtGui.QColor(255, 245, 255))
+        p.drawText(QtCore.QRectF(ikb_x, ikb_y, ikb_w, ikb_h), QtCore.Qt.AlignCenter, "+Key")
+        buttons.append({"action": "key_foot_ik", "x0": ikb_x, "x1": ikb_x + ikb_w, "y0": ikb_y, "y1": ikb_y + ikb_h})
+
+        # 6. Track 5: FEEL (Collapsed summary + "+Key" + Expand 12D toggle + Expanded 12D intensity curves)
+        fy = lay["y_feel"] + 0.5 * lay["track_h"]
         axis_kfs = _collect_feel_axis_keyframes(feel_node)
         feel_frames = _collect_feel_summary_frames(axis_kfs)
 
@@ -941,7 +1074,7 @@ class TimingStripCanvas(QtWidgets.QWidget):
 
     def _confirm_delete(self, hit: dict) -> None:
         kind = hit.get("kind", "")
-        if kind not in ("inbetween", "handle_start", "handle_end", "handle_weight", "handle_move", "path_marker", "feel_key", "feel_axis_key"):
+        if kind not in ("inbetween", "handle_start", "handle_end", "handle_weight", "handle_move", "path_marker", "feel_key", "feel_axis_key", "foot_ik_key"):
             return
         lbl = str(hit.get("delete_label") or hit.get("label", "item").split("•")[0].strip())
         res = QtWidgets.QMessageBox.question(
@@ -982,6 +1115,11 @@ class TimingStripCanvas(QtWidgets.QWidget):
             changed = _delete_single_feel_keyframe(node, axis, frame)
             if changed:
                 win._sync_feel_from_node(_maya_current_frame(), read_values=True)
+        elif kind == "foot_ik_key" and frame >= 0:
+            node = win._ensure_feel_ctrl_node(create=False)
+            changed = _delete_foot_ik_keyframe(node, frame)
+            if changed:
+                win._sync_feel_from_node(_maya_current_frame(), read_values=True)
 
         if changed:
             self.update()
@@ -1017,6 +1155,9 @@ class TimingStripCanvas(QtWidgets.QWidget):
                 self.update()
             elif act == "key_feel":
                 win._on_key_all_feel()
+                self.update()
+            elif act == "key_foot_ik":
+                win._on_key_foot_ik()
                 self.update()
             elif act == "toggle_feel_expand":
                 self._feel_expanded = not self._feel_expanded
@@ -1083,6 +1224,10 @@ class TimingStripCanvas(QtWidgets.QWidget):
                     "sy": hit["sy"],
                     "sub_h": hit["sub_h"],
                 })
+            elif kind == "foot_ik_key":
+                ff = hit["frame"]
+                _maya_set_frame(ff)
+                drag_info["cur_frame"] = ff
 
             self._drag = drag_info
             self.update()
@@ -1235,6 +1380,17 @@ class TimingStripCanvas(QtWidgets.QWidget):
                     _maya_set_frame(clamped)
                     win._sync_feel_from_node(clamped, read_values=True)
                 drag["label"] = f"{_FEEL_AXIS_LABELS.get(axis, axis)} • F{clamped} ({new_val:+.2f})"
+            elif kind == "foot_ik_key":
+                clamped = max(f_start, min(f_end, new_f))
+                cur_kf = drag["cur_frame"]
+                new_val = self._y_to_ik_val(my, lay["y_foot_ik"], lay["track_h"])
+                node = win._ensure_feel_ctrl_node(create=False)
+                if _edit_foot_ik_keyframe(node, cur_kf, clamped, new_val=new_val):
+                    drag["cur_frame"] = clamped
+                    drag["dirty"] = True
+                    _maya_set_frame(clamped)
+                    win._sync_feel_from_node(clamped, read_values=True)
+                drag["label"] = f"Foot IK • F{clamped} ({new_val:.2f})"
             elif kind == "regen_start":
                 clamped = max(f_start, min(int(win.spin_regen_end.value()) - 1, new_f))
                 if win.spin_regen_start.value() != clamped:

@@ -175,8 +175,8 @@ def _draw_text(
     return blf.dimensions(font_id, text)
 
 
-def _iter_scene_feel_fcurves(scene):
-    """Yields all Motion Feel F-Curves on Scene across Blender 3.6-4.3 and 4.4+/5.x Slotted Actions."""
+def _iter_scene_fcurves(scene):
+    """Yields all F-Curves on Scene across Blender 3.6-4.3 and 4.4+/5.x Slotted Actions."""
     ad = scene.animation_data
     if ad is None or ad.action is None:
         return
@@ -195,13 +195,90 @@ def _iter_scene_feel_fcurves(scene):
 
     if fcurves is None:
         return
+    for fc in fcurves:
+        yield fc
+
+
+def _iter_scene_feel_fcurves(scene):
+    """Yields all Motion Feel F-Curves on Scene across Blender 3.6-4.3 and 4.4+/5.x Slotted Actions."""
     valid_paths = set()
     for k in _FEEL_AXIS_KEYS:
         valid_paths.add(f"inbetweener_settings.{k}")
         valid_paths.add(f"inbetweener_settings.use_{k}")
-    for fc in fcurves:
+    for fc in _iter_scene_fcurves(scene):
         if fc.data_path in valid_paths:
             yield fc
+
+
+def _find_foot_ik_fcurve(scene):
+    """Returns the Scene F-Curve for inbetweener_settings.foot_ik_weight, or None."""
+    for fc in _iter_scene_fcurves(scene):
+        if fc.data_path == "inbetweener_settings.foot_ik_weight":
+            return fc
+    return None
+
+
+def _collect_foot_ik_keyframes(scene) -> List[Tuple[int, float]]:
+    fc = _find_foot_ik_fcurve(scene)
+    if fc is None:
+        return []
+    pts = [(int(round(kp.co.x)), max(0.0, min(1.0, float(kp.co.y)))) for kp in fc.keyframe_points]
+    pts.sort(key=lambda t: t[0])
+    return pts
+
+
+def _edit_foot_ik_keyframe(
+    scene, old_frame: int, new_frame: int, new_val: Optional[float] = None
+) -> bool:
+    fc = _find_foot_ik_fcurve(scene)
+    if fc is None:
+        return False
+    dx = float(new_frame - old_frame)
+    changed = False
+    for kp in fc.keyframe_points:
+        if int(round(kp.co.x)) == old_frame:
+            if dx != 0.0:
+                kp.co.x += dx
+                kp.handle_left.x += dx
+                kp.handle_right.x += dx
+                changed = True
+            if new_val is not None:
+                clamped_v = max(0.0, min(1.0, float(new_val)))
+                dy = clamped_v - float(kp.co.y)
+                if abs(dy) > 1e-4:
+                    kp.co.y = clamped_v
+                    kp.handle_left.y += dy
+                    kp.handle_right.y += dy
+                    changed = True
+    if changed:
+        fc.update()
+    return changed
+
+
+def _delete_foot_ik_keyframe(scene, frame: int) -> bool:
+    fc = _find_foot_ik_fcurve(scene)
+    if fc is None:
+        return False
+    to_remove = [kp for kp in fc.keyframe_points if int(round(kp.co.x)) == frame]
+    for kp in reversed(to_remove):
+        fc.keyframe_points.remove(kp)
+    if to_remove:
+        fc.update()
+        return True
+    return False
+
+
+def _ik_val_to_y(val: float, y_track: float, track_h: float, ui_scale: float) -> float:
+    pad = 4.5 * ui_scale
+    uh = max(4.0, track_h - 2.0 * pad)
+    t = max(0.0, min(1.0, float(val)))
+    return y_track + pad + t * uh
+
+
+def _y_to_ik_val(y: float, y_track: float, track_h: float, ui_scale: float) -> float:
+    pad = 4.5 * ui_scale
+    uh = max(4.0, track_h - 2.0 * pad)
+    return round(max(0.0, min(1.0, (y - (y_track + pad)) / uh)), 2)
 
 
 def _collect_feel_keyframe_frames(scene) -> List[int]:
@@ -379,10 +456,10 @@ def _compute_layout(region, ui_scale: float, feel_expanded: bool = False) -> dic
     num_sub = len(_FEEL_AXIS_KEYS) if feel_expanded else 0
     sub_h = 22.0 * ui_scale if feel_expanded else 0.0
     if feel_expanded:
-        max_sub_total = max(120.0, rh - (header_h + ruler_h + 4.0 * track_h + footer_pad + 56.0 * ui_scale))
+        max_sub_total = max(120.0, rh - (header_h + ruler_h + 5.0 * track_h + footer_pad + 56.0 * ui_scale))
         sub_h = min(sub_h, max_sub_total / float(len(_FEEL_AXIS_KEYS)))
     sub_total_h = num_sub * sub_h
-    hud_h = header_h + ruler_h + 4.0 * track_h + sub_total_h + footer_pad
+    hud_h = header_h + ruler_h + 5.0 * track_h + sub_total_h + footer_pad
 
     x0 = 0.5 * (rw - hud_w)
     y0 = max(12.0 * ui_scale, 16.0 * ui_scale)
@@ -392,7 +469,8 @@ def _compute_layout(region, ui_scale: float, feel_expanded: bool = False) -> dic
 
     y_sub_base = y0 + footer_pad
     y_feel = y_sub_base + sub_total_h
-    y_path = y_feel + track_h
+    y_foot_ik = y_feel + track_h
+    y_path = y_foot_ik + track_h
     y_guides = y_path + track_h
     y_poses = y_guides + track_h
     y_ruler = y_poses + track_h
@@ -404,7 +482,7 @@ def _compute_layout(region, ui_scale: float, feel_expanded: bool = False) -> dic
         "sub_h": sub_h, "feel_expanded": feel_expanded,
         "label_w": label_w, "track_x0": track_x0, "track_x1": track_x1,
         "y_tracks_bottom": y_sub_base,
-        "y_feel": y_feel, "y_path": y_path, "y_guides": y_guides,
+        "y_feel": y_feel, "y_foot_ik": y_foot_ik, "y_path": y_path, "y_guides": y_guides,
         "y_poses": y_poses, "y_ruler": y_ruler, "y_header": y_header,
         "ui_scale": ui_scale,
     }
@@ -472,8 +550,9 @@ def _draw_timing_strip_overlay() -> None:
         track_defs = [
             ("Poses",  lay["y_poses"],  (0.30, 0.64, 1.00, 1.0)),
             ("Guides", lay["y_guides"], (0.18, 0.83, 0.75, 1.0)),
-            ("Path",   lay["y_path"],   (0.96, 0.69, 0.25, 1.0)),
-            ("Feel",   lay["y_feel"],   (0.96, 0.62, 0.05, 1.0)),
+            ("Path",    lay["y_path"],    (0.96, 0.69, 0.25, 1.0)),
+            ("Foot IK", lay["y_foot_ik"], (0.76, 0.44, 0.98, 1.0)),
+            ("Feel",    lay["y_feel"],    (0.96, 0.62, 0.05, 1.0)),
         ]
         for idx, (t_name, ty, t_col) in enumerate(track_defs):
             bg = (0.13, 0.14, 0.17, 0.75) if idx % 2 == 0 else (0.10, 0.11, 0.13, 0.75)
@@ -722,7 +801,59 @@ def _draw_timing_strip_overlay() -> None:
                 "label": f"Path Marker • F{mf} ({int(round(mk.progress*100))}%" + (f", Hold {hold_f}f" if hold_f else "") + ") • Drag to retime",
             })
 
-        # 7. Track 4: FEEL (Motion Feel F-Curve keyframes + quick "+Key" button).
+        # 6b. Track 4: FOOT IK (Keyable Foot-Lock IK Weight [0.0..1.0] curve + 2D draggable keyframes + "+Key").
+        ik_y = lay["y_foot_ik"]
+        ik_h = lay["track_h"]
+        ik_on = bool(s.foot_ik)
+        ik_fc = _find_foot_ik_fcurve(scene)
+        ik_kfs = _collect_foot_ik_keyframes(scene)
+        y_ik_zero = _ik_val_to_y(0.0, ik_y, ik_h, ui_scale)
+        _draw_line(shader, lay["track_x0"], y_ik_zero, lay["track_x1"], y_ik_zero, (0.28, 0.30, 0.36, 0.35), 1.0)
+        if ik_fc is not None and len(ik_kfs) >= 2:
+            n_samples = min(90, max(20, f_end - f_start + 1))
+            ik_pts = []
+            for si in range(n_samples):
+                sf = f_start + (float(si) / float(n_samples - 1)) * float(f_end - f_start)
+                sv = max(0.0, min(1.0, float(ik_fc.evaluate(sf))))
+                ik_pts.append((_frame_to_x(sf, f_start, f_end, lay), _ik_val_to_y(sv, ik_y, ik_h, ui_scale)))
+            _draw_polyline(shader, ik_pts, (0.80, 0.48, 1.0, 0.92) if ik_on else (0.50, 0.40, 0.58, 0.45), width=1.8)
+        else:
+            flat_v = ik_kfs[0][1] if len(ik_kfs) == 1 else float(getattr(s, "foot_ik_weight", 1.0))
+            flat_y = _ik_val_to_y(flat_v if ik_on else 0.0, ik_y, ik_h, ui_scale)
+            _draw_line(
+                shader, lay["track_x0"], flat_y, lay["track_x1"], flat_y,
+                (0.76, 0.44, 0.98, 0.45) if ik_on else (0.45, 0.40, 0.50, 0.25),
+                1.4,
+            )
+        for kf, kval in ik_kfs:
+            if kf < f_start or kf > f_end:
+                continue
+            kx = _frame_to_x(kf, f_start, f_end, lay)
+            ky = _ik_val_to_y(kval, ik_y, ik_h, ui_scale)
+            is_cur = (kf == cur_f)
+            is_hov = (hover is not None and hover.get("kind") == "foot_ik_key" and hover.get("frame") == kf)
+            _draw_diamond(
+                shader, kx, ky, 5.8 * ui_scale,
+                (0.90, 0.65, 1.0, 1.0) if (is_cur or is_hov) else ((0.76, 0.44, 0.98, 0.95) if ik_on else (0.52, 0.44, 0.60, 0.70)),
+                (1.0, 1.0, 1.0, 1.0) if (is_cur or is_hov) else (0.16, 0.08, 0.22, 1.0),
+            )
+            hitboxes.append({
+                "kind": "foot_ik_key", "frame": kf, "val": kval,
+                "x0": kx - 7.5, "x1": kx + 7.5,
+                "y0": ky - 7.5, "y1": ky + 7.5,
+                "label": f"Foot IK • F{kf} ({kval:.2f}) • Drag 2D / MMB Delete",
+                "delete_label": f"Foot IK key @ F{kf}",
+            })
+        # Small "+Key" button inside the Foot IK label cell.
+        ikb_w = 28.0 * ui_scale
+        ikb_h = 16.0 * ui_scale
+        ikb_x = lay["x0"] + lay["label_w"] - ikb_w - 2.0 * ui_scale
+        ikb_y = ik_y + 0.5 * (ik_h - ikb_h)
+        _draw_rect(shader, ikb_x, ikb_y, ikb_w, ikb_h, (0.58, 0.30, 0.78, 0.85))
+        _draw_text(ikb_x + 3.5 * ui_scale, ikb_y + 3.5 * ui_scale, "+Key", int(9 * ui_scale), (1.0, 0.96, 1.0, 1.0))
+        buttons.append({"action": "key_foot_ik", "x0": ikb_x, "x1": ikb_x + ikb_w, "y0": ikb_y, "y1": ikb_y + ikb_h})
+
+        # 7. Track 5: FEEL (Motion Feel F-Curve keyframes + quick "+Key" button).
         fy = lay["y_feel"] + 0.5 * lay["track_h"]
         feel_frames = _collect_feel_keyframe_frames(scene)
         if len(feel_frames) >= 2:
@@ -1016,6 +1147,8 @@ class INBTW_OT_TimingStripDeleteConfirm(bpy.types.Operator):
             changed = _delete_feel_keyframes(context.scene, self.frame)
         elif self.kind == "feel_axis_key" and self.axis and self.frame >= 0:
             changed = _delete_single_feel_keyframe(context.scene, self.axis, self.frame)
+        elif self.kind == "foot_ik_key" and self.frame >= 0:
+            changed = _delete_foot_ik_keyframe(context.scene, self.frame)
 
         if changed:
             _tag_view3d_redraw()
@@ -1200,6 +1333,15 @@ class INBTW_OT_TimingStripHUD(bpy.types.Operator):
                         drag["dirty"] = True
                         context.scene.frame_set(clamped)
                     drag["label"] = f"{_FEEL_AXIS_LABELS.get(axis, axis)} • F{clamped} ({new_val:+.2f})"
+                elif kind == "foot_ik_key":
+                    clamped = max(f_start, min(f_end, new_f))
+                    cur_kf = drag["cur_frame"]
+                    new_val = _y_to_ik_val(my, lay["y_foot_ik"], lay["track_h"], ui_scale)
+                    if _edit_foot_ik_keyframe(context.scene, cur_kf, clamped, new_val=new_val):
+                        drag["cur_frame"] = clamped
+                        drag["dirty"] = True
+                        context.scene.frame_set(clamped)
+                    drag["label"] = f"Foot IK • F{clamped} ({new_val:.2f})"
                 elif kind == "regen_start":
                     clamped = max(f_start, min(int(s.regen_end) - 1, new_f))
                     if s.regen_start != clamped:
@@ -1231,7 +1373,7 @@ class INBTW_OT_TimingStripHUD(bpy.types.Operator):
         if event.type == "MIDDLEMOUSE" and event.value == "PRESS":
             if hit is not None:
                 kind = hit["kind"]
-                if kind in ("inbetween", "handle_start", "handle_end", "handle_weight", "handle_move", "path_marker", "feel_key", "feel_axis_key"):
+                if kind in ("inbetween", "handle_start", "handle_end", "handle_weight", "handle_move", "path_marker", "feel_key", "feel_axis_key", "foot_ik_key"):
                     lbl = str(hit.get("delete_label") or hit.get("label", "item").split("•")[0].strip())
                     try:
                         bpy.ops.inbetweener.timing_strip_delete_confirm(
@@ -1272,6 +1414,10 @@ class INBTW_OT_TimingStripHUD(bpy.types.Operator):
                     return {"RUNNING_MODAL"}
                 elif act == "key_feel":
                     bpy.ops.inbetweener.keyframe_style("INVOKE_DEFAULT")
+                    _tag_view3d_redraw()
+                    return {"RUNNING_MODAL"}
+                elif act == "key_foot_ik":
+                    bpy.ops.inbetweener.keyframe_foot_ik("INVOKE_DEFAULT")
                     _tag_view3d_redraw()
                     return {"RUNNING_MODAL"}
                 return {"RUNNING_MODAL"}
@@ -1331,6 +1477,10 @@ class INBTW_OT_TimingStripHUD(bpy.types.Operator):
                     drag_info["axis"] = hit["axis"]
                     drag_info["sy"] = hit["sy"]
                     drag_info["sub_h"] = hit["sub_h"]
+                elif kind == "foot_ik_key":
+                    ff = hit["frame"]
+                    context.scene.frame_set(ff)
+                    drag_info["cur_frame"] = ff
                 _HUD_STATE["drag"] = drag_info
                 _tag_view3d_redraw()
                 return {"RUNNING_MODAL"}

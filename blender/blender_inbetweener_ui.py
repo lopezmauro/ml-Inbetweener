@@ -706,6 +706,28 @@ def _count_style_fcurves(scene) -> int:
     )
 
 
+def _build_foot_ik_weights_payload(scene, settings, frame_start=None, frame_end=None):
+    """Samples the keyable Foot-Lock IK weight F-Curve over [frame_start..frame_end] (or scalar weight)."""
+    if frame_start is not None and frame_end is not None:
+        f0, f1 = int(frame_start), int(frame_end)
+    elif not settings.auto_duration:
+        f0 = max(1, int(settings.clip_start))
+        f1 = max(f0 + 15, int(settings.clip_end))
+    else:
+        f0 = max(1, int(settings.clip_start))
+        fc_ik = _find_scene_fcurve(scene, "inbetweener_settings.foot_ik_weight")
+        max_key = int(fc_ik.range()[1]) + 1 if (fc_ik is not None and len(fc_ik.keyframe_points) >= 2) else 0
+        f1 = min(f0 + 1199, max(int(scene.frame_end), max_key, f0 + 300))
+
+    fc = _find_scene_fcurve(scene, "inbetweener_settings.foot_ik_weight")
+    if fc is not None and len(fc.keyframe_points) >= 1:
+        return [round(max(0.0, min(1.0, float(fc.evaluate(f)))), 4) for f in range(f0, f1 + 1)]
+    scalar_w = max(0.0, min(1.0, float(getattr(settings, "foot_ik_weight", 1.0))))
+    if scalar_w < 0.9999:
+        return [round(scalar_w, 4)]
+    return None
+
+
 def _build_style_controls_payload(scene, settings, frame_start=None, frame_end=None) -> dict:
     """Packs current Motion Feel sliders plus any keyframed per-frame F-Curves."""
     if frame_start is not None and frame_end is not None:
@@ -2328,6 +2350,11 @@ def _retarget_motion_dict_to_target(
     # In Target Rig Pose mode (target_meta present), input divided XZ by leg_scale so output MUST
     # multiply back by leg_scale to keep 1:1 scene meters. In output-only Canonical mode, honor toggle.
     use_scale_xz = True if target_meta is not None else bool(s.mapping_scale_root_xz)
+    ik_weights = (
+        _build_foot_ik_weights_payload(context.scene, s, frame_start=start_frame, frame_end=start_frame + num_f - 1)
+        if s.mapping_apply_foot_ik
+        else None
+    )
     retarget_data = rt.retarget_motion_to_target(
         canon_root_m=root_pos_m,
         canon_local_rots=local_rots,
@@ -2335,6 +2362,7 @@ def _retarget_motion_dict_to_target(
         pred_contacts=None,
         fps=float(motion_data.get("fps", 30.0)),
         apply_target_foot_ik=bool(s.mapping_apply_foot_ik),
+        foot_ik_weights=ik_weights,
         scale_root_xz=use_scale_xz,
         anchor_start_xz_m=tmeta.get("anchor_start_xz_m"),
         locked_frames=locked_frames,
@@ -2363,6 +2391,11 @@ def _retarget_existing_generated_motion(context, s) -> bool:
     if calib is None or calib["mapped_count"] == 0:
         return False
     roots, local_rots, f0 = _extract_canonical_motion_from_armature(context, gen_obj)
+    ik_weights = (
+        _build_foot_ik_weights_payload(context.scene, s, frame_start=f0, frame_end=f0 + len(roots) - 1)
+        if s.mapping_apply_foot_ik
+        else None
+    )
     retarget_data = rt.retarget_motion_to_target(
         canon_root_m=roots,
         canon_local_rots=local_rots,
@@ -2370,6 +2403,7 @@ def _retarget_existing_generated_motion(context, s) -> bool:
         pred_contacts=None,
         fps=float(context.scene.render.fps or 30.0),
         apply_target_foot_ik=bool(s.mapping_apply_foot_ik),
+        foot_ik_weights=ik_weights,
         scale_root_xz=bool(s.mapping_scale_root_xz),
     )
     bake_retargeted_to_blender_rig(context, arm, retarget_data, start_frame=f0)
@@ -2732,6 +2766,14 @@ class INBTW_Settings(bpy.types.PropertyGroup):
     boundary_ease: bpy.props.BoolProperty(name="Smooth Boundary Easing", default=True)
     ease_frames: bpy.props.IntProperty(name="Ease Frames", default=6, min=2, max=16)
     foot_ik: bpy.props.BoolProperty(name="Foot-Lock IK", default=True)
+    foot_ik_weight: bpy.props.FloatProperty(
+        name="Foot IK Weight",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
+        description="Keyable Foot-Lock IK strength (0.0 = free for jumps/flips, 1.0 = full floor lock). Press I or click Key to animate over time",
+    )
     use_regen_range: bpy.props.BoolProperty(
         name="Range",
         default=False,
@@ -2873,6 +2915,20 @@ class INBTW_OT_KeyframeStyle(bpy.types.Operator):
             return {"CANCELLED"}
 
         self.report({"INFO"}, f"Keyframed {keyed} Motion Feel control(s) at frame {frame}.")
+        return {"FINISHED"}
+
+
+class INBTW_OT_KeyframeFootIK(bpy.types.Operator):
+    bl_idname = "inbetweener.keyframe_foot_ik"
+    bl_label = "Keyframe Foot-Lock IK"
+    bl_description = "Insert a keyframe for Foot-Lock IK Weight at the current frame"
+
+    def execute(self, context):
+        scene = context.scene
+        s = scene.inbetweener_settings
+        frame = int(scene.frame_current)
+        scene.keyframe_insert(data_path="inbetweener_settings.foot_ik_weight", frame=frame)
+        self.report({"INFO"}, f"Keyframed Foot-Lock IK Weight = {float(s.foot_ik_weight):.2f} at frame {frame}.")
         return {"FINISHED"}
 
 
@@ -3495,12 +3551,22 @@ def _build_inference_request(
         "boundary_ease": bool(s.boundary_ease),
         "ease_frames": int(s.ease_frames),
         "foot_ik": bool(s.foot_ik),
+        "foot_ik_weight": float(s.foot_ik_weight),
         "start_pose": start_pose,
         "end_pose": end_pose,
         "end_root_weight": float(end_root_weight),
         "end_bone_weights": end_bone_weights,
         "inbetweens": inbetween_payload,
     }
+    if s.foot_ik:
+        ik_f0, ik_f1 = (
+            (int(curve_frame_range[0]), int(curve_frame_range[1]))
+            if curve_frame_range is not None
+            else (None, None)
+        )
+        foot_ik_w = _build_foot_ik_weights_payload(context.scene, s, frame_start=ik_f0, frame_end=ik_f1)
+        if foot_ik_w is not None:
+            request_data["foot_ik_weights"] = foot_ik_w
     if s.path_curve is not None and s.path_strength > 0.0:
         curve_payload = sample_blender_curve_bvh(context, s.path_curve)
         if target_calib is not None and curve_payload.get("points_xz_m"):
@@ -6565,7 +6631,12 @@ def _draw_tab_settings(layout, s):
     box = layout.box()
     box.label(text="Solver & Post-Process", icon="PREFERENCES")
     box.prop(s, "steps")
-    box.prop(s, "foot_ik")
+    frow = box.row(align=True)
+    frow.prop(s, "foot_ik", text="Foot-Lock IK")
+    sub_ik = frow.row(align=True)
+    sub_ik.active = bool(s.foot_ik)
+    sub_ik.prop(s, "foot_ik_weight", text="Weight", slider=True)
+    sub_ik.operator("inbetweener.keyframe_foot_ik", text="", icon="KEY_HLT")
 
     erow = box.row(align=True)
     erow.prop(s, "boundary_ease")
@@ -6765,6 +6836,7 @@ CLASSES = (
     INBTW_OT_SyncPreviewRange,
     INBTW_OT_ResetAutoMotion,
     INBTW_OT_KeyframeStyle,
+    INBTW_OT_KeyframeFootIK,
     INBTW_OT_SpawnPoseRig,
     INBTW_OT_AddInbetween,
     INBTW_OT_SnapInbetween,
